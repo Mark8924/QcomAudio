@@ -1,0 +1,37 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 11/28/2026,1.0.0.0
+CatalogFile = WinQcomAudio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = WinQcomAudio_Inst, ACPI\SHNG0002
+
+[WinQcomAudio_Inst.NT]
+CopyFiles = WinQcomAudio_Copy
+
+[WinQcomAudio_Copy]
+WinQcomAudio.sys
+
+[WinQcomAudio_Inst.NT.Services]
+AddService = WinQcomAudio, 0x00000002, WinQcomAudio_Service
+
+[WinQcomAudio_Service]
+DisplayName    = %DeviceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\WinQcomAudio.sys
+
+[Strings]
+ManufacturerName = "WinSheng"
+DeviceDesc       = "Qualcomm SM8550 AudioReach & 6x CS35L43 Audio"
