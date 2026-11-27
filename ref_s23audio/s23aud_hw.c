@@ -40,7 +40,7 @@ extern VOID  S23CleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define PA_ADSP_DTB_BASE        0x9E980000ULL
 #define SZ_ADSP_DTB_REGION      0x00080000U
 #define PA_ADSP_FW_BASE         0x9EA00000ULL
-#define SZ_ADSP_FW_REGION       0x059B4000U
+#define SZ_ADSP_FW_REGION       0x04680000U /* sheng adspslpi-region@9ea00000 */
 
 #define PA_SMEM_BASE            0x81D00000ULL
 #define SZ_SMEM                 0x00200000U
@@ -74,16 +74,23 @@ extern VOID  S23CleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define SZ_APPS_SMMU            0x00100000U
 #define AUDIO_SMMU_SID_BITS     (1ULL << 32)
 
-#define PA_I2C_HUB_SE6_BASE     0x00998000ULL
+/* sheng 6x CS35L43: QUP2 SE0 (0x00880000, bot @0x40..0x42) & QUP1 SE5 (0x00A94000, top @0x40..0x42) */
+#define PA_I2C_HUB_SE6_BASE     0x00880000ULL
+#define PA_I2C_AMP_TOP_BASE     0x00A94000ULL
 #define SZ_SE                   0x00004000U
 #define GCC_VOTE_1              0x52008U
-#define WRAP0_S_AHB_CBCR        0x23140U
-#define WRAP0_S_AHB_BIT         (1U << 7)
-#define WRAP0_CORE_CBCR         0x23144U
-#define WRAP0_CORE_BIT          (1U << 8)
-#define SE6_VOTE_BIT            (1U << 16)
-#define SE6_CBCR_OFF            0x170ACU
-#define SE6_RCG_CMD_OFF         0x170B0U
+#define GCC_VOTE_2              0x52010U
+#define WRAP1_AMP_VOTE_BITS     ((1U << 18) | (1U << 19) | (1U << 20) | (1U << 21) | (1U << 27))
+#define WRAP2_AMP_VOTE_BITS     ((1U << 0)  | (1U << 1)  | (1U << 2)  | (1U << 3)  | (1U << 4))
+#define WRAP0_S_AHB_CBCR        0x233CCU
+#define WRAP0_S_AHB_BIT         (1U << 0)
+#define WRAP0_CORE_CBCR         0x233D4U
+#define WRAP0_CORE_BIT          (1U << 2)
+#define SE6_VOTE_BIT            (1U << 4)
+#define SE6_CBCR_OFF            0x1E004U
+#define SE6_RCG_CMD_OFF         0x1E010U
+#define SE5_CBCR_OFF            0x1861CU
+#define SE5_RCG_CMD_OFF         0x18628U
 
 #define PAS_ID_ADSP             1ULL
 #define PAS_ID_ADSP_DTB         36ULL
@@ -178,7 +185,7 @@ extern VOID  S23CleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define PRM_CMD_RSP_RELEASE_HW_RSC  0x02001003U
 #define PARAM_ID_RSC_LPASS_CORE     0x0800102BU
 #define PARAM_ID_RSC_AUDIO_HW_CLK   0x0800102CU
-#define CLOCK_ID_PRI_MI2S_IBIT      0x00000100U
+#define CLOCK_ID_PRI_MI2S_IBIT      0x00000102U /* sheng SEC_MI2S_IBIT */
 
 #define APM_PARAM_ID_CONTAINER_CONFIG 0x08001000U
 #define APM_PARAM_ID_SUB_GRAPH_CONFIG 0x08001001U
@@ -549,7 +556,8 @@ struct _S23_AUD_HW {
 
     volatile uint8_t   *Gcc;
     volatile uint8_t   *Tlmm;
-    volatile uint8_t   *Se6;
+    volatile uint8_t   *Se6;    /* sheng QUP2 SE0 (0x00880000, bottom 3x CS35L43) */
+    volatile uint8_t   *SeTop;  /* sheng QUP1 SE5 (0x00A94000, top 3x CS35L43) */
 
     GLINK_CTX           Glink;
     APPS_SMMU_AUDIO_CTX Smmu;
@@ -1633,8 +1641,8 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
     uint32_t k = 16U;
     k = PutU32(cfg, k, MIID_I2S_SINK); k = PutU32(cfg, k, PARAM_ID_I2S_INTF_CFG);
     k = PutU32(cfg, k, 16U); k = PutU32(cfg, k, 0U);
-    k = PutU32(cfg, k, 0U); k = PutU32(cfg, k, 0U);
-    k = PutU16(cfg, k, 2U); k = PutU16(cfg, k, 1U); k += 4U;
+    k = PutU32(cfg, k, 0U); k = PutU32(cfg, k, 1U); /* sheng LPAIF=0, I2S_SECONDARY=1 */
+    k = PutU16(cfg, k, 2U); k = PutU16(cfg, k, 1U); k += 4U; /* I2S_SD1=2, WS_INTERNAL=1 */
     k = PutU32(cfg, k, MIID_I2S_SINK); k = PutU32(cfg, k, PARAM_ID_HW_EP_MF_CFG);
     k = PutU32(cfg, k, 16U); k = PutU32(cfg, k, 0U);
     k = PutU32(cfg, k, S23_SAMPLE_RATE);
@@ -1806,21 +1814,26 @@ static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
  * I2C_HUB SE6 & Dual CS35L43 Helpers (Hardware Safety Clamps Enforced)
  * ========================================================================== */
 static VOID EnableHubSe6AndPins(volatile uint8_t *gcc, volatile uint8_t *tlmm) {
-    uint32_t v = Rd32(gcc, GCC_VOTE_1);
-    Wr32(gcc, GCC_VOTE_1, v | WRAP0_S_AHB_BIT | WRAP0_CORE_BIT | SE6_VOTE_BIT);
-    PollMaskMs(gcc, WRAP0_S_AHB_CBCR, 0x80000000U, 0U, 20U);
-    PollMaskMs(gcc, WRAP0_CORE_CBCR,  0x80000000U, 0U, 20U);
-    if (Rd32(gcc, SE6_RCG_CMD_OFF) & 0x80000000U) {
-        Wr32(gcc, SE6_RCG_CMD_OFF + 4U, 0U);
-        Wr32(gcc, SE6_RCG_CMD_OFF, 1U);
-        PollMaskMs(gcc, SE6_RCG_CMD_OFF, 1U, 0U, 10U);
-    }
+    /* sheng: enable QUP2 SE0 (0x880000) & QUP1 SE5 (0xA94000) clocks + I2C pins GPIO 52/53 & GPIO 0/1 */
+    Wr32(gcc, GCC_VOTE_1, Rd32(gcc, GCC_VOTE_1) | WRAP1_AMP_VOTE_BITS);
+    Wr32(gcc, GCC_VOTE_2, Rd32(gcc, GCC_VOTE_2) | WRAP2_AMP_VOTE_BITS);
+    PollMaskMs(gcc, 0x2327CU, 0x80000000U, 0U, 20U);
+    PollMaskMs(gcc, 0x23280U, 0x80000000U, 0U, 20U);
+    PollMaskMs(gcc, 0x23284U, 0x80000000U, 0U, 20U);
+    PollMaskMs(gcc, 0x23294U, 0x80000000U, 0U, 20U);
+    PollMaskMs(gcc, SE5_CBCR_OFF, 0x80000000U, 0U, 20U);
+    PollMaskMs(gcc, 0x233CCU, 0x80000000U, 0U, 20U);
+    PollMaskMs(gcc, 0x233D0U, 0x80000000U, 0U, 20U);
+    PollMaskMs(gcc, 0x233D4U, 0x80000000U, 0U, 20U);
+    PollMaskMs(gcc, 0x23004U, 0x80000000U, 0U, 20U);
     PollMaskMs(gcc, SE6_CBCR_OFF, 0x80000000U, 0U, 20U);
 
-    uint32_t g8 = Rd32(tlmm, 8U * 0x1000U);
-    uint32_t g9 = Rd32(tlmm, 9U * 0x1000U);
-    Wr32(tlmm, 8U * 0x1000U, (g8 & ~0x3FU) | (1U << 2) | 3U);
-    Wr32(tlmm, 9U * 0x1000U, (g9 & ~0x3FU) | (1U << 2) | 3U);
+    static const uint32_t kI2cPins[4] = { 52U, 53U, 0U, 1U };
+    for (uint32_t i = 0; i < 4U; i++) {
+        uint32_t g = kI2cPins[i];
+        uint32_t v = Rd32(tlmm, g * 0x1000U);
+        Wr32(tlmm, g * 0x1000U, (v & ~0x3FU) | (2U << 2) | 3U);
+    }
     KeStallExecutionProcessor(50U);
 }
 
@@ -1943,10 +1956,13 @@ static uint32_t ComputeCsAmpCtrl(LONG fixedDb, BOOLEAN muted) {
 }
 
 static VOID CsApplyChannelVolumeLocked(S23_AUD_HW *Hw, int ch) {
-    if (!Hw->Se6 || !Hw->AmpsPowered) return;
-    uint8_t addr = (ch == 0) ? 0x41U : 0x40U; /* ch0=Left(@0x41), ch1=Right(@0x40) */
+    if (!Hw->AmpsPowered) return;
+    volatile uint8_t *bus = (ch == 0) ? Hw->SeTop : Hw->Se6;
+    if (!bus) return;
     uint32_t regVal = ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]);
-    (void)CsWriteReg32(Hw->Se6, addr, CS35L43_AMP_CTRL, regVal);
+    for (uint8_t a = 0x40U; a <= 0x42U; a++) {
+        (void)CsWriteReg32(bus, a, CS35L43_AMP_CTRL, regVal);
+    }
 }
 
 static VOID LockMutex(PKMUTEX m) {
@@ -2047,68 +2063,63 @@ static VOID InspectCs35l43SpkProtFwLocked(S23_AUD_HW *Hw) {
 }
 
 static BOOLEAN InitCs35l43PairLocked(S23_AUD_HW *Hw) {
-    volatile uint8_t *se = Hw->Se6;
-    const uint8_t addrs[2] = { 0x41U, 0x40U }; /* idx 0 = Left/@0x41 (slot 0), idx 1 = Right/@0x40 (slot 1) */
-    BOOLEAN ok = TRUE;
+    /* sheng 6x CS35L43: ch=0 -> SeTop (QUP1 SE5 @0x40..0x42, slot 0), ch=1 -> Se6 (QUP2 SE0 @0x40..0x42, slot 1) */
+    volatile uint8_t *buses[2] = { Hw->SeTop, Hw->Se6 };
+    ULONG upCount = 0;
 
     InspectCs35l43SpkProtFwLocked(Hw);
 
     for (int ch = 0; ch < 2; ch++) {
-        uint8_t a = addrs[ch];
-        uint32_t did = 0, err = 0;
-        if ((err = CsReadReg32(se, a, CS35L43_DEVID, &did)) != 0U || (did & 0xFFFFFFU) != 0x035A42U) {
-            S23AudLogFmt("[CS35L43 @0x%02x] Bad DEVID=0x%08x err=0x%x\r\n", a, did, err);
-            ok = FALSE;
-            break;
+        volatile uint8_t *se = buses[ch];
+        if (!se) continue;
+        for (uint8_t a = 0x40U; a <= 0x42U; a++) {
+            uint32_t did = 0, err = 0;
+            if ((err = CsReadReg32(se, a, CS35L43_DEVID, &did)) != 0U || (did & 0xFFFFFFU) != 0x035A42U) {
+                S23AudLogFmt("[CS35L43 bus%d @0x%02x] Bad DEVID=0x%08x err=0x%x\r\n", ch, a, did, err);
+                continue;
+            }
+            err |= CsWriteReg32(se, a, CS35L43_TST_DAC_MSM_CFG, 0x11330000U);
+            err |= CsUpdateBits32(se, a, CS35L43_AMP_CTRL, 0x7FFU << 3, 0x4CFU << 3);
+            err |= CsUpdateBits32(se, a, CS35L43_ALIVE_DCIN_WD, 0x03U, 0x03U);
+            err |= CsUpdateBits32(se, a, CS35L43_GPIO_PAD_CTRL, 0x07U << 24, 0x04U << 24);
+            err |= CsUpdateBits32(se, a, CS35L43_VPBR_CONFIG, 0xFF1FU, 8U | (3U << 8) | (5U << 12));
+            err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES2, 1U << 12, 1U << 12);
+            err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_1, 0xFFU, 0x23U);
+            err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_2, 0x04U, 0x04U);
+            err |= CsUpdateBits32(se, a, CS35L43_BST_IPK_CTL, 0x7FU, 0x18U);
+            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 1U << 11);
+            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x3FU << 5, 0x1BU << 5);
+            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 0U);
+            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x07U, 0U);
+            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 0U);
+            err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 1U << 4);
+            err |= CsUpdateBits32(se, a, CS35L43_GLOBAL_SAMPLE_RATE, 0x1FU, 0x03U);
+            err |= CsWriteReg32(se, a, CS35L43_FS_MON_0, 71U | (115U << 12));
+            err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL2, (16U << 24) | (16U << 16) | (2U << 8));
+            err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL3, 0x03U);
+            err |= CsUpdateBits32(se, a, CS35L43_ASP_FRAME_CTRL5, 0x3FU, (ch == 0) ? 0U : 1U);
+            err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, 16U);
+            err |= CsWriteReg32(se, a, CS35L43_ASP_ENABLES1, 1U << 16);
+            err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, 0x08U);
+            err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, 0x1FU << 5, 4U << 5);
+            (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_1, 0xFFFFFFFFU);
+            (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_2, 0xFFFFFFFFU);
+            (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_4, 0xFFFFFFFFU);
+            err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x55U);
+            err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
+            err |= CsWriteReg32(se, a, CS35L43_TST_OSC, 0x000F1AA0U);
+            err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xCCU);
+            err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x33U);
+            err |= CsWriteReg32(se, a, CS35L43_GLOBAL_ENABLES, 1U);
+            err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x31U, 0x21U);
+            SleepMs(4U);
+            err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
+            S23AudLogFmt("[CS35L43 bus%d @0x%02x] up err=0x%x\r\n", ch, a, err);
+            if (err == 0U) upCount++;
         }
-        err |= CsWriteReg32(se, a, CS35L43_TST_DAC_MSM_CFG, 0x11330000U);
-        err |= CsUpdateBits32(se, a, CS35L43_AMP_CTRL, 0x7FFU << 3, 0x4CFU << 3);
-        err |= CsUpdateBits32(se, a, CS35L43_ALIVE_DCIN_WD, 0x03U, 0x03U);
-        err |= CsUpdateBits32(se, a, CS35L43_GPIO_PAD_CTRL, 0x07U << 24, 0x02U << 24);
-        err |= CsUpdateBits32(se, a, CS35L43_VPBR_CONFIG, 0xFF1FU, 6U | (2U << 8) | (5U << 12));
-        err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES2, 1U << 12, 1U << 12);
-        /* Safe boost caps: VBST <= 6.0V (0x23), BST_IPK <= 2.0A (0x18), LIM_EN */
-        err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_1, 0xFFU, 0x23U);
-        err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_2, 0x04U, 0x04U);
-        err |= CsUpdateBits32(se, a, CS35L43_BST_IPK_CTL, 0x7FU, 0x18U);
-        /* Exact 6-step PLL lock for 1.536 MHz SCLK (refSel=0x1B) */
-        err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 1U << 11);
-        err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x3FU << 5, 0x1BU << 5);
-        err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 0U);
-        err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x07U, 0U);
-        err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 0U);
-        err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 1U << 4);
-        err |= CsUpdateBits32(se, a, CS35L43_GLOBAL_SAMPLE_RATE, 0x1FU, 0x03U);
-        err |= CsWriteReg32(se, a, CS35L43_FS_MON_0, 71U | (115U << 12));
-        err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL2, (16U << 24) | (16U << 16) | (2U << 8));
-        err |= CsWriteReg32(se, a, CS35L43_ASP_CONTROL3, 0x03U);
-        err |= CsUpdateBits32(se, a, CS35L43_ASP_FRAME_CTRL5, 0x3FU, (ch == 0) ? 0U : 1U);
-        err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, 16U);
-        err |= CsWriteReg32(se, a, CS35L43_ASP_ENABLES1, 1U << 16);
-        err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, 0x08U);
-        err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, 0x1FU << 5, ((ch == 0) ? 2U : 8U) << 5);
-        (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_1, 0xFFFFFFFFU);
-        (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_2, 0xFFFFFFFFU);
-        (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_4, 0xFFFFFFFFU);
-        /* pup_patch -> GLOBAL_ENABLES=1 -> BLOCK_ENABLES(BST_EN=2 | AMP_EN=1) */
-        err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x55U);
-        err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
-        err |= CsWriteReg32(se, a, CS35L43_TST_OSC, 0x000F1AA0U);
-        err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xCCU);
-        err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x33U);
-        err |= CsWriteReg32(se, a, CS35L43_GLOBAL_ENABLES, 1U);
-        err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x31U, 0x21U);
-        SleepMs(8U);
-        err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
-        uint32_t blk = 0, e1 = 0, e2 = 0;
-        (void)CsReadReg32(se, a, CS35L43_BLOCK_ENABLES, &blk);
-        (void)CsReadReg32(se, a, CS35L43_IRQ1_EINT_1, &e1);
-        (void)CsReadReg32(se, a, CS35L43_IRQ1_EINT_2, &e2);
-        S23AudLogFmt("[CS35L43 @0x%02x] up err=0x%x BLK=0x%x E1=0x%x E2=0x%x\r\n", a, err, blk, e1, e2);
-        if (err != 0U) { ok = FALSE; break; }
     }
-    if (ok) Hw->AmpsPowered = TRUE;
-    return ok;
+    if (upCount > 0) Hw->AmpsPowered = TRUE;
+    return (upCount > 0);
 }
 
 static BOOLEAN CsPowerUpPair(S23_AUD_HW *Hw) {
@@ -2120,20 +2131,23 @@ static BOOLEAN CsPowerUpPair(S23_AUD_HW *Hw) {
 
 static VOID CsPowerDownPair(S23_AUD_HW *Hw) {
     LockMutex(&Hw->I2cLock);
-    if (Hw->Se6 && Hw->AmpsPowered) {
-        const uint8_t addrs[2] = { 0x41U, 0x40U };
-        for (int i = 0; i < 2; i++) {
-            uint8_t a = addrs[i];
-            (void)CsUpdateBits32(Hw->Se6, a, CS35L43_AMP_CTRL, 0x7FFU << 3, 0x4CFU << 3);
-            SleepMs(3U);
-            (void)CsUpdateBits32(Hw->Se6, a, CS35L43_BLOCK_ENABLES, 0x31U, 0U);
-            (void)CsWriteReg32(Hw->Se6, a, CS35L43_TEST_KEY_CTRL, 0x55U);
-            (void)CsWriteReg32(Hw->Se6, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
-            (void)CsWriteReg32(Hw->Se6, a, CS35L43_TST_OSC, 0x000F1AA3U);
-            (void)CsWriteReg32(Hw->Se6, a, CS35L43_TEST_KEY_CTRL, 0xCCU);
-            (void)CsWriteReg32(Hw->Se6, a, CS35L43_TEST_KEY_CTRL, 0x33U);
-            SleepMs(2U);
-            (void)CsWriteReg32(Hw->Se6, a, CS35L43_GLOBAL_ENABLES, 0U);
+    if (Hw->AmpsPowered) {
+        volatile uint8_t *buses[2] = { Hw->SeTop, Hw->Se6 };
+        for (int ch = 0; ch < 2; ch++) {
+            volatile uint8_t *se = buses[ch];
+            if (!se) continue;
+            for (uint8_t a = 0x40U; a <= 0x42U; a++) {
+                (void)CsUpdateBits32(se, a, CS35L43_AMP_CTRL, 0x7FFU << 3, 0x4CFU << 3);
+                SleepMs(2U);
+                (void)CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x31U, 0U);
+                (void)CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x55U);
+                (void)CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
+                (void)CsWriteReg32(se, a, CS35L43_TST_OSC, 0x000F1AA3U);
+                (void)CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xCCU);
+                (void)CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x33U);
+                SleepMs(2U);
+                (void)CsWriteReg32(se, a, CS35L43_GLOBAL_ENABLES, 0U);
+            }
         }
         Hw->AmpsPowered = FALSE;
     }
@@ -2425,29 +2439,28 @@ NTSTATUS S23AudHwCreate(S23_AUD_HW **OutHw) {
     S23AudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u\r\n",
                  hw->CaptureProbeMode, hw->InspectSpkProtFw);
 
-    hw->Gcc  = MapIo(PA_GCC_BASE, SZ_GCC);
-    hw->Tlmm = MapIo(PA_TLMM_BASE, SZ_TLMM);
-    hw->Se6  = MapIo(PA_I2C_HUB_SE6_BASE, SZ_SE);
-    if (!hw->Gcc || !hw->Tlmm || !hw->Se6) {
-        S23AudLogFmt("[HW] FATAL: failed to map GCC/TLMM/SE6\r\n");
+    hw->Gcc   = MapIo(PA_GCC_BASE, SZ_GCC);
+    hw->Tlmm  = MapIo(PA_TLMM_BASE, SZ_TLMM);
+    hw->Se6   = MapIo(PA_I2C_HUB_SE6_BASE, SZ_SE);
+    hw->SeTop = MapIo(PA_I2C_AMP_TOP_BASE, SZ_SE);
+    if (!hw->Gcc || !hw->Tlmm || !hw->Se6 || !hw->SeTop) {
+        S23AudLogFmt("[HW] FATAL: failed to map GCC/TLMM/SE\r\n");
         S23AudLogFlush();
         S23AudHwDestroy(hw);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* Clean hardware reset pulse on CS35L43 GPIO42/GPIO55 & enable I2C_HUB SE6 */
-    Wr32(hw->Tlmm, 42U * 0x1000U + 4U, 0U); Wr32(hw->Tlmm, 42U * 0x1000U, 0x0200U);
-    Wr32(hw->Tlmm, 55U * 0x1000U + 4U, 0U); Wr32(hw->Tlmm, 55U * 0x1000U, 0x0200U);
+    /* sheng: shared 6x CS35L43 hardware reset pulse on GPIO 90 (NEVER touch GPIO 128 backlight!) */
+    Wr32(hw->Tlmm, 90U * 0x1000U + 4U, 0U); Wr32(hw->Tlmm, 90U * 0x1000U, 0x0200U);
     SleepMs(3U);
-    Wr32(hw->Tlmm, 42U * 0x1000U + 4U, 2U);
-    Wr32(hw->Tlmm, 55U * 0x1000U + 4U, 2U);
+    Wr32(hw->Tlmm, 90U * 0x1000U + 4U, 2U);
     SleepMs(3U);
     EnableHubSe6AndPins(hw->Gcc, hw->Tlmm);
 
     uint32_t d40 = 0, d41 = 0;
-    uint32_t e40 = CsReadReg32(hw->Se6, 0x40U, CS35L43_DEVID, &d40);
-    uint32_t e41 = CsReadReg32(hw->Se6, 0x41U, CS35L43_DEVID, &d41);
-    S23AudLogFmt("[HW] CS35L43 probe @0x40=(err=0x%x id=0x%08x) @0x41=(err=0x%x id=0x%08x)\r\n",
+    uint32_t e40 = CsReadReg32(hw->Se6,   0x40U, CS35L43_DEVID, &d40);
+    uint32_t e41 = CsReadReg32(hw->SeTop, 0x40U, CS35L43_DEVID, &d41);
+    S23AudLogFmt("[HW] sheng CS35L43 probe bot@0x40=(err=0x%x id=0x%08x) top@0x40=(err=0x%x id=0x%08x)\r\n",
                  e40, d40, e41, d41);
 
     /* Create real-time pump worker thread */
@@ -2514,6 +2527,7 @@ VOID S23AudHwDestroy(S23_AUD_HW *Hw) {
     }
     UnlockMutex(&Hw->CtrlLock);
 
+    UnmapIo(&Hw->SeTop, SZ_SE);
     UnmapIo(&Hw->Se6, SZ_SE);
     UnmapIo(&Hw->Tlmm, SZ_TLMM);
     UnmapIo(&Hw->Gcc, SZ_GCC);
@@ -2610,10 +2624,10 @@ NTSTATUS S23AudHwStartStream(S23_AUD_HW *Hw) {
         ProbeLpassVaTxMacrosLocked(Hw);
     }
 
-    /* 2. APPS TLMM GPIO126..129 -> FUNC_SEL=1 (i2s0_sck/data0/data1/ws), egpio_en=0 */
-    for (uint32_t g = 126U; g <= 129U; g++) {
+    /* 2. sheng APPS TLMM GPIO121..124 -> FUNC_SEL=1 (sec_mi2s sck/ws/data0/data1, 8mA), NEVER touch GPIO128 backlight! */
+    for (uint32_t g = 121U; g <= 124U; g++) {
         uint32_t v = Rd32(Hw->Tlmm, g * 0x1000U);
-        Wr32(Hw->Tlmm, g * 0x1000U, (v & ~0x13FFU) | (1U << 2));
+        Wr32(Hw->Tlmm, g * 0x1000U, (v & ~0x13FFU) | (1U << 2) | (3U << 6));
     }
     KeStallExecutionProcessor(100U);
 

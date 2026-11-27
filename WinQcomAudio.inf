@@ -1,37 +1,107 @@
 [Version]
-Signature   = "$WINDOWS NT$"
+Signature   = "$Windows NT$"
 Class       = MEDIA
-ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
-Provider    = %ManufacturerName%
-DriverVer   = 11/28/2026,1.0.0.0
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %MfgName%
+DriverVer   = 11/28/2026,1.0.1.0
 CatalogFile = WinQcomAudio.cat
 PnpLockdown = 1
 
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+WinQcomAudio.sys = 1,,
+
 [DestinationDirs]
-DefaultDestDir = 13
+WinQcomAudio.CopyList = 13
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTARM64
+%MfgName% = WinQcomAudio, NTarm64
 
-[Standard.NTARM64]
-%DeviceDesc% = WinQcomAudio_Inst, ACPI\SHNG0002
+[WinQcomAudio.NTarm64]
+%WinQcomAudio.DeviceDesc% = WinQcomAudio_Inst, ACPI\SHNG0002
+%WinQcomAudio.DeviceDesc% = WinQcomAudio_Inst, ACPI\S23A8550
+%WinQcomAudio.DeviceDesc% = WinQcomAudio_Inst, ACPI\S23AUD01
 
 [WinQcomAudio_Inst.NT]
-CopyFiles = WinQcomAudio_Copy
+Include   = ks.inf,wdmaudio.inf
+Needs     = KS.Registration,WDMAUDIO.Registration
+CopyFiles = WinQcomAudio.CopyList
+AddReg    = WinQcomAudio.AddReg
 
-[WinQcomAudio_Copy]
+[WinQcomAudio.CopyList]
 WinQcomAudio.sys
 
-[WinQcomAudio_Inst.NT.Services]
-AddService = WinQcomAudio, 0x00000002, WinQcomAudio_Service
+[WinQcomAudio.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,redbook"
+HKR,,Driver,,WinQcomAudio.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%WinQcomAudio.DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%WinQcomAudio.DeviceDesc%
 
-[WinQcomAudio_Service]
-DisplayName    = %DeviceDesc%
-ServiceType    = 1
-StartType      = 3
-ErrorControl   = 1
-ServiceBinary  = %13%\WinQcomAudio.sys
+[WinQcomAudio_Inst.NT.HW]
+AddReg = WinQcomAudio.Security.AddReg
+
+[WinQcomAudio.Security.AddReg]
+HKR,,DeviceType,0x10001,0x0000001D
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGWGX;;;RC)"
+
+[WinQcomAudio_Inst.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_WaveSpeaker%, WinQcomAudio.I.WaveSpeaker
+AddInterface = %KSCATEGORY_RENDER%,   %KSNAME_WaveSpeaker%, WinQcomAudio.I.WaveSpeaker
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_WaveSpeaker%, WinQcomAudio.I.WaveSpeaker
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_TopoSpeaker%, WinQcomAudio.I.TopoSpeaker
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_TopoSpeaker%, WinQcomAudio.I.TopoSpeaker
+
+[WinQcomAudio.I.WaveSpeaker]
+AddReg = WinQcomAudio.I.WaveSpeaker.AddReg
+
+[WinQcomAudio.I.WaveSpeaker.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WinQcomAudio.WaveSpeaker.FriendlyName%
+
+[WinQcomAudio.I.TopoSpeaker]
+AddReg = WinQcomAudio.I.TopoSpeaker.AddReg
+
+[WinQcomAudio.I.TopoSpeaker.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WinQcomAudio.TopoSpeaker.FriendlyName%
+HKR,EP\0,%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,EP\0,%PKEY_AudioEndpoint_FormFactor%,0x00010001,0x00000001
+HKR,EP\0,%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x00000001
+HKR,EP\0,%PKEY_AudioEngine_OEMFormat%,0x00000001,41,00,00,00,28,00,00,00,FE,FF,02,00,80,BB,00,00,00,EE,02,00,04,00,10,00,16,00,10,00,03,00,00,00,01,00,00,00,00,00,10,00,80,00,00,AA,00,38,9B,71
+
+[WinQcomAudio_Inst.NT.Services]
+AddService = WinQcomAudio, 0x00000002, WinQcomAudio_Service_Inst
+
+[WinQcomAudio_Service_Inst]
+DisplayName   = %WinQcomAudio.SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\WinQcomAudio.sys
 
 [Strings]
-ManufacturerName = "WinSheng"
-DeviceDesc       = "Qualcomm SM8550 AudioReach & 6x CS35L43 Audio"
+MfgName                                = "WinSheng"
+DiskName                               = "Xiaomi Pad 6S Pro Audio Driver Disk"
+WinQcomAudio.DeviceDesc                = "Xiaomi Pad 6S Pro 6-Speaker AudioReach"
+WinQcomAudio.SvcDesc                   = "Xiaomi Pad 6S Pro ADSP AudioReach PortCls Driver"
+WinQcomAudio.WaveSpeaker.FriendlyName  = "Xiaomi Pad 6S Pro Speakers Wave"
+WinQcomAudio.TopoSpeaker.FriendlyName  = "Xiaomi Pad 6S Pro Speakers"
+
+KSNAME_WaveSpeaker                     = "WaveSpeaker"
+KSNAME_TopoSpeaker                     = "TopoSpeaker"
+Proxy.CLSID                            = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO                       = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER                      = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME                    = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY                    = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSNODETYPE_ANY                         = "{00000000-0000-0000-0000-000000000000}"
+
+PKEY_AudioEndpoint_FormFactor                = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},0"
+PKEY_AudioEndpoint_Association               = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_AudioEndpoint_Supports_EventDriven_Mode = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"
+PKEY_AudioEngine_OEMFormat                   = "{E4870E26-3CC5-4CD2-BA46-CA0A9A70ED04},3"
