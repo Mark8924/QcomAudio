@@ -1,0 +1,99 @@
+name: Build WinQcomAudio (PortCls + LPASS AudioReach ARM64)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-audio-arm64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Locate or install VS ARM64 MSVC tools
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $armCl = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe' -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $armCl) {
+              $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+              $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+              $vsPath = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
+              $p = Start-Process -FilePath $vsInstaller -ArgumentList @(
+                  'modify', '--installPath', "`"$vsPath`"", '--quiet', '--norestart', '--nocache',
+                  '--add', 'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+              ) -Wait -PassThru -NoNewWindow
+              if ($p.ExitCode -notin 0, 3010) { throw "vs_installer exited $($p.ExitCode)" }
+              $armCl = Get-ChildItem 'C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\arm64\cl.exe' -ErrorAction SilentlyContinue |
+                  Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          "MSVC_DIR=$($armCl.Directory.Parent.Parent.Parent.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Cache NuGet WDK packages
+        uses: actions/cache@v4
+        with:
+          path: C:\wdk_nuget
+          key: wdk-audio-arm64-v1
+
+      - name: Install WDK ARM64 via NuGet
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nugetDir = 'C:\wdk_nuget'
+          $kitsDir  = 'C:\winsheng_kits'
+          New-Item -ItemType Directory -Force -Path $nugetDir, $kitsDir | Out-Null
+          if (-not (Get-ChildItem $nugetDir -Directory -Filter 'Microsoft.Windows.WDK.ARM64*' -ErrorAction SilentlyContinue)) {
+            foreach ($pkg in @('Microsoft.Windows.SDK.CPP', 'Microsoft.Windows.WDK.ARM64')) {
+              nuget install $pkg -OutputDirectory $nugetDir -NonInteractive
+              if ($LASTEXITCODE -ne 0) { throw "nuget install $pkg failed" }
+            }
+          }
+          foreach ($pkgDir in (Get-ChildItem $nugetDir -Directory)) {
+            $cDir = Join-Path $pkgDir.FullName 'c'
+            if (Test-Path $cDir) { Copy-Item "$cDir\*" $kitsDir -Recurse -Force }
+          }
+          $kmVer = (Get-ChildItem (Join-Path $kitsDir 'Lib') -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'km\arm64\portcls.lib') } | Sort-Object Name -Descending | Select-Object -First 1).Name
+          "KITS_DIR=$kitsDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "KM_VER=$kmVer"     | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Compile WinQcomAudio.sys (PortCls + AudioReach ARM64)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cl   = Join-Path $env:MSVC_DIR 'bin\Hostx64\arm64\cl.exe'
+          $link = Join-Path $env:MSVC_DIR 'bin\Hostx64\arm64\link.exe'
+          $as   = Join-Path $env:MSVC_DIR 'bin\Hostx64\arm64\armasm64.exe'
+          $kmInc = Join-Path $env:KITS_DIR "Include\$env:KM_VER"
+          $kmLib = Join-Path $env:KITS_DIR "Lib\$env:KM_VER"
+          $outDir = 'out\arm64'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          & $as -o "$outDir\scm_arm64.obj" ref_s23audio\scm_arm64.asm
+          if ($LASTEXITCODE -ne 0) { throw "armasm64 failed" }
+
+          $kmDefs = @('/D_ARM64_=1', '/DARM64=1', '/D_WIN64=1', '/DWINNT=1', '/D_WIN32_WINNT=0x0A00', '/DNTDDI_VERSION=0x0A000010', '/DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1')
+          $kmIncFlags = @("/I$kmInc\km", "/I$kmInc\km\crt", "/I$kmInc\shared", "/Iref_s23audio")
+
+          & $cl /nologo /c /TC /kernel /Zl /GS- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\s23aud_hw.obj" ref_s23audio\s23aud_hw.c
+          if ($LASTEXITCODE -ne 0) { throw "cl s23aud_hw.c failed" }
+
+          & $cl /nologo /c /TP /kernel /Zl /GS- /EHs-c- /GR- /Zc:sizedDealloc- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\s23audio.obj" ref_s23audio\s23audio.cpp
+          if ($LASTEXITCODE -ne 0) { throw "cl s23audio.cpp failed" }
+
+          & $link /NOLOGO /NODEFAULTLIB /DRIVER /SUBSYSTEM:NATIVE,10.00 /MACHINE:ARM64 `
+            /ENTRY:DriverEntry /FIXED:NO /DYNAMICBASE /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF `
+            /MERGE:_TEXT=.text "/OUT:$outDir\WinQcomAudio.sys" `
+            "$outDir\s23audio.obj" "$outDir\s23aud_hw.obj" "$outDir\scm_arm64.obj" `
+            "$kmLib\km\arm64\ntoskrnl.lib" "$kmLib\km\arm64\hal.lib" "$kmLib\km\arm64\portcls.lib" "$kmLib\km\arm64\libcntpr.lib"
+          if ($LASTEXITCODE -ne 0) { throw "link WinQcomAudio.sys failed" }
+          Copy-Item ref_s23audio\s23audio.inf "$outDir\WinQcomAudio.inf"
+          Get-ChildItem $outDir | Select-Object Name, Length
+
+      - name: Upload ARM64 Audio artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: winqcomaudio-arm64
+          path: |
+            out/arm64/WinQcomAudio.sys
+            out/arm64/WinQcomAudio.inf
