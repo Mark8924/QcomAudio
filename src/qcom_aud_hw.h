@@ -1,5 +1,5 @@
 /*
- * s23aud_hw.h - SM8550 ADSP PIL + GLink + APPS-SMMU + AudioReach + Dual CS35L43 Hardware Engine
+ * qcom_aud_hw.h - SM8550 ADSP PIL + GLink + APPS-SMMU + AudioReach + Dual CS35L43 Hardware Engine
  */
 #pragma once
 
@@ -39,8 +39,8 @@ typedef UINT64  uint64_t;
 #endif
 #endif
 
-#include "s23aud_lpass_proto.h"
-#include "../s23haptics/cirrus_fw.h"
+#include "qcom_lpass_proto.h"
+#include "cirrus_fw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,7 +54,7 @@ extern "C" {
 #define CIRRUS_HALO_YM_UNPACKED_BASE 0x03400000U
 #define CIRRUS_HALO_PM_PACKED_BASE   0x03800000U
 
-S23AUD_INLINE uint32_t cirrus_halo_dsp_addr(uint16_t mem_type, uint32_t word_offset)
+QCOMAUD_INLINE uint32_t cirrus_halo_dsp_addr(uint16_t mem_type, uint32_t word_offset)
 {
     if (word_offset >= 0x00200000U) {
         return 0U;
@@ -80,36 +80,36 @@ S23AUD_INLINE uint32_t cirrus_halo_dsp_addr(uint16_t mem_type, uint32_t word_off
 }
 #endif
 
-#define S23_AUDIO_TAG             'A32S'
-#define S23_SAMPLE_RATE           48000U
-#define S23_CHANNELS              2U
-#define S23_BITS_PER_SAMPLE       16U
-#define S23_BLOCK_ALIGN           4U
-#define S23_AVG_BYTES_PER_SEC     (S23_SAMPLE_RATE * S23_BLOCK_ALIGN) /* 192000 */
-#define S23_10MS_BYTES            1920U
-#define S23_5MS_BYTES             960U
-#define S23_HW_FIFO_BYTES         128U
-#define S23_MAX_NOTIFY_EVENTS     8U
+#define QCOM_AUDIO_TAG             'ADUQ'
+#define QCOMAUD_SAMPLE_RATE           48000U
+#define QCOMAUD_CHANNELS              2U
+#define QCOMAUD_BITS_PER_SAMPLE       16U
+#define QCOMAUD_BLOCK_ALIGN           4U
+#define QCOMAUD_AVG_BYTES_PER_SEC     (QCOMAUD_SAMPLE_RATE * QCOMAUD_BLOCK_ALIGN) /* 192000 */
+#define QCOMAUD_10MS_BYTES            1920U
+#define QCOMAUD_5MS_BYTES             960U
+#define QCOMAUD_HW_FIFO_BYTES         128U
+#define QCOMAUD_MAX_NOTIFY_EVENTS     8U
 
 /* Volume range in 1/65536 dB: -96 dB to 0 dB (hardware clamped <= -6 dB in CS35L43) */
-#define S23_VOL_MIN_DB_FIXED      (-96 * 65536)
-#define S23_VOL_MAX_DB_FIXED      (0)
-#define S23_VOL_STEP_DB_FIXED     (32768)        /* 0.5 dB */
-#define S23_VOL_DEFAULT_DB_FIXED  (-18 * 65536)  /* -18 dB initial safe default */
+#define QCOMAUD_VOL_MIN_DB_FIXED      (-96 * 65536)
+#define QCOMAUD_VOL_MAX_DB_FIXED      (0)
+#define QCOMAUD_VOL_STEP_DB_FIXED     (32768)        /* 0.5 dB */
+#define QCOMAUD_VOL_DEFAULT_DB_FIXED  (-18 * 65536)  /* -18 dB initial safe default */
 
-typedef struct _S23_AUD_HW S23_AUD_HW;
+typedef struct _QCOM_AUD_HW QCOM_AUD_HW;
 
-/* Logging helpers (C:\Users\Public\s23audio.log) */
-VOID S23AudLogFmt(const char *fmt, ...);
-VOID S23AudLogFlush(VOID);
+/* Logging helpers (C:\Users\Public\qcom_audio.log) */
+VOID QcomAudLogFmt(const char *fmt, ...);
+VOID QcomAudLogFlush(VOID);
 
 /* Lifecycle */
-NTSTATUS S23AudHwCreate(S23_AUD_HW **OutHw);
-VOID     S23AudHwDestroy(S23_AUD_HW *Hw);
+NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw);
+VOID     QcomAudHwDestroy(QCOM_AUD_HW *Hw);
 
 /* Stream management (PASSIVE_LEVEL) */
-NTSTATUS S23AudHwAttachRing(
-    S23_AUD_HW *Hw,
+NTSTATUS QcomAudHwAttachRing(
+    QCOM_AUD_HW *Hw,
     PVOID       RingVa,
     ULONGLONG   RingPa,
     ULONG       RingSize,
@@ -117,25 +117,25 @@ NTSTATUS S23AudHwAttachRing(
     ULONG       NotificationCount,
     ULONG      *OutFifoBytes
 );
-VOID S23AudHwDetachRing(S23_AUD_HW *Hw);
+VOID QcomAudHwDetachRing(QCOM_AUD_HW *Hw);
 
-NTSTATUS S23AudHwStartStream(S23_AUD_HW *Hw);
-VOID     S23AudHwStopStream(S23_AUD_HW *Hw, BOOLEAN ResetPosition);
+NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw);
+VOID     QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition);
 
 /* Position & Notification Events (may be called at <= DISPATCH_LEVEL) */
-VOID S23AudHwGetPosition(
-    S23_AUD_HW *Hw,
+VOID QcomAudHwGetPosition(
+    QCOM_AUD_HW *Hw,
     ULONGLONG  *OutPlayOffset,
     ULONGLONG  *OutWriteOffset
 );
-NTSTATUS S23AudHwRegisterEvent(S23_AUD_HW *Hw, PKEVENT Event);
-NTSTATUS S23AudHwUnregisterEvent(S23_AUD_HW *Hw, PKEVENT Event);
+NTSTATUS QcomAudHwRegisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event);
+NTSTATUS QcomAudHwUnregisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event);
 
 /* Topology Volume & Mute Controls (PASSIVE_LEVEL, safe hardware ceiling enforced) */
-LONG    S23AudHwGetVolume(S23_AUD_HW *Hw, LONG Channel);
-VOID    S23AudHwSetVolume(S23_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb);
-BOOLEAN S23AudHwGetMute(S23_AUD_HW *Hw, LONG Channel);
-VOID    S23AudHwSetMute(S23_AUD_HW *Hw, LONG Channel, BOOLEAN Muted);
+LONG    QcomAudHwGetVolume(QCOM_AUD_HW *Hw, LONG Channel);
+VOID    QcomAudHwSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb);
+BOOLEAN QcomAudHwGetMute(QCOM_AUD_HW *Hw, LONG Channel);
+VOID    QcomAudHwSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted);
 
 #ifdef __cplusplus
 }

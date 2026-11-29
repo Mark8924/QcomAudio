@@ -1,5 +1,5 @@
 /*
- * s23aud_hw.c - Samsung Galaxy S23 (SM8550-AC / dm1q) Native Audio Hardware Engine
+ * qcom_aud_hw.c - Xiaomi Pad 6S Pro (SM8550 / sheng) Native Audio Hardware Engine
  *
  * Implements:
  *   - Idempotent ADSP PIL (adsp_dtb PAS 36 + RPMh xo/lcx/lmx/ldob1 + AOSS QMP + adsp PAS 1)
@@ -10,7 +10,7 @@
  *   - Real-time kernel pump thread with D-cache PoC clean, cumulative position, and period KEVENTs
  */
 #include <ntddk.h>
-#include "s23aud_hw.h"
+#include "qcom_aud_hw.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,17 +25,17 @@ typedef INT16   int16_t;
 typedef INT32   int32_t;
 #endif
 
-#include "s23aud_lpass_proto.h"
-#include "../s23haptics/cirrus_fw.h"
+#include "qcom_lpass_proto.h"
+#include "cirrus_fw.h"
 
-extern VOID  S23SmcCall(ULONGLONG Regs[8]);
-extern ULONG S23MmioRd32(const volatile VOID *Addr);
-extern VOID  S23MmioWr32(volatile VOID *Addr, ULONG Val);
-extern VOID  S23MmioWr64(volatile VOID *Addr, ULONGLONG Val);
-extern VOID  S23CleanCacheRange(const VOID *Addr, SIZE_T Len);
+extern VOID  QcomSmcCall(ULONGLONG Regs[8]);
+extern ULONG QcomMmioRd32(const volatile VOID *Addr);
+extern VOID  QcomMmioWr32(volatile VOID *Addr, ULONG Val);
+extern VOID  QcomMmioWr64(volatile VOID *Addr, ULONGLONG Val);
+extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 
 /* ============================================================================
- * Physical Memory Map & Hardware Constants (SM8550-AC / dm1q)
+ * Physical Memory Map & Hardware Constants (SM8550-AC / sheng)
  * ========================================================================== */
 #define PA_ADSP_DTB_BASE        0x9E980000ULL
 #define SZ_ADSP_DTB_REGION      0x00080000U
@@ -258,7 +258,7 @@ extern VOID  S23CleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define CS35L43_IRQ1_EINT_4         0x0001001CU
 
 /* ============================================================================
- * Bounded File Logger (C:\Users\Public\s23audio.log)
+ * Bounded File Logger (C:\Users\Public\qcom_audio.log)
  * ========================================================================== */
 #define LOG_CAP 32768U
 static KSPIN_LOCK g_logLock;
@@ -273,7 +273,7 @@ static VOID LogAppendLocked(const char *s) {
     g_logBuf[g_logPos] = 0;
 }
 
-VOID S23AudLogFmt(const char *fmt, ...) {
+VOID QcomAudLogFmt(const char *fmt, ...) {
     char tmp[320];
     va_list ap;
     va_start(ap, fmt);
@@ -296,9 +296,9 @@ VOID S23AudLogFmt(const char *fmt, ...) {
     }
 }
 
-VOID S23AudLogFlush(VOID) {
+VOID QcomAudLogFlush(VOID) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !g_logLockInit) return;
-    char *copy = (char *)ExAllocatePool2(POOL_FLAG_NON_PAGED, LOG_CAP, S23_AUDIO_TAG);
+    char *copy = (char *)ExAllocatePool2(POOL_FLAG_NON_PAGED, LOG_CAP, QCOM_AUDIO_TAG);
     if (!copy) return;
 
     ULONG len = 0U;
@@ -313,7 +313,7 @@ VOID S23AudLogFlush(VOID) {
         OBJECT_ATTRIBUTES oa;
         IO_STATUS_BLOCK isb;
         HANDLE fh = NULL;
-        RtlInitUnicodeString(&u, L"\\??\\C:\\Users\\Public\\s23audio.log");
+        RtlInitUnicodeString(&u, L"\\??\\C:\\Users\\Public\\qcom_audio.log");
         InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
         if (NT_SUCCESS(ZwCreateFile(&fh, GENERIC_WRITE | SYNCHRONIZE, &oa, &isb, NULL,
                                     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -322,7 +322,7 @@ VOID S23AudLogFlush(VOID) {
             ZwClose(fh);
         }
     }
-    ExFreePoolWithTag(copy, S23_AUDIO_TAG);
+    ExFreePoolWithTag(copy, QCOM_AUDIO_TAG);
 }
 
 /* ============================================================================
@@ -334,7 +334,7 @@ static VOID SleepMs(ULONG ms) {
     KeDelayExecutionThread(KernelMode, FALSE, &li);
 }
 
-static ULONG S23AudReadRegDword(PCWSTR ValName, ULONG DefaultVal) {
+static ULONG QcomAudReadRegDword(PCWSTR ValName, ULONG DefaultVal) {
     UNICODE_STRING uk, uv;
     OBJECT_ATTRIBUTES oa;
     HANDLE hk = NULL;
@@ -345,7 +345,7 @@ static ULONG S23AudReadRegDword(PCWSTR ValName, ULONG DefaultVal) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || !ValName) {
         return val;
     }
-    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\s23audio\\Parameters");
+    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomAudio\\Parameters");
     InitializeObjectAttributes(&oa, &uk, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     if (!NT_SUCCESS(ZwOpenKey(&hk, KEY_READ, &oa))) {
         return val;
@@ -395,11 +395,11 @@ static VOID Wr32(volatile uint8_t *b, uint32_t o, uint32_t v) {
 }
 
 static uint32_t SmmuRd32(const volatile uint8_t *b, uint32_t o) {
-    return (uint32_t)S23MmioRd32(b + o);
+    return (uint32_t)QcomMmioRd32(b + o);
 }
 
 static VOID SmmuWr32(volatile uint8_t *b, uint32_t o, uint32_t v) {
-    S23MmioWr32((volatile VOID *)(b + o), (ULONG)v);
+    QcomMmioWr32((volatile VOID *)(b + o), (ULONG)v);
 }
 
 static BOOLEAN SmmuPollMaskMs(const volatile uint8_t *b, uint32_t o, uint32_t mask, uint32_t expect, ULONG ms) {
@@ -470,7 +470,7 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
     regs[0] = fid; regs[1] = arginfo; regs[2] = a0; regs[3] = a1;
     regs[4] = a2;  regs[5] = a3;      regs[6] = 0;  regs[7] = 0;
     for (ULONG t = 0; t < 10000U; t++) {
-        S23SmcCall(regs);
+        QcomSmcCall(regs);
         if (regs[0] == 1ULL) {
             /* QCOM_SCM_INTERRUPTED: resume same QSEE session with x0=1 and preserved x6 */
             regs[0] = 1ULL;
@@ -549,7 +549,7 @@ typedef struct _APPS_SMMU_AUDIO_CTX {
     BOOLEAN  active;
 } APPS_SMMU_AUDIO_CTX;
 
-struct _S23_AUD_HW {
+struct _QCOM_AUD_HW {
     KMUTEX              CtrlLock;
     KMUTEX              I2cLock;
     KSPIN_LOCK          EventLock;
@@ -602,7 +602,7 @@ struct _S23_AUD_HW {
     uint32_t            SubmitToken;
 
     /* Registered WaveRT notification events */
-    PKEVENT             NotifyEvents[S23_MAX_NOTIFY_EVENTS];
+    PKEVENT             NotifyEvents[QCOMAUD_MAX_NOTIFY_EVENTS];
 };
 
 /* ============================================================================
@@ -859,7 +859,7 @@ static BOOLEAN AossQmpSend(const char *msg) {
 static BOOLEAN LoadElfSplitSegments(PCWSTR dirPrefix, PCWSTR imgName, uint64_t pasId,
                                     uint64_t carvePa, uint32_t carveSz,
                                     PVOID *outMetaVa, SIZE_T *outMetaSz) {
-    WCHAR *pathBuf = (WCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 320U * sizeof(WCHAR), S23_AUDIO_TAG);
+    WCHAR *pathBuf = (WCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 320U * sizeof(WCHAR), QCOM_AUDIO_TAG);
     if (!pathBuf) return FALSE;
     _snwprintf(pathBuf, 319, L"%s\\%s.mdt", dirPrefix, imgName);
     pathBuf[319] = 0;
@@ -871,28 +871,28 @@ static BOOLEAN LoadElfSplitSegments(PCWSTR dirPrefix, PCWSTR imgName, uint64_t p
                                FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
                                FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     if (!NT_SUCCESS(st)) {
-        S23AudLogFmt("[PIL] Open %S failed st=0x%08x\r\n", pathBuf, st);
-        ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG);
+        QcomAudLogFmt("[PIL] Open %S failed st=0x%08x\r\n", pathBuf, st);
+        ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG);
         return FALSE;
     }
 
-    uint8_t *mdt = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 65536U, S23_AUDIO_TAG);
-    if (!mdt) { ZwClose(fh); ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG); return FALSE; }
+    uint8_t *mdt = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 65536U, QCOM_AUDIO_TAG);
+    if (!mdt) { ZwClose(fh); ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG); return FALSE; }
     LARGE_INTEGER off0; off0.QuadPart = 0;
     st = ZwReadFile(fh, NULL, NULL, NULL, &isb, mdt, 65536U, &off0, NULL);
     ZwClose(fh);
     ULONG mdtLen = (ULONG)isb.Information;
     if (!NT_SUCCESS(st) || mdtLen < 52U || mdt[0] != 0x7F || mdt[1] != 'E' || mdt[2] != 'L' || mdt[3] != 'F') {
-        S23AudLogFmt("[PIL] Invalid ELF mdt %S len=%u\r\n", imgName, mdtLen);
-        ExFreePoolWithTag(mdt, S23_AUDIO_TAG);
-        ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG);
+        QcomAudLogFmt("[PIL] Invalid ELF mdt %S len=%u\r\n", imgName, mdtLen);
+        ExFreePoolWithTag(mdt, QCOM_AUDIO_TAG);
+        ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG);
         return FALSE;
     }
 
     uint32_t phoff = Le32(mdt + 28), phnum = Le16(mdt + 44);
     if (phoff + phnum * 32U > mdtLen) {
-        ExFreePoolWithTag(mdt, S23_AUDIO_TAG);
-        ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG);
+        ExFreePoolWithTag(mdt, QCOM_AUDIO_TAG);
+        ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG);
         return FALSE;
     }
 
@@ -908,8 +908,8 @@ static BOOLEAN LoadElfSplitSegments(PCWSTR dirPrefix, PCWSTR imgName, uint64_t p
         if (e > maxPa) maxPa = e;
     }
     if (minPa >= maxPa || (maxPa - minPa) > (uint64_t)carveSz) {
-        ExFreePoolWithTag(mdt, S23_AUDIO_TAG);
-        ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG);
+        ExFreePoolWithTag(mdt, QCOM_AUDIO_TAG);
+        ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG);
         return FALSE;
     }
 
@@ -917,8 +917,8 @@ static BOOLEAN LoadElfSplitSegments(PCWSTR dirPrefix, PCWSTR imgName, uint64_t p
     uint64_t metaPa = 0;
     PVOID metaVa = AllocContig36(metaBytes, &metaPa);
     if (!metaVa) {
-        ExFreePoolWithTag(mdt, S23_AUDIO_TAG);
-        ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG);
+        ExFreePoolWithTag(mdt, QCOM_AUDIO_TAG);
+        ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG);
         return FALSE;
     }
     RtlCopyMemory(metaVa, mdt, mdtLen);
@@ -927,24 +927,24 @@ static BOOLEAN LoadElfSplitSegments(PCWSTR dirPrefix, PCWSTR imgName, uint64_t p
     ULONGLONG r0 = ~0ULL, r1 = 0;
     (void)ScmCall64(0x42000201ULL, 2ULL | (2ULL << 6), pasId, metaPa, 0ULL, 0ULL, &r0, &r1);
     if (r0 != 0 || r1 != 0) {
-        S23AudLogFmt("[PIL] PAS_INIT_IMAGE(%llu) failed r0=0x%llx r1=0x%llx\r\n", pasId, r0, r1);
+        QcomAudLogFmt("[PIL] PAS_INIT_IMAGE(%llu) failed r0=0x%llx r1=0x%llx\r\n", pasId, r0, r1);
         MmFreeContiguousMemorySpecifyCache(metaVa, metaBytes, MmNonCached);
-        ExFreePoolWithTag(mdt, S23_AUDIO_TAG);
-        ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG);
+        ExFreePoolWithTag(mdt, QCOM_AUDIO_TAG);
+        ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG);
         return FALSE;
     }
     if (reloc) {
         (void)ScmCall64(0x42000202ULL, 3ULL, pasId, carvePa, maxPa - minPa, 0ULL, &r0, &r1);
         if (r0 != 0 || r1 != 0) {
-            S23AudLogFmt("[PIL] PAS_MEM_SETUP(%llu) failed r0=0x%llx r1=0x%llx\r\n", pasId, r0, r1);
+            QcomAudLogFmt("[PIL] PAS_MEM_SETUP(%llu) failed r0=0x%llx r1=0x%llx\r\n", pasId, r0, r1);
             MmFreeContiguousMemorySpecifyCache(metaVa, metaBytes, MmNonCached);
-            ExFreePoolWithTag(mdt, S23_AUDIO_TAG);
-            ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG);
+            ExFreePoolWithTag(mdt, QCOM_AUDIO_TAG);
+            ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG);
             return FALSE;
         }
     }
 
-    uint8_t *chunk = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 65536U, S23_AUDIO_TAG);
+    uint8_t *chunk = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 65536U, QCOM_AUDIO_TAG);
     BOOLEAN ok = (chunk != NULL);
     uint64_t baseOffset = reloc ? minPa : carvePa;
     for (uint32_t i = 0; i < phnum && ok; i++) {
@@ -991,9 +991,9 @@ static BOOLEAN LoadElfSplitSegments(PCWSTR dirPrefix, PCWSTR imgName, uint64_t p
         UnmapIo(&dst, mapSz);
     }
 
-    if (chunk) ExFreePoolWithTag(chunk, S23_AUDIO_TAG);
-    ExFreePoolWithTag(mdt, S23_AUDIO_TAG);
-    ExFreePoolWithTag(pathBuf, S23_AUDIO_TAG);
+    if (chunk) ExFreePoolWithTag(chunk, QCOM_AUDIO_TAG);
+    ExFreePoolWithTag(mdt, QCOM_AUDIO_TAG);
+    ExFreePoolWithTag(pathBuf, QCOM_AUDIO_TAG);
     if (!ok) {
         MmFreeContiguousMemorySpecifyCache(metaVa, metaBytes, MmNonCached);
         return FALSE;
@@ -1004,7 +1004,7 @@ static BOOLEAN LoadElfSplitSegments(PCWSTR dirPrefix, PCWSTR imgName, uint64_t p
 }
 
 static BOOLEAN BootAdspFresh(VOID) {
-    PCWSTR fwDir = L"\\??\\C:\\Windows\\System32\\drivers\\s23audio\\fw";
+    PCWSTR fwDir = L"\\??\\C:\\Windows\\System32\\drivers\\sheng_adsp";
 
     /* If ADSP was previously booted in this session, shut it down cleanly and zero GLink descriptors */
     volatile uint8_t *smemPre = MapIo(PA_SMEM_BASE, SZ_SMEM);
@@ -1021,7 +1021,7 @@ static BOOLEAN BootAdspFresh(VOID) {
                 __dmb(_ARM64_BARRIER_SY);
             }
             SleepMs(50U);
-            S23AudLogFmt("[PIL] Clean reset of prior ADSP session\r\n");
+            QcomAudLogFmt("[PIL] Clean reset of prior ADSP session\r\n");
         }
         UnmapIo(&smemPre, SZ_SMEM);
     }
@@ -1055,23 +1055,23 @@ static BOOLEAN BootAdspFresh(VOID) {
     UnmapIo((volatile uint8_t **)&db, SZ_CMD_DB);
 
     if (!AossQmpSend("{class: image, res: load_state, name: adsp, val: on}")) {
-        S23AudLogFmt("[PIL] AOSS QMP adsp=on failed\r\n");
-        S23AudLogFlush();
+        QcomAudLogFmt("[PIL] AOSS QMP adsp=on failed\r\n");
+        QcomAudLogFlush();
         return FALSE;
     }
-    S23AudLogFmt("[PIL] RPMh + AOSS QMP adsp=on OK\r\n");
-    S23AudLogFlush();
+    QcomAudLogFmt("[PIL] RPMh + AOSS QMP adsp=on OK\r\n");
+    QcomAudLogFlush();
 
     PVOID dtbMetaVa = NULL; SIZE_T dtbMetaSz = 0;
     if (!LoadElfSplitSegments(fwDir, L"adsp_dtb", PAS_ID_ADSP_DTB, PA_ADSP_DTB_BASE, SZ_ADSP_DTB_REGION,
                               &dtbMetaVa, &dtbMetaSz)) {
-        S23AudLogFlush();
+        QcomAudLogFlush();
         return FALSE;
     }
     ULONGLONG r0 = ~0ULL, r1 = 0;
     (void)ScmCall64(0x42000205ULL, 1ULL, PAS_ID_ADSP_DTB, 0ULL, 0ULL, 0ULL, &r0, &r1);
-    S23AudLogFmt("[PIL] PAS_AUTH_AND_RESET(36) r0=0x%llx r1=0x%llx\r\n", r0, r1);
-    S23AudLogFlush();
+    QcomAudLogFmt("[PIL] PAS_AUTH_AND_RESET(36) r0=0x%llx r1=0x%llx\r\n", r0, r1);
+    QcomAudLogFlush();
     if (r0 != 0 || r1 != 0) {
         MmFreeContiguousMemorySpecifyCache(dtbMetaVa, dtbMetaSz, MmNonCached);
         return FALSE;
@@ -1081,12 +1081,12 @@ static BOOLEAN BootAdspFresh(VOID) {
     if (!LoadElfSplitSegments(fwDir, L"adsp", PAS_ID_ADSP, PA_ADSP_FW_BASE, SZ_ADSP_FW_REGION,
                               &fwMetaVa, &fwMetaSz)) {
         MmFreeContiguousMemorySpecifyCache(dtbMetaVa, dtbMetaSz, MmNonCached);
-        S23AudLogFlush();
+        QcomAudLogFlush();
         return FALSE;
     }
     (void)ScmCall64(0x42000205ULL, 1ULL, PAS_ID_ADSP, 0ULL, 0ULL, 0ULL, &r0, &r1);
-    S23AudLogFmt("[PIL] PAS_AUTH_AND_RESET(1) r0=0x%llx r1=0x%llx\r\n", r0, r1);
-    S23AudLogFlush();
+    QcomAudLogFmt("[PIL] PAS_AUTH_AND_RESET(1) r0=0x%llx r1=0x%llx\r\n", r0, r1);
+    QcomAudLogFlush();
     MmFreeContiguousMemorySpecifyCache(fwMetaVa, fwMetaSz, MmNonCached);
     MmFreeContiguousMemorySpecifyCache(dtbMetaVa, dtbMetaSz, MmNonCached);
     if (r0 != 0 || r1 != 0) {
@@ -1103,11 +1103,11 @@ static BOOLEAN BootAdspFresh(VOID) {
         BOOLEAN smpOk = ReadSmp2pEntry(smem, SMEM_SMP2P_ADSP_IN, "slave-kernel", &sv);
         BOOLEAN f1Ok  = SmemFindItem(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_GLINK_FIFO_1, &fo, &fs);
         if (smpOk && (sv & 1U)) {
-            S23AudLogFmt("[PIL] ADSP fatal SMP2P bit set sv=0x%x\r\n", sv);
+            QcomAudLogFmt("[PIL] ADSP fatal SMP2P bit set sv=0x%x\r\n", sv);
             break;
         }
         if (f1Ok && fs >= 4096U) {
-            S23AudLogFmt("[PIL] ADSP ready in %ums (FIFO1 sz=%u)\r\n", w * 10U + 350U, fs);
+            QcomAudLogFmt("[PIL] ADSP ready in %ums (FIFO1 sz=%u)\r\n", w * 10U + 350U, fs);
             ready = TRUE;
             break;
         }
@@ -1383,7 +1383,7 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g) {
         SleepMs(5U);
     }
     GlinkSendMsg8(g, GLINK_CMD_SIGNALS, g->lcid, NATIVE_DTR_SIG | NATIVE_CTS_SIG);
-    S23AudLogFmt("[GLINK] open(adsp_apps) local=%d remote=%d rcid=%u r_intents=%u\r\n",
+    QcomAudLogFmt("[GLINK] open(adsp_apps) local=%d remote=%d rcid=%u r_intents=%u\r\n",
                  g->ch_opened_local ? 1 : 0, g->ch_opened_remote ? 1 : 0, g->rcid, g->riid_cnt);
     return (g->ch_opened_local && g->ch_opened_remote && g->riid_cnt > 0U);
 }
@@ -1442,7 +1442,7 @@ static BOOLEAN GlinkSendData(GLINK_CTX *g, const void *buf, uint32_t len) {
 static BOOLEAN GprSendSync(GLINK_CTX *g, uint32_t dstPort, uint32_t srcPort, uint32_t token,
                            uint32_t opcode, const void *pay, uint32_t plen, uint32_t expRspOp) {
     uint32_t total = 24U + plen;
-    uint8_t *pkt = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, total, S23_AUDIO_TAG);
+    uint8_t *pkt = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, total, QCOM_AUDIO_TAG);
     if (!pkt) return FALSE;
     uint32_t hdr0 = (6U << 4) | ((total & 0xFFFFFFU) << 8);
     RtlCopyMemory(pkt + 0, &hdr0, 4);
@@ -1455,17 +1455,17 @@ static BOOLEAN GprSendSync(GLINK_CTX *g, uint32_t dstPort, uint32_t srcPort, uin
 
     g->rsp_valid = FALSE;
     BOOLEAN ok = GlinkSendData(g, pkt, total);
-    ExFreePoolWithTag(pkt, S23_AUDIO_TAG);
+    ExFreePoolWithTag(pkt, QCOM_AUDIO_TAG);
     if (!ok) return FALSE;
 
     for (ULONG w = 0; w < 400U && !g->rsp_valid; w++) { GlinkPollOnce(g); SleepMs(5U); }
     if (!g->rsp_valid) {
-        S23AudLogFmt("[GPR] Timeout op=0x%08x dst=0x%x\r\n", opcode, dstPort);
+        QcomAudLogFmt("[GPR] Timeout op=0x%08x dst=0x%x\r\n", opcode, dstPort);
         return FALSE;
     }
     if (expRspOp != 0U && g->rsp_hdr_op != expRspOp && g->rsp_hdr_op != GPR_IBASIC_RSP_RESULT) return FALSE;
     if (opcode != APM_CMD_GET_SPF_STATE && g->rsp_status != 0U) {
-        S23AudLogFmt("[GPR] Err op=0x%08x st=0x%x\r\n", opcode, g->rsp_status);
+        QcomAudLogFmt("[GPR] Err op=0x%08x st=0x%x\r\n", opcode, g->rsp_status);
         return FALSE;
     }
     return TRUE;
@@ -1527,7 +1527,7 @@ static uint32_t PutProp(uint8_t *p, uint32_t off, uint32_t id, uint32_t val) {
 }
 
 static BOOLEAN TryGraphOpenCfg(GLINK_CTX *g, uint32_t streamCap, uint32_t devCap, uint32_t devDir) {
-    uint8_t *buf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024U, S23_AUDIO_TAG);
+    uint8_t *buf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 1024U, QCOM_AUDIO_TAG);
     if (!buf) return FALSE;
     uint32_t o = 16U;
 
@@ -1614,13 +1614,13 @@ static BOOLEAN TryGraphOpenCfg(GLINK_CTX *g, uint32_t streamCap, uint32_t devCap
     PutU32(buf, 12U, o - 16U);
     BOOLEAN ok = GprSendSync(g, APM_MODULE_INSTANCE_ID, APM_MODULE_INSTANCE_ID, 0x10U,
                              APM_CMD_GRAPH_OPEN, buf, o, 0U);
-    ExFreePoolWithTag(buf, S23_AUDIO_TAG);
+    ExFreePoolWithTag(buf, QCOM_AUDIO_TAG);
     return ok;
 }
 
 static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t allocSz, uint32_t *outMemHandle) {
     if (!TryGraphOpenCfg(g, APM_CONTAINER_TYPE_ID_GC, APM_CONTAINER_TYPE_ID_GC, 2U)) {
-        S23AudLogFmt("[AR] GRAPH_OPEN failed\r\n");
+        QcomAudLogFmt("[AR] GRAPH_OPEN failed\r\n");
         return FALSE;
     }
 
@@ -1632,7 +1632,7 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
     if (!GprSendSync(g, APM_MODULE_INSTANCE_ID, APM_MODULE_INSTANCE_ID, 0x11U,
                      APM_CMD_SHARED_MEM_MAP_REGIONS, mp, sizeof(mp), APM_CMD_RSP_SHARED_MEM_MAP_REGIONS) ||
         g->rsp_pay_len < 4U) {
-        S23AudLogFmt("[AR] SHARED_MEM_MAP failed\r\n");
+        QcomAudLogFmt("[AR] SHARED_MEM_MAP failed\r\n");
         return FALSE;
     }
     *outMemHandle = Le32(g->rsp_pay);
@@ -1645,7 +1645,7 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
     k = PutU16(cfg, k, 2U); k = PutU16(cfg, k, 1U); k += 4U; /* I2S_SD1=2, WS_INTERNAL=1 */
     k = PutU32(cfg, k, MIID_I2S_SINK); k = PutU32(cfg, k, PARAM_ID_HW_EP_MF_CFG);
     k = PutU32(cfg, k, 16U); k = PutU32(cfg, k, 0U);
-    k = PutU32(cfg, k, S23_SAMPLE_RATE);
+    k = PutU32(cfg, k, QCOMAUD_SAMPLE_RATE);
     k = PutU16(cfg, k, 16U); k = PutU16(cfg, k, 2U);
     k = PutU32(cfg, k, 1U); k += 4U;
     k = PutU32(cfg, k, MIID_I2S_SINK); k = PutU32(cfg, k, PARAM_ID_HW_EP_FS_FACTOR);
@@ -1674,7 +1674,7 @@ static BOOLEAN ArOpenAndStartGraph(GLINK_CTX *g, uint64_t dspDmaAddr, uint32_t a
     k = PutU32(mf, k, MIID_WR_SHMEM); k = PutU32(mf, k, PARAM_ID_MEDIA_FORMAT);
     k = PutU32(mf, k, 32U); k = PutU32(mf, k, 0U);
     k = PutU32(mf, k, 1U); k = PutU32(mf, k, MEDIA_FMT_ID_PCM); k = PutU32(mf, k, 20U);
-    k = PutU32(mf, k, S23_SAMPLE_RATE);
+    k = PutU32(mf, k, QCOMAUD_SAMPLE_RATE);
     k = PutU16(mf, k, 16U); k = PutU16(mf, k, 1U); k = PutU16(mf, k, 16U);
     k = PutU16(mf, k, 15U); k = PutU16(mf, k, 1U); k = PutU16(mf, k, 2U);
     mf[k++] = 1U; mf[k++] = 2U;
@@ -1750,7 +1750,7 @@ static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
             uint32_t id   = smr & 0x7FFFU;
             uint32_t mask = (smr >> 16) & 0x7FFFU;
             if (((0x1001U ^ id) & ~(mask | 0x0080U)) == 0U || ((0x1061U ^ id) & ~mask) == 0U) {
-                S23AudLogFmt("[SMMU] SID 0x1001/0x1061 already mapped in SMR[%u]\r\n", i);
+                QcomAudLogFmt("[SMMU] SID 0x1001/0x1061 already mapped in SMR[%u]\r\n", i);
                 UnmapIo(&ctx->smmu, SZ_APPS_SMMU);
                 return FALSE;
             }
@@ -1805,7 +1805,7 @@ static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
     SmmuWr32(ctx->smmu, 0x070U, 0U);
     (void)SmmuPollMaskMs(ctx->smmu, 0x074U, 1U, 0U, 10U);
     ctx->active = TRUE;
-    S23AudLogFmt("[SMMU] Identity bypass CB[%u] SMR(%u,%u) ready sGFSR=0x%x\r\n",
+    QcomAudLogFmt("[SMMU] Identity bypass CB[%u] SMR(%u,%u) ready sGFSR=0x%x\r\n",
                  cbIdx, s0, s1, SmmuRd32(ctx->smmu, 0x048U));
     return TRUE;
 }
@@ -1955,7 +1955,7 @@ static uint32_t ComputeCsAmpCtrl(LONG fixedDb, BOOLEAN muted) {
     return (1U << 15) | (vol11 << 3);
 }
 
-static VOID CsApplyChannelVolumeLocked(S23_AUD_HW *Hw, int ch) {
+static VOID CsApplyChannelVolumeLocked(QCOM_AUD_HW *Hw, int ch) {
     if (!Hw->AmpsPowered) return;
     volatile uint8_t *bus = (ch == 0) ? Hw->SeTop : Hw->Se6;
     if (!bus) return;
@@ -1972,16 +1972,16 @@ static VOID UnlockMutex(PKMUTEX m) {
     (void)KeReleaseMutex(m, FALSE);
 }
 
-#define S23AUD_SPKPROT_MAX_FW_BYTES 131072U
+#define QCOMAUD_SPKPROT_MAX_FW_BYTES 131072U
 
-typedef struct _S23_WMFW_INSPECT_SCRATCH {
+typedef struct _QCOMAUD_WMFW_INSPECT_SCRATCH {
     cirrus_wmfw_summary Summary;
     cirrus_wmfw_iter    Iter;
     cirrus_wmfw_region  Region;
-    uint8_t             FwBuf[S23AUD_SPKPROT_MAX_FW_BYTES];
-} S23_WMFW_INSPECT_SCRATCH;
+    uint8_t             FwBuf[QCOMAUD_SPKPROT_MAX_FW_BYTES];
+} QCOMAUD_WMFW_INSPECT_SCRATCH;
 
-static VOID InspectOneCs35l43Wmfw(PCWSTR Path, uint8_t I2cAddr, S23_WMFW_INSPECT_SCRATCH *Scratch) {
+static VOID InspectOneCs35l43Wmfw(PCWSTR Path, uint8_t I2cAddr, QCOMAUD_WMFW_INSPECT_SCRATCH *Scratch) {
     UNICODE_STRING u;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK isb;
@@ -1994,24 +1994,24 @@ static VOID InspectOneCs35l43Wmfw(PCWSTR Path, uint8_t I2cAddr, S23_WMFW_INSPECT
                                FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
                                FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
     if (!NT_SUCCESS(st)) {
-        S23AudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw open %S skipped st=0x%08x (keeping ASP bypass 0x08 & -6.0 dB ceiling)\r\n",
+        QcomAudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw open %S skipped st=0x%08x (keeping ASP bypass 0x08 & -6.0 dB ceiling)\r\n",
                      I2cAddr, Path, st);
         return;
     }
 
     off0.QuadPart = 0;
-    st = ZwReadFile(fh, NULL, NULL, NULL, &isb, Scratch->FwBuf, S23AUD_SPKPROT_MAX_FW_BYTES, &off0, NULL);
+    st = ZwReadFile(fh, NULL, NULL, NULL, &isb, Scratch->FwBuf, QCOMAUD_SPKPROT_MAX_FW_BYTES, &off0, NULL);
     ZwClose(fh);
     ULONG fwLen = (ULONG)isb.Information;
     if (!NT_SUCCESS(st) || fwLen == 0U) {
-        S23AudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw read %S failed st=0x%08x len=%u\r\n",
+        QcomAudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw read %S failed st=0x%08x len=%u\r\n",
                      I2cAddr, Path, st, fwLen);
         return;
     }
 
     int vrc = cirrus_wmfw_validate(Scratch->FwBuf, (size_t)fwLen, &Scratch->Summary, NULL, NULL);
     if (vrc != CIRRUS_FW_OK) {
-        S23AudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw validate %S failed rc=%d (%s) err_off=%u\r\n",
+        QcomAudLogFmt("[CS35L43 @0x%02x] InspectSpkProtFw validate %S failed rc=%d (%s) err_off=%u\r\n",
                      I2cAddr, Path, vrc, cirrus_fw_strerror(vrc), (ULONG)Scratch->Summary.error_offset);
         return;
     }
@@ -2027,7 +2027,7 @@ static VOID InspectOneCs35l43Wmfw(PCWSTR Path, uint8_t I2cAddr, S23_WMFW_INSPECT
         uint32_t haloAddr = cirrus_halo_dsp_addr(Scratch->Region.type, Scratch->Region.offset);
         if (haloAddr != 0U) {
             if (memRegCount < 4U) {
-                S23AudLogFmt("[CS35L43 @0x%02x] WMFW mem_reg[%u] type=0x%02x(%s) word_off=0x%06x halo_i2c_addr=0x%08x len=%u\r\n",
+                QcomAudLogFmt("[CS35L43 @0x%02x] WMFW mem_reg[%u] type=0x%02x(%s) word_off=0x%06x halo_i2c_addr=0x%08x len=%u\r\n",
                              I2cAddr, memRegCount, Scratch->Region.type,
                              cirrus_wmfw_region_name(Scratch->Region.type),
                              Scratch->Region.offset, haloAddr, Scratch->Region.len);
@@ -2038,7 +2038,7 @@ static VOID InspectOneCs35l43Wmfw(PCWSTR Path, uint8_t I2cAddr, S23_WMFW_INSPECT
         }
     }
 
-    S23AudLogFmt("[CS35L43 @0x%02x] WMFW %S OK: core=%u ver=%u rev=0x%04x regions=%u (mem=%u alg=%u coeffs=%u) mem_bytes=%llu total_payload=%u halo_i2c=[0x%08x..0x%08x] (raw ASP bypass 0x08 & -6.0 dB cap kept)\r\n",
+    QcomAudLogFmt("[CS35L43 @0x%02x] WMFW %S OK: core=%u ver=%u rev=0x%04x regions=%u (mem=%u alg=%u coeffs=%u) mem_bytes=%llu total_payload=%u halo_i2c=[0x%08x..0x%08x] (raw ASP bypass 0x08 & -6.0 dB cap kept)\r\n",
                  I2cAddr, Path,
                  Scratch->Summary.hdr.core, Scratch->Summary.hdr.ver, Scratch->Summary.hdr.rev,
                  regCount, Scratch->Summary.mem_regions, Scratch->Summary.alg_regions,
@@ -2046,23 +2046,23 @@ static VOID InspectOneCs35l43Wmfw(PCWSTR Path, uint8_t I2cAddr, S23_WMFW_INSPECT
                  totalPayload, firstHaloAddr, lastHaloAddr);
 }
 
-static VOID InspectCs35l43SpkProtFwLocked(S23_AUD_HW *Hw) {
-    Hw->InspectSpkProtFw = S23AudReadRegDword(L"InspectSpkProtFw", Hw->InspectSpkProtFw);
+static VOID InspectCs35l43SpkProtFwLocked(QCOM_AUD_HW *Hw) {
+    Hw->InspectSpkProtFw = QcomAudReadRegDword(L"InspectSpkProtFw", Hw->InspectSpkProtFw);
     if (Hw->InspectSpkProtFw != 1U) {
         return;
     }
-    S23_WMFW_INSPECT_SCRATCH *scratch = (S23_WMFW_INSPECT_SCRATCH *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(S23_WMFW_INSPECT_SCRATCH), S23_AUDIO_TAG);
+    QCOMAUD_WMFW_INSPECT_SCRATCH *scratch = (QCOMAUD_WMFW_INSPECT_SCRATCH *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, sizeof(QCOMAUD_WMFW_INSPECT_SCRATCH), QCOM_AUDIO_TAG);
     if (!scratch) {
-        S23AudLogFmt("[CS35L43] InspectSpkProtFw pool alloc failed\r\n");
+        QcomAudLogFmt("[CS35L43] InspectSpkProtFw pool alloc failed\r\n");
         return;
     }
-    InspectOneCs35l43Wmfw(L"\\SystemRoot\\System32\\drivers\\s23fw\\cs35l43-bot-dsp1-spk-prot.wmfw", 0x40U, scratch);
-    InspectOneCs35l43Wmfw(L"\\SystemRoot\\System32\\drivers\\s23fw\\cs35l43-rcv-dsp1-spk-prot.wmfw", 0x41U, scratch);
-    ExFreePoolWithTag(scratch, S23_AUDIO_TAG);
+    InspectOneCs35l43Wmfw(L"\\SystemRoot\\System32\\drivers\\sheng_adsp\\cs35l43-bot-dsp1-spk-prot.wmfw", 0x40U, scratch);
+    InspectOneCs35l43Wmfw(L"\\SystemRoot\\System32\\drivers\\sheng_adsp\\cs35l43-rcv-dsp1-spk-prot.wmfw", 0x41U, scratch);
+    ExFreePoolWithTag(scratch, QCOM_AUDIO_TAG);
 }
 
-static BOOLEAN InitCs35l43PairLocked(S23_AUD_HW *Hw) {
+static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
     /* sheng 6x CS35L43: ch=0 -> SeTop (QUP1 SE5 @0x40..0x42, slot 0), ch=1 -> Se6 (QUP2 SE0 @0x40..0x42, slot 1) */
     volatile uint8_t *buses[2] = { Hw->SeTop, Hw->Se6 };
     ULONG upCount = 0;
@@ -2075,7 +2075,7 @@ static BOOLEAN InitCs35l43PairLocked(S23_AUD_HW *Hw) {
         for (uint8_t a = 0x40U; a <= 0x42U; a++) {
             uint32_t did = 0, err = 0;
             if ((err = CsReadReg32(se, a, CS35L43_DEVID, &did)) != 0U || (did & 0xFFFFFFU) != 0x035A42U) {
-                S23AudLogFmt("[CS35L43 bus%d @0x%02x] Bad DEVID=0x%08x err=0x%x\r\n", ch, a, did, err);
+                QcomAudLogFmt("[CS35L43 bus%d @0x%02x] Bad DEVID=0x%08x err=0x%x\r\n", ch, a, did, err);
                 continue;
             }
             err |= CsWriteReg32(se, a, CS35L43_TST_DAC_MSM_CFG, 0x11330000U);
@@ -2114,7 +2114,7 @@ static BOOLEAN InitCs35l43PairLocked(S23_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x31U, 0x21U);
             SleepMs(4U);
             err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
-            S23AudLogFmt("[CS35L43 bus%d @0x%02x] up err=0x%x\r\n", ch, a, err);
+            QcomAudLogFmt("[CS35L43 bus%d @0x%02x] up err=0x%x\r\n", ch, a, err);
             if (err == 0U) upCount++;
         }
     }
@@ -2122,14 +2122,14 @@ static BOOLEAN InitCs35l43PairLocked(S23_AUD_HW *Hw) {
     return (upCount > 0);
 }
 
-static BOOLEAN CsPowerUpPair(S23_AUD_HW *Hw) {
+static BOOLEAN CsPowerUpPair(QCOM_AUD_HW *Hw) {
     LockMutex(&Hw->I2cLock);
     BOOLEAN ok = InitCs35l43PairLocked(Hw);
     UnlockMutex(&Hw->I2cLock);
     return ok;
 }
 
-static VOID CsPowerDownPair(S23_AUD_HW *Hw) {
+static VOID CsPowerDownPair(QCOM_AUD_HW *Hw) {
     LockMutex(&Hw->I2cLock);
     if (Hw->AmpsPowered) {
         volatile uint8_t *buses[2] = { Hw->SeTop, Hw->Se6 };
@@ -2157,10 +2157,10 @@ static VOID CsPowerDownPair(S23_AUD_HW *Hw) {
 /* ============================================================================
  * Real-Time Pump Thread (0% CPU when idle, 1ms polling during KSSTATE_RUN)
  * ========================================================================== */
-static VOID SignalNotificationEvents(S23_AUD_HW *Hw) {
+static VOID SignalNotificationEvents(QCOM_AUD_HW *Hw) {
     KIRQL irql;
     KeAcquireSpinLock(&Hw->EventLock, &irql);
-    for (ULONG i = 0; i < S23_MAX_NOTIFY_EVENTS; i++) {
+    for (ULONG i = 0; i < QCOMAUD_MAX_NOTIFY_EVENTS; i++) {
         if (Hw->NotifyEvents[i]) {
             KeSetEvent(Hw->NotifyEvents[i], IO_SOUND_INCREMENT, FALSE);
         }
@@ -2168,14 +2168,14 @@ static VOID SignalNotificationEvents(S23_AUD_HW *Hw) {
     KeReleaseSpinLock(&Hw->EventLock, irql);
 }
 
-static BOOLEAN SubmitOneChunk(S23_AUD_HW *Hw) {
+static BOOLEAN SubmitOneChunk(QCOM_AUD_HW *Hw) {
     uint32_t off = Hw->NextSubmitOff;
     uint32_t sz  = Hw->ChunkBytes;
     if (off + sz > Hw->RingSize) {
         off = 0U;
     }
     /* Clean CPU D-cache lines for this chunk to PoC so non-coherent ADSP DMA sees fresh PCM */
-    S23CleanCacheRange(Hw->RingVa + off, sz);
+    QcomCleanCacheRange(Hw->RingVa + off, sz);
 
     uint64_t bpa = Hw->DspDmaAddr + (uint64_t)off;
     uint8_t db[44]; RtlZeroMemory(db, sizeof(db));
@@ -2205,8 +2205,8 @@ static BOOLEAN SubmitOneChunk(S23_AUD_HW *Hw) {
     return TRUE;
 }
 
-static VOID S23AudPumpThreadProc(PVOID Context) {
-    S23_AUD_HW *Hw = (S23_AUD_HW *)Context;
+static VOID QcomAudPumpThreadProc(PVOID Context) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)Context;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 4);
 
     while (!InterlockedCompareExchange(&Hw->PumpTerminate, 0, 0)) {
@@ -2269,18 +2269,18 @@ static VOID S23AudPumpThreadProc(PVOID Context) {
 /* ============================================================================
  * Ensure ADSP + GLink + SPF Ready (Idempotent / Lazy-capable)
  * ========================================================================== */
-static BOOLEAN EnsureAdspReadyLocked(S23_AUD_HW *Hw) {
+static BOOLEAN EnsureAdspReadyLocked(QCOM_AUD_HW *Hw) {
     if (Hw->AdspReady && Hw->GlinkOpen) return TRUE;
 
     if (!BootAdspFresh()) {
-        S23AudLogFmt("[HW] BootAdspFresh failed\r\n");
-        S23AudLogFlush();
+        QcomAudLogFmt("[HW] BootAdspFresh failed\r\n");
+        QcomAudLogFlush();
         return FALSE;
     }
     if (!GlinkInitAndOpen(&Hw->Glink)) {
-        S23AudLogFmt("[HW] GlinkInitAndOpen failed\r\n");
+        QcomAudLogFmt("[HW] GlinkInitAndOpen failed\r\n");
         GlinkClose(&Hw->Glink);
-        S23AudLogFlush();
+        QcomAudLogFlush();
         return FALSE;
     }
     Hw->GlinkOpen = TRUE;
@@ -2296,16 +2296,16 @@ static BOOLEAN EnsureAdspReadyLocked(S23_AUD_HW *Hw) {
         SleepMs(100U);
     }
     if (!spfUp) {
-        S23AudLogFmt("[HW] SPF not ready\r\n");
+        QcomAudLogFmt("[HW] SPF not ready\r\n");
         GlinkClose(&Hw->Glink);
         Hw->GlinkOpen = FALSE;
-        S23AudLogFlush();
+        QcomAudLogFlush();
         return FALSE;
     }
 
     Hw->AdspReady = TRUE;
-    S23AudLogFmt("[HW] ADSP + GLink + SPF READY!\r\n");
-    S23AudLogFlush();
+    QcomAudLogFmt("[HW] ADSP + GLink + SPF READY!\r\n");
+    QcomAudLogFlush();
     return TRUE;
 }
 
@@ -2314,7 +2314,7 @@ static BOOLEAN EnsureAdspReadyLocked(S23_AUD_HW *Hw) {
  * ========================================================================== */
 static BOOLEAN ProbeWhitelistedReg32(const volatile uint8_t *base, uint32_t basePa, uint32_t off, uint32_t *outVal) {
     uint32_t pa = basePa + off;
-    if (!base || !s23aud_lpass_probe_read_allowed(pa, 4U)) {
+    if (!base || !qcomaud_lpass_probe_read_allowed(pa, 4U)) {
         if (outVal) *outVal = 0xFFFFFFFFU;
         return FALSE;
     }
@@ -2322,104 +2322,104 @@ static BOOLEAN ProbeWhitelistedReg32(const volatile uint8_t *base, uint32_t base
     return TRUE;
 }
 
-static VOID ProbeLpassVaTxMacrosLocked(S23_AUD_HW *Hw) {
+static VOID ProbeLpassVaTxMacrosLocked(QCOM_AUD_HW *Hw) {
     (void)Hw;
-    volatile uint8_t *txMacro = MapIo(S23AUD_TX_MACRO_PA, S23AUD_TX_MACRO_SIZE);
-    volatile uint8_t *vaMacro = MapIo(S23AUD_VA_MACRO_PA, S23AUD_VA_MACRO_SIZE);
+    volatile uint8_t *txMacro = MapIo(QCOMAUD_TX_MACRO_PA, QCOMAUD_TX_MACRO_SIZE);
+    volatile uint8_t *vaMacro = MapIo(QCOMAUD_VA_MACRO_PA, QCOMAUD_VA_MACRO_SIZE);
     if (!txMacro || !vaMacro) {
-        S23AudLogFmt("[LPASS-PROBE] MapIo failed tx=%p va=%p\r\n", txMacro, vaMacro);
-        UnmapIo(&vaMacro, S23AUD_VA_MACRO_SIZE);
-        UnmapIo(&txMacro, S23AUD_TX_MACRO_SIZE);
+        QcomAudLogFmt("[LPASS-PROBE] MapIo failed tx=%p va=%p\r\n", txMacro, vaMacro);
+        UnmapIo(&vaMacro, QCOMAUD_VA_MACRO_SIZE);
+        UnmapIo(&txMacro, QCOMAUD_TX_MACRO_SIZE);
         return;
     }
 
     uint32_t vaCoreId = 0U, vaDmicCtl[4] = { 0U, 0U, 0U, 0U };
-    (void)ProbeWhitelistedReg32(vaMacro, S23AUD_VA_MACRO_PA, 0x0080U, &vaCoreId);
-    for (uint32_t p = 0U; p < S23AUD_VA_DMIC_CTL_COUNT; p++) {
-        uint32_t ctlOff = s23aud_va_dmic_ctl_off(p * 2U);
-        (void)ProbeWhitelistedReg32(vaMacro, S23AUD_VA_MACRO_PA, ctlOff, &vaDmicCtl[p]);
+    (void)ProbeWhitelistedReg32(vaMacro, QCOMAUD_VA_MACRO_PA, 0x0080U, &vaCoreId);
+    for (uint32_t p = 0U; p < QCOMAUD_VA_DMIC_CTL_COUNT; p++) {
+        uint32_t ctlOff = qcomaud_va_dmic_ctl_off(p * 2U);
+        (void)ProbeWhitelistedReg32(vaMacro, QCOMAUD_VA_MACRO_PA, ctlOff, &vaDmicCtl[p]);
     }
-    S23AudLogFmt("[LPASS-PROBE] VA_MACRO(0x%08x) TOP_CSR CORE_ID(+0x80)=0x%08x DMIC0..3_CTL(+0x84..+0x90)=0x%08x 0x%08x 0x%08x 0x%08x\r\n",
-                 S23AUD_VA_MACRO_PA, vaCoreId, vaDmicCtl[0], vaDmicCtl[1], vaDmicCtl[2], vaDmicCtl[3]);
+    QcomAudLogFmt("[LPASS-PROBE] VA_MACRO(0x%08x) TOP_CSR CORE_ID(+0x80)=0x%08x DMIC0..3_CTL(+0x84..+0x90)=0x%08x 0x%08x 0x%08x 0x%08x\r\n",
+                 QCOMAUD_VA_MACRO_PA, vaCoreId, vaDmicCtl[0], vaDmicCtl[1], vaDmicCtl[2], vaDmicCtl[3]);
     for (uint32_t off = 0x0080U; off <= 0x0098U; off += 4U) {
         uint32_t v = 0U;
-        if (ProbeWhitelistedReg32(vaMacro, S23AUD_VA_MACRO_PA, off, &v)) {
-            S23AudLogFmt("[LPASS-PROBE] VA_MACRO TOP_CSR +0x%03x (pa=0x%08x) = 0x%08x\r\n",
-                         off, S23AUD_VA_MACRO_PA + off, v);
+        if (ProbeWhitelistedReg32(vaMacro, QCOMAUD_VA_MACRO_PA, off, &v)) {
+            QcomAudLogFmt("[LPASS-PROBE] VA_MACRO TOP_CSR +0x%03x (pa=0x%08x) = 0x%08x\r\n",
+                         off, QCOMAUD_VA_MACRO_PA + off, v);
         }
     }
     for (uint32_t off = 0x0100U; off <= 0x0120U; off += 4U) {
         uint32_t v = 0U;
-        if (ProbeWhitelistedReg32(vaMacro, S23AUD_VA_MACRO_PA, off, &v)) {
-            S23AudLogFmt("[LPASS-PROBE] VA_MACRO INP_MUX +0x%03x (pa=0x%08x) = 0x%08x\r\n",
-                         off, S23AUD_VA_MACRO_PA + off, v);
+        if (ProbeWhitelistedReg32(vaMacro, QCOMAUD_VA_MACRO_PA, off, &v)) {
+            QcomAudLogFmt("[LPASS-PROBE] VA_MACRO INP_MUX +0x%03x (pa=0x%08x) = 0x%08x\r\n",
+                         off, QCOMAUD_VA_MACRO_PA + off, v);
         }
     }
-    for (uint32_t n = 0U; n < S23AUD_VA_MACRO_NUM_DEC; n++) {
-        uint32_t decPa = s23aud_dec_block_pa(1, n);
-        uint32_t decOff = decPa - S23AUD_VA_MACRO_PA;
+    for (uint32_t n = 0U; n < QCOMAUD_VA_MACRO_NUM_DEC; n++) {
+        uint32_t decPa = qcomaud_dec_block_pa(1, n);
+        uint32_t decOff = decPa - QCOMAUD_VA_MACRO_PA;
         uint32_t d0 = 0U, d1 = 0U, d2 = 0U, d3 = 0U;
-        (void)ProbeWhitelistedReg32(vaMacro, S23AUD_VA_MACRO_PA, decOff + 0x00U, &d0);
-        (void)ProbeWhitelistedReg32(vaMacro, S23AUD_VA_MACRO_PA, decOff + 0x04U, &d1);
-        (void)ProbeWhitelistedReg32(vaMacro, S23AUD_VA_MACRO_PA, decOff + 0x08U, &d2);
-        (void)ProbeWhitelistedReg32(vaMacro, S23AUD_VA_MACRO_PA, decOff + 0x0CU, &d3);
-        S23AudLogFmt("[LPASS-PROBE] VA_MACRO CDC_TX%u (+0x%03x pa=0x%08x): [0..3]=0x%08x 0x%08x 0x%08x 0x%08x\r\n",
+        (void)ProbeWhitelistedReg32(vaMacro, QCOMAUD_VA_MACRO_PA, decOff + 0x00U, &d0);
+        (void)ProbeWhitelistedReg32(vaMacro, QCOMAUD_VA_MACRO_PA, decOff + 0x04U, &d1);
+        (void)ProbeWhitelistedReg32(vaMacro, QCOMAUD_VA_MACRO_PA, decOff + 0x08U, &d2);
+        (void)ProbeWhitelistedReg32(vaMacro, QCOMAUD_VA_MACRO_PA, decOff + 0x0CU, &d3);
+        QcomAudLogFmt("[LPASS-PROBE] VA_MACRO CDC_TX%u (+0x%03x pa=0x%08x): [0..3]=0x%08x 0x%08x 0x%08x 0x%08x\r\n",
                      n, decOff, decPa, d0, d1, d2, d3);
     }
 
     for (uint32_t off = 0x0080U; off <= 0x0098U; off += 4U) {
         uint32_t v = 0U;
-        if (ProbeWhitelistedReg32(txMacro, S23AUD_TX_MACRO_PA, off, &v)) {
-            S23AudLogFmt("[LPASS-PROBE] TX_MACRO TOP_CSR +0x%03x (pa=0x%08x) = 0x%08x\r\n",
-                         off, S23AUD_TX_MACRO_PA + off, v);
+        if (ProbeWhitelistedReg32(txMacro, QCOMAUD_TX_MACRO_PA, off, &v)) {
+            QcomAudLogFmt("[LPASS-PROBE] TX_MACRO TOP_CSR +0x%03x (pa=0x%08x) = 0x%08x\r\n",
+                         off, QCOMAUD_TX_MACRO_PA + off, v);
         }
     }
     for (uint32_t off = 0x0100U; off <= 0x0120U; off += 4U) {
         uint32_t v = 0U;
-        if (ProbeWhitelistedReg32(txMacro, S23AUD_TX_MACRO_PA, off, &v)) {
-            S23AudLogFmt("[LPASS-PROBE] TX_MACRO INP_MUX +0x%03x (pa=0x%08x) = 0x%08x\r\n",
-                         off, S23AUD_TX_MACRO_PA + off, v);
+        if (ProbeWhitelistedReg32(txMacro, QCOMAUD_TX_MACRO_PA, off, &v)) {
+            QcomAudLogFmt("[LPASS-PROBE] TX_MACRO INP_MUX +0x%03x (pa=0x%08x) = 0x%08x\r\n",
+                         off, QCOMAUD_TX_MACRO_PA + off, v);
         }
     }
-    for (uint32_t n = 0U; n < S23AUD_TX_MACRO_NUM_DEC; n++) {
-        uint32_t decPa = s23aud_dec_block_pa(0, n);
-        uint32_t decOff = decPa - S23AUD_TX_MACRO_PA;
+    for (uint32_t n = 0U; n < QCOMAUD_TX_MACRO_NUM_DEC; n++) {
+        uint32_t decPa = qcomaud_dec_block_pa(0, n);
+        uint32_t decOff = decPa - QCOMAUD_TX_MACRO_PA;
         uint32_t d0 = 0U, d1 = 0U, d2 = 0U, d3 = 0U;
-        (void)ProbeWhitelistedReg32(txMacro, S23AUD_TX_MACRO_PA, decOff + 0x00U, &d0);
-        (void)ProbeWhitelistedReg32(txMacro, S23AUD_TX_MACRO_PA, decOff + 0x04U, &d1);
-        (void)ProbeWhitelistedReg32(txMacro, S23AUD_TX_MACRO_PA, decOff + 0x08U, &d2);
-        (void)ProbeWhitelistedReg32(txMacro, S23AUD_TX_MACRO_PA, decOff + 0x0CU, &d3);
-        S23AudLogFmt("[LPASS-PROBE] TX_MACRO CDC_TX%u (+0x%03x pa=0x%08x): [0..3]=0x%08x 0x%08x 0x%08x 0x%08x\r\n",
+        (void)ProbeWhitelistedReg32(txMacro, QCOMAUD_TX_MACRO_PA, decOff + 0x00U, &d0);
+        (void)ProbeWhitelistedReg32(txMacro, QCOMAUD_TX_MACRO_PA, decOff + 0x04U, &d1);
+        (void)ProbeWhitelistedReg32(txMacro, QCOMAUD_TX_MACRO_PA, decOff + 0x08U, &d2);
+        (void)ProbeWhitelistedReg32(txMacro, QCOMAUD_TX_MACRO_PA, decOff + 0x0CU, &d3);
+        QcomAudLogFmt("[LPASS-PROBE] TX_MACRO CDC_TX%u (+0x%03x pa=0x%08x): [0..3]=0x%08x 0x%08x 0x%08x 0x%08x\r\n",
                      n, decOff, decPa, d0, d1, d2, d3);
     }
 
     uint32_t dmicDivSel = 0U, dmicCtlWord = 0U;
-    int divRc = s23aud_dmic_clk_div_sel(9600000U, 2400000U, &dmicDivSel);
-    int ctlRc = (divRc == 0) ? s23aud_va_dmic_ctl_value(vaDmicCtl[0], dmicDivSel, 1, &dmicCtlWord) : -1;
-    S23AudLogFmt("[LPASS-PROBE] VA DMIC calc(mclk=9600000, dmic=2400000, pair=0): div_sel=%u factor=%u ctl_word=0x%08x (rc=%d/%d) | AR capture IDs: CODEC_DMA_SOURCE=0x%08x PCM_ENC=0x%08x RD_SHARED_MEM_EP=0x%08x ch_mask(2)=0x%x\r\n",
-                 dmicDivSel, s23aud_dmic_div_factor(dmicDivSel), dmicCtlWord, divRc, ctlRc,
-                 S23AUD_AR_MODULE_ID_CODEC_DMA_SOURCE,
-                 S23AUD_AR_MODULE_ID_PCM_ENC,
-                 S23AUD_AR_MODULE_ID_RD_SHARED_MEM_EP,
-                 s23aud_codec_dma_ch_mask(2U));
+    int divRc = qcomaud_dmic_clk_div_sel(9600000U, 2400000U, &dmicDivSel);
+    int ctlRc = (divRc == 0) ? qcomaud_va_dmic_ctl_value(vaDmicCtl[0], dmicDivSel, 1, &dmicCtlWord) : -1;
+    QcomAudLogFmt("[LPASS-PROBE] VA DMIC calc(mclk=9600000, dmic=2400000, pair=0): div_sel=%u factor=%u ctl_word=0x%08x (rc=%d/%d) | AR capture IDs: CODEC_DMA_SOURCE=0x%08x PCM_ENC=0x%08x RD_SHARED_MEM_EP=0x%08x ch_mask(2)=0x%x\r\n",
+                 dmicDivSel, qcomaud_dmic_div_factor(dmicDivSel), dmicCtlWord, divRc, ctlRc,
+                 QCOMAUD_AR_MODULE_ID_CODEC_DMA_SOURCE,
+                 QCOMAUD_AR_MODULE_ID_PCM_ENC,
+                 QCOMAUD_AR_MODULE_ID_RD_SHARED_MEM_EP,
+                 qcomaud_codec_dma_ch_mask(2U));
 
-    UnmapIo(&vaMacro, S23AUD_VA_MACRO_SIZE);
-    UnmapIo(&txMacro, S23AUD_TX_MACRO_SIZE);
-    S23AudLogFlush();
+    UnmapIo(&vaMacro, QCOMAUD_VA_MACRO_SIZE);
+    UnmapIo(&txMacro, QCOMAUD_TX_MACRO_SIZE);
+    QcomAudLogFlush();
 }
 
 /* ============================================================================
  * Public Hardware Engine API
  * ========================================================================== */
-NTSTATUS S23AudHwCreate(S23_AUD_HW **OutHw) {
+NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     if (!g_logLockInit) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    S23AudLogFmt("=== s23audio.sys v1.0.0.6 starting ===\r\n");
-    S23AudLogFlush();
+    QcomAudLogFmt("=== QcomAudio.sys v1.0.0.6 starting ===\r\n");
+    QcomAudLogFlush();
 
-    S23_AUD_HW *hw = (S23_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(S23_AUD_HW), S23_AUDIO_TAG);
+    QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
     if (!hw) return STATUS_INSUFFICIENT_RESOURCES;
 
     KeInitializeMutex(&hw->CtrlLock, 0U);
@@ -2430,13 +2430,13 @@ NTSTATUS S23AudHwCreate(S23_AUD_HW **OutHw) {
     (void)KeQueryPerformanceCounter(&hw->QpcFreq);
     if (hw->QpcFreq.QuadPart <= 0) hw->QpcFreq.QuadPart = 19200000LL;
 
-    hw->VolFixedDb[0] = S23_VOL_DEFAULT_DB_FIXED;
-    hw->VolFixedDb[1] = S23_VOL_DEFAULT_DB_FIXED;
+    hw->VolFixedDb[0] = QCOMAUD_VOL_DEFAULT_DB_FIXED;
+    hw->VolFixedDb[1] = QCOMAUD_VOL_DEFAULT_DB_FIXED;
     hw->Muted[0]      = FALSE;
     hw->Muted[1]      = FALSE;
-    hw->CaptureProbeMode = S23AudReadRegDword(L"CaptureProbeMode", 0U);
-    hw->InspectSpkProtFw = S23AudReadRegDword(L"InspectSpkProtFw", 0U);
-    S23AudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u\r\n",
+    hw->CaptureProbeMode = QcomAudReadRegDword(L"CaptureProbeMode", 0U);
+    hw->InspectSpkProtFw = QcomAudReadRegDword(L"InspectSpkProtFw", 0U);
+    QcomAudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u\r\n",
                  hw->CaptureProbeMode, hw->InspectSpkProtFw);
 
     hw->Gcc   = MapIo(PA_GCC_BASE, SZ_GCC);
@@ -2444,9 +2444,9 @@ NTSTATUS S23AudHwCreate(S23_AUD_HW **OutHw) {
     hw->Se6   = MapIo(PA_I2C_HUB_SE6_BASE, SZ_SE);
     hw->SeTop = MapIo(PA_I2C_AMP_TOP_BASE, SZ_SE);
     if (!hw->Gcc || !hw->Tlmm || !hw->Se6 || !hw->SeTop) {
-        S23AudLogFmt("[HW] FATAL: failed to map GCC/TLMM/SE\r\n");
-        S23AudLogFlush();
-        S23AudHwDestroy(hw);
+        QcomAudLogFmt("[HW] FATAL: failed to map GCC/TLMM/SE\r\n");
+        QcomAudLogFlush();
+        QcomAudHwDestroy(hw);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -2460,17 +2460,17 @@ NTSTATUS S23AudHwCreate(S23_AUD_HW **OutHw) {
     uint32_t d40 = 0, d41 = 0;
     uint32_t e40 = CsReadReg32(hw->Se6,   0x40U, CS35L43_DEVID, &d40);
     uint32_t e41 = CsReadReg32(hw->SeTop, 0x40U, CS35L43_DEVID, &d41);
-    S23AudLogFmt("[HW] sheng CS35L43 probe bot@0x40=(err=0x%x id=0x%08x) top@0x40=(err=0x%x id=0x%08x)\r\n",
+    QcomAudLogFmt("[HW] sheng CS35L43 probe bot@0x40=(err=0x%x id=0x%08x) top@0x40=(err=0x%x id=0x%08x)\r\n",
                  e40, d40, e41, d41);
 
     /* Create real-time pump worker thread */
     HANDLE hThread = NULL;
     NTSTATUS st = PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL,
-                                       S23AudPumpThreadProc, hw);
+                                       QcomAudPumpThreadProc, hw);
     if (!NT_SUCCESS(st)) {
-        S23AudLogFmt("[HW] PsCreateSystemThread failed st=0x%08x\r\n", st);
-        S23AudLogFlush();
-        S23AudHwDestroy(hw);
+        QcomAudLogFmt("[HW] PsCreateSystemThread failed st=0x%08x\r\n", st);
+        QcomAudLogFlush();
+        QcomAudHwDestroy(hw);
         return st;
     }
     st = ObReferenceObjectByHandle(hThread, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
@@ -2479,22 +2479,22 @@ NTSTATUS S23AudHwCreate(S23_AUD_HW **OutHw) {
     if (!NT_SUCCESS(st)) {
         InterlockedExchange(&hw->PumpTerminate, 1);
         KeSetEvent(&hw->PumpWakeEvent, IO_NO_INCREMENT, FALSE);
-        S23AudHwDestroy(hw);
+        QcomAudHwDestroy(hw);
         return st;
     }
 
-    /* Defer ADSP PIL + GLink boot to first S23AudHwStartStream so PnP StartDevice stays < 5ms and boot-safe */
-    S23AudLogFmt("[HW] S23AudHwCreate ready (ADSP lazy-boot deferred to first stream)\r\n");
-    S23AudLogFlush();
+    /* Defer ADSP PIL + GLink boot to first QcomAudHwStartStream so PnP StartDevice stays < 5ms and boot-safe */
+    QcomAudLogFmt("[HW] QcomAudHwCreate ready (ADSP lazy-boot deferred to first stream)\r\n");
+    QcomAudLogFlush();
     *OutHw = hw;
     return STATUS_SUCCESS;
 }
 
-VOID S23AudHwDestroy(S23_AUD_HW *Hw) {
+VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     if (!Hw) return;
-    S23AudLogFmt("[HW] S23AudHwDestroy begin\r\n");
+    QcomAudLogFmt("[HW] QcomAudHwDestroy begin\r\n");
 
-    S23AudHwStopStream(Hw, TRUE);
+    QcomAudHwStopStream(Hw, TRUE);
 
     if (Hw->PumpThreadObj) {
         InterlockedExchange(&Hw->PumpTerminate, 1);
@@ -2532,13 +2532,13 @@ VOID S23AudHwDestroy(S23_AUD_HW *Hw) {
     UnmapIo(&Hw->Tlmm, SZ_TLMM);
     UnmapIo(&Hw->Gcc, SZ_GCC);
 
-    S23AudLogFmt("[HW] S23AudHwDestroy done\r\n");
-    S23AudLogFlush();
-    ExFreePoolWithTag(Hw, S23_AUDIO_TAG);
+    QcomAudLogFmt("[HW] QcomAudHwDestroy done\r\n");
+    QcomAudLogFlush();
+    ExFreePoolWithTag(Hw, QCOM_AUDIO_TAG);
 }
 
-NTSTATUS S23AudHwAttachRing(
-    S23_AUD_HW *Hw,
+NTSTATUS QcomAudHwAttachRing(
+    QCOM_AUD_HW *Hw,
     PVOID       RingVa,
     ULONGLONG   RingPa,
     ULONG       RingSize,
@@ -2546,7 +2546,7 @@ NTSTATUS S23AudHwAttachRing(
     ULONG       NotificationCount,
     ULONG      *OutFifoBytes
 ) {
-    if (!Hw || !RingVa || RingSize < S23_5MS_BYTES || AllocSize < RingSize) {
+    if (!Hw || !RingVa || RingSize < QCOMAUD_5MS_BYTES || AllocSize < RingSize) {
         return STATUS_INVALID_PARAMETER;
     }
     LockMutex(&Hw->CtrlLock);
@@ -2557,34 +2557,34 @@ NTSTATUS S23AudHwAttachRing(
     Hw->AllocSize   = AllocSize;
     Hw->NotifyCount = (NotificationCount >= 1U) ? NotificationCount : 2U;
     Hw->PeriodBytes = RingSize / Hw->NotifyCount;
-    if (Hw->PeriodBytes < S23_5MS_BYTES) Hw->PeriodBytes = S23_5MS_BYTES;
+    if (Hw->PeriodBytes < QCOMAUD_5MS_BYTES) Hw->PeriodBytes = QCOMAUD_5MS_BYTES;
 
     /* Choose 5ms (960B) chunks for small rings (<7680B) so in-flight <= RingSize/2 */
-    if (RingSize < 4U * S23_10MS_BYTES) {
-        Hw->ChunkBytes  = S23_5MS_BYTES;
-        Hw->MaxInFlight = (RingSize >= 4U * S23_5MS_BYTES) ? 2U : 1U;
+    if (RingSize < 4U * QCOMAUD_10MS_BYTES) {
+        Hw->ChunkBytes  = QCOMAUD_5MS_BYTES;
+        Hw->MaxInFlight = (RingSize >= 4U * QCOMAUD_5MS_BYTES) ? 2U : 1U;
     } else {
-        Hw->ChunkBytes  = S23_10MS_BYTES;
+        Hw->ChunkBytes  = QCOMAUD_10MS_BYTES;
         Hw->MaxInFlight = 2U;
     }
     /* Hardware DMA burst FIFO latency must stay strictly < minimum period (192B = 1ms) for AUDIOKSE SetBuffer */
-    Hw->FifoBytes = S23_HW_FIFO_BYTES;
+    Hw->FifoBytes = QCOMAUD_HW_FIFO_BYTES;
     if (OutFifoBytes) *OutFifoBytes = Hw->FifoBytes;
 
     InterlockedExchange64(&Hw->CompletedBytes, 0);
     InterlockedExchange64(&Hw->LastReportedPlay, 0);
     Hw->NextSubmitOff = 0U;
 
-    S23AudLogFmt("[HW] AttachRing va=%p pa=0x%llx sz=%u alloc=%u n=%u period=%u chunk=%u fifo=%u\r\n",
+    QcomAudLogFmt("[HW] AttachRing va=%p pa=0x%llx sz=%u alloc=%u n=%u period=%u chunk=%u fifo=%u\r\n",
                  RingVa, RingPa, RingSize, AllocSize, Hw->NotifyCount, Hw->PeriodBytes, Hw->ChunkBytes, Hw->FifoBytes);
-    S23AudLogFlush();
+    QcomAudLogFlush();
     UnlockMutex(&Hw->CtrlLock);
     return STATUS_SUCCESS;
 }
 
-VOID S23AudHwDetachRing(S23_AUD_HW *Hw) {
+VOID QcomAudHwDetachRing(QCOM_AUD_HW *Hw) {
     if (!Hw) return;
-    S23AudHwStopStream(Hw, TRUE);
+    QcomAudHwStopStream(Hw, TRUE);
     LockMutex(&Hw->CtrlLock);
     Hw->RingVa   = NULL;
     Hw->RingPa   = 0ULL;
@@ -2592,7 +2592,7 @@ VOID S23AudHwDetachRing(S23_AUD_HW *Hw) {
     UnlockMutex(&Hw->CtrlLock);
 }
 
-NTSTATUS S23AudHwStartStream(S23_AUD_HW *Hw) {
+NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     if (!Hw) return STATUS_INVALID_PARAMETER;
     LockMutex(&Hw->CtrlLock);
     if (InterlockedCompareExchange(&Hw->StreamActive, 0, 0)) {
@@ -2612,14 +2612,14 @@ NTSTATUS S23AudHwStartStream(S23_AUD_HW *Hw) {
     /* 1. PRM Clocks: LPASS_CORE + PRI_MI2S_IBIT (1.536 MHz) */
     if (!PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, TRUE) ||
         !PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE)) {
-        S23AudLogFmt("[HW] PRM clock enable failed\r\n");
-        S23AudLogFlush();
+        QcomAudLogFmt("[HW] PRM clock enable failed\r\n");
+        QcomAudLogFlush();
         UnlockMutex(&Hw->CtrlLock);
         return STATUS_UNSUCCESSFUL;
     }
     Hw->ClocksOn = TRUE;
 
-    Hw->CaptureProbeMode = S23AudReadRegDword(L"CaptureProbeMode", Hw->CaptureProbeMode);
+    Hw->CaptureProbeMode = QcomAudReadRegDword(L"CaptureProbeMode", Hw->CaptureProbeMode);
     if (Hw->CaptureProbeMode == 1U) {
         ProbeLpassVaTxMacrosLocked(Hw);
     }
@@ -2633,11 +2633,11 @@ NTSTATUS S23AudHwStartStream(S23_AUD_HW *Hw) {
 
     /* 3. APPS-SMMU Identity Bypass for ADSP SIDs 0x1001/0x1061 */
     if (!AppsSmmuMapAudio(&Hw->Smmu)) {
-        S23AudLogFmt("[HW] AppsSmmuMapAudio failed\r\n");
+        QcomAudLogFmt("[HW] AppsSmmuMapAudio failed\r\n");
         (void)PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 0U, FALSE);
         (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
         Hw->ClocksOn = FALSE;
-        S23AudLogFlush();
+        QcomAudLogFlush();
         UnlockMutex(&Hw->CtrlLock);
         return STATUS_UNSUCCESSFUL;
     }
@@ -2645,12 +2645,12 @@ NTSTATUS S23AudHwStartStream(S23_AUD_HW *Hw) {
     /* 4. AudioReach Graph Open + SHMEM Map + Prepare + Start */
     Hw->MemHandle = 0U;
     if (!ArOpenAndStartGraph(&Hw->Glink, Hw->DspDmaAddr, Hw->AllocSize, &Hw->MemHandle)) {
-        S23AudLogFmt("[HW] ArOpenAndStartGraph failed\r\n");
+        QcomAudLogFmt("[HW] ArOpenAndStartGraph failed\r\n");
         AppsSmmuUnmapAudio(&Hw->Smmu);
         (void)PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 0U, FALSE);
         (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
         Hw->ClocksOn = FALSE;
-        S23AudLogFlush();
+        QcomAudLogFlush();
         UnlockMutex(&Hw->CtrlLock);
         return STATUS_UNSUCCESSFUL;
     }
@@ -2658,7 +2658,7 @@ NTSTATUS S23AudHwStartStream(S23_AUD_HW *Hw) {
 
     /* 5. Power up & unmute dual CS35L43 smart speaker amps */
     if (!CsPowerUpPair(Hw)) {
-        S23AudLogFmt("[HW] CsPowerUpPair failed (continuing DMA stream)\r\n");
+        QcomAudLogFmt("[HW] CsPowerUpPair failed (continuing DMA stream)\r\n");
     }
 
     /* 6. Launch real-time pump loop */
@@ -2669,13 +2669,13 @@ NTSTATUS S23AudHwStartStream(S23_AUD_HW *Hw) {
     InterlockedExchange64(&Hw->LastDoneQpc, KeQueryPerformanceCounter(NULL).QuadPart);
     KeSetEvent(&Hw->PumpWakeEvent, IO_SOUND_INCREMENT, FALSE);
 
-    S23AudLogFmt("[HW] Stream STARTED (handle=0x%08x dspDma=0x%llx)\r\n", Hw->MemHandle, Hw->DspDmaAddr);
-    S23AudLogFlush();
+    QcomAudLogFmt("[HW] Stream STARTED (handle=0x%08x dspDma=0x%llx)\r\n", Hw->MemHandle, Hw->DspDmaAddr);
+    QcomAudLogFlush();
     UnlockMutex(&Hw->CtrlLock);
     return STATUS_SUCCESS;
 }
 
-VOID S23AudHwStopStream(S23_AUD_HW *Hw, BOOLEAN ResetPosition) {
+VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
     if (!Hw) return;
     LockMutex(&Hw->CtrlLock);
 
@@ -2684,7 +2684,7 @@ VOID S23AudHwStopStream(S23_AUD_HW *Hw, BOOLEAN ResetPosition) {
         LARGE_INTEGER timeout; timeout.QuadPart = -500LL * 10000LL;
         KeWaitForSingleObject(&Hw->PumpIdleEvent, Executive, KernelMode, FALSE, &timeout);
         InterlockedExchange(&Hw->StreamActive, 0);
-        S23AudLogFmt("[HW] Stream stopped (done_ok=%u done_err=%u bytes=%lld)\r\n",
+        QcomAudLogFmt("[HW] Stream stopped (done_ok=%u done_err=%u bytes=%lld)\r\n",
                      Hw->Glink.wr_done_cnt, Hw->Glink.wr_done_err_cnt,
                      InterlockedAdd64(&Hw->CompletedBytes, 0));
     }
@@ -2714,11 +2714,11 @@ VOID S23AudHwStopStream(S23_AUD_HW *Hw, BOOLEAN ResetPosition) {
         Hw->NextSubmitOff = 0U;
     }
 
-    S23AudLogFlush();
+    QcomAudLogFlush();
     UnlockMutex(&Hw->CtrlLock);
 }
 
-VOID S23AudHwGetPosition(S23_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *OutWriteOffset) {
+VOID QcomAudHwGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *OutWriteOffset) {
     if (!Hw || !OutPlayOffset || !OutWriteOffset) return;
 
     LONGLONG basePlay = InterlockedAdd64(&Hw->CompletedBytes, 0);
@@ -2733,10 +2733,10 @@ VOID S23AudHwGetPosition(S23_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *Ou
     ULONGLONG subBytes = 0ULL;
     if (nowQpc > baseQpc && Hw->QpcFreq.QuadPart > 0) {
         ULONGLONG dt = (ULONGLONG)(nowQpc - baseQpc);
-        subBytes = (dt * (ULONGLONG)S23_AVG_BYTES_PER_SEC) / (ULONGLONG)Hw->QpcFreq.QuadPart;
-        ULONGLONG cap = (Hw->ChunkBytes > S23_BLOCK_ALIGN) ? (ULONGLONG)(Hw->ChunkBytes - S23_BLOCK_ALIGN) : 0ULL;
+        subBytes = (dt * (ULONGLONG)QCOMAUD_AVG_BYTES_PER_SEC) / (ULONGLONG)Hw->QpcFreq.QuadPart;
+        ULONGLONG cap = (Hw->ChunkBytes > QCOMAUD_BLOCK_ALIGN) ? (ULONGLONG)(Hw->ChunkBytes - QCOMAUD_BLOCK_ALIGN) : 0ULL;
         if (subBytes > cap) subBytes = cap;
-        subBytes &= ~((ULONGLONG)(S23_BLOCK_ALIGN - 1U));
+        subBytes &= ~((ULONGLONG)(QCOMAUD_BLOCK_ALIGN - 1U));
     }
 
     ULONGLONG playPos = (ULONGLONG)basePlay + subBytes;
@@ -2751,17 +2751,17 @@ VOID S23AudHwGetPosition(S23_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *Ou
     *OutWriteOffset = playPos + (ULONGLONG)Hw->FifoBytes;
 }
 
-NTSTATUS S23AudHwRegisterEvent(S23_AUD_HW *Hw, PKEVENT Event) {
+NTSTATUS QcomAudHwRegisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event) {
     if (!Hw || !Event) return STATUS_INVALID_PARAMETER;
     KIRQL irql;
     KeAcquireSpinLock(&Hw->EventLock, &irql);
-    for (ULONG i = 0; i < S23_MAX_NOTIFY_EVENTS; i++) {
+    for (ULONG i = 0; i < QCOMAUD_MAX_NOTIFY_EVENTS; i++) {
         if (Hw->NotifyEvents[i] == Event) {
             KeReleaseSpinLock(&Hw->EventLock, irql);
             return STATUS_SUCCESS;
         }
     }
-    for (ULONG i = 0; i < S23_MAX_NOTIFY_EVENTS; i++) {
+    for (ULONG i = 0; i < QCOMAUD_MAX_NOTIFY_EVENTS; i++) {
         if (Hw->NotifyEvents[i] == NULL) {
             Hw->NotifyEvents[i] = Event;
             KeReleaseSpinLock(&Hw->EventLock, irql);
@@ -2772,11 +2772,11 @@ NTSTATUS S23AudHwRegisterEvent(S23_AUD_HW *Hw, PKEVENT Event) {
     return STATUS_INSUFFICIENT_RESOURCES;
 }
 
-NTSTATUS S23AudHwUnregisterEvent(S23_AUD_HW *Hw, PKEVENT Event) {
+NTSTATUS QcomAudHwUnregisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event) {
     if (!Hw || !Event) return STATUS_INVALID_PARAMETER;
     KIRQL irql;
     KeAcquireSpinLock(&Hw->EventLock, &irql);
-    for (ULONG i = 0; i < S23_MAX_NOTIFY_EVENTS; i++) {
+    for (ULONG i = 0; i < QCOMAUD_MAX_NOTIFY_EVENTS; i++) {
         if (Hw->NotifyEvents[i] == Event) {
             Hw->NotifyEvents[i] = NULL;
             KeReleaseSpinLock(&Hw->EventLock, irql);
@@ -2787,16 +2787,16 @@ NTSTATUS S23AudHwUnregisterEvent(S23_AUD_HW *Hw, PKEVENT Event) {
     return STATUS_NOT_FOUND;
 }
 
-LONG S23AudHwGetVolume(S23_AUD_HW *Hw, LONG Channel) {
-    if (!Hw) return S23_VOL_DEFAULT_DB_FIXED;
+LONG QcomAudHwGetVolume(QCOM_AUD_HW *Hw, LONG Channel) {
+    if (!Hw) return QCOMAUD_VOL_DEFAULT_DB_FIXED;
     int idx = (Channel == 1) ? 1 : 0;
     return Hw->VolFixedDb[idx];
 }
 
-VOID S23AudHwSetVolume(S23_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb) {
+VOID QcomAudHwSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb) {
     if (!Hw) return;
-    if (LevelFixedDb > S23_VOL_MAX_DB_FIXED) LevelFixedDb = S23_VOL_MAX_DB_FIXED;
-    if (LevelFixedDb < S23_VOL_MIN_DB_FIXED) LevelFixedDb = S23_VOL_MIN_DB_FIXED;
+    if (LevelFixedDb > QCOMAUD_VOL_MAX_DB_FIXED) LevelFixedDb = QCOMAUD_VOL_MAX_DB_FIXED;
+    if (LevelFixedDb < QCOMAUD_VOL_MIN_DB_FIXED) LevelFixedDb = QCOMAUD_VOL_MIN_DB_FIXED;
 
     LockMutex(&Hw->I2cLock);
     if (Channel < 0) {
@@ -2811,13 +2811,13 @@ VOID S23AudHwSetVolume(S23_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb) {
     UnlockMutex(&Hw->I2cLock);
 }
 
-BOOLEAN S23AudHwGetMute(S23_AUD_HW *Hw, LONG Channel) {
+BOOLEAN QcomAudHwGetMute(QCOM_AUD_HW *Hw, LONG Channel) {
     if (!Hw) return FALSE;
     int idx = (Channel == 1) ? 1 : 0;
     return Hw->Muted[idx];
 }
 
-VOID S23AudHwSetMute(S23_AUD_HW *Hw, LONG Channel, BOOLEAN Muted) {
+VOID QcomAudHwSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted) {
     if (!Hw) return;
     LockMutex(&Hw->I2cLock);
     if (Channel < 0) {

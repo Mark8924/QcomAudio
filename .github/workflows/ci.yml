@@ -1,4 +1,4 @@
-name: Build WinQcomAudio (PortCls + LPASS AudioReach ARM64)
+name: Build QcomAudio (PortCls + LPASS AudioReach ARM64)
 
 on:
   push:
@@ -57,7 +57,7 @@ jobs:
           "KITS_DIR=$kitsDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "KM_VER=$kmVer"     | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Compile WinQcomAudio.sys (PortCls + AudioReach ARM64)
+      - name: Compile QcomAudio.sys (PortCls + AudioReach ARM64)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -69,31 +69,31 @@ jobs:
           $outDir = 'out\arm64'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          & $as -o "$outDir\scm_arm64.obj" ref_s23audio\scm_arm64.asm
+          & $as -o "$outDir\scm_arm64.obj" src\scm_arm64.asm
           if ($LASTEXITCODE -ne 0) { throw "armasm64 failed" }
 
           $kmDefs = @('/D_ARM64_=1', '/DARM64=1', '/D_WIN64=1', '/DWINNT=1', '/D_WIN32_WINNT=0x0A00', '/DNTDDI_VERSION=0x0A000010', '/DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1')
-          $kmIncFlags = @("/I$kmInc\km", "/I$kmInc\km\crt", "/I$kmInc\shared", "/Iref_s23audio")
+          $kmIncFlags = @("/I$kmInc\km", "/I$kmInc\km\crt", "/I$kmInc\shared", "/Isrc")
 
-          & $cl /nologo /c /TC /kernel /Zl /GS- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\s23aud_hw.obj" ref_s23audio\s23aud_hw.c
-          if ($LASTEXITCODE -ne 0) { throw "cl s23aud_hw.c failed" }
+          & $cl /nologo /c /TC /kernel /Zl /GS- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\qcom_aud_hw.obj" src\qcom_aud_hw.c
+          if ($LASTEXITCODE -ne 0) { throw "cl qcom_aud_hw.c failed" }
 
-          & $cl /nologo /c /TP /kernel /Zl /GS- /EHs-c- /GR- /Zc:sizedDealloc- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\s23audio.obj" ref_s23audio\s23audio.cpp
-          if ($LASTEXITCODE -ne 0) { throw "cl s23audio.cpp failed" }
+          & $cl /nologo /c /TP /kernel /Zl /GS- /EHs-c- /GR- /Zc:sizedDealloc- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\qcom_audio.obj" src\qcom_audio.cpp
+          if ($LASTEXITCODE -ne 0) { throw "cl qcom_audio.cpp failed" }
 
           & $link /NOLOGO /NODEFAULTLIB /DRIVER /SUBSYSTEM:NATIVE,10.00 /MACHINE:ARM64 `
             /ENTRY:DriverEntry /FIXED:NO /DYNAMICBASE /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF `
-            /MERGE:_TEXT=.text "/OUT:$outDir\WinQcomAudio.sys" `
-            "$outDir\s23audio.obj" "$outDir\s23aud_hw.obj" "$outDir\scm_arm64.obj" `
+            /MERGE:_TEXT=.text "/OUT:$outDir\QcomAudio.sys" `
+            "$outDir\qcom_audio.obj" "$outDir\qcom_aud_hw.obj" "$outDir\scm_arm64.obj" `
             "$kmLib\km\arm64\ntoskrnl.lib" "$kmLib\km\arm64\hal.lib" "$kmLib\km\arm64\portcls.lib" "$kmLib\km\arm64\libcntpr.lib"
-          if ($LASTEXITCODE -ne 0) { throw "link WinQcomAudio.sys failed" }
-          Copy-Item ref_s23audio\s23audio.inf "$outDir\WinQcomAudio.inf"
+          if ($LASTEXITCODE -ne 0) { throw "link QcomAudio.sys failed" }
+          Copy-Item QcomAudio.inf "$outDir\QcomAudio.inf"
           Get-ChildItem $outDir | Select-Object Name, Length
 
       - name: Upload ARM64 Audio artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: winqcomaudio-arm64
+          name: qcomaudio-arm64
           path: |
-            out/arm64/WinQcomAudio.sys
-            out/arm64/WinQcomAudio.inf
+            out/arm64/QcomAudio.sys
+            out/arm64/QcomAudio.inf

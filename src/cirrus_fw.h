@@ -6,8 +6,8 @@
  *
  * Format knowledge comes from the public Linux cs_dsp / wm_adsp code (include/linux/firmware/cirrus/
  * wmfw.h, drivers/firmware/cirrus/cs_dsp.c). No code was copied; this is an independent, stricter
- * implementation. Every field below was confirmed against the stock S23 (dm1q) files
- * cs40l26*.wmfw/.bin and cs35l43-*.wmfw/.bin (see drivers/s23haptics/CIRRUS_FW_GROUND_TRUTH.md).
+ * implementation. Every field below was confirmed against the stock SHENG (sheng) files
+ * cs40l26*.wmfw/.bin and cs35l43-*.wmfw/.bin (see drivers/shenghaptics/CIRRUS_FW_GROUND_TRUTH.md).
  *
  * Dependency-free C11 (<stdint.h>, <stddef.h> only): usable in the freestanding kernel driver and
  * in host tests. All multi-byte reads are byte-wise little endian (no unaligned loads), all length
@@ -44,8 +44,8 @@
  *   - an algorithm region must hold exactly ncoeff coefficients and nothing else (TRAILING);
  *   - coefficient sizes must be multiples of 4.
  */
-#ifndef S23_CIRRUS_FW_H
-#define S23_CIRRUS_FW_H
+#ifndef QCOMAUD_CIRRUS_FW_H
+#define QCOMAUD_CIRRUS_FW_H
 
 #ifndef _STDINT
 #include <stdint.h>
@@ -650,4 +650,4 @@ static inline int cirrus_wmdr_validate(const uint8_t *buf, size_t size, cirrus_w
     return CIRRUS_FW_OK;
 }
 
-#endif /* S23_CIRRUS_FW_H */
+#endif /* QCOMAUD_CIRRUS_FW_H */

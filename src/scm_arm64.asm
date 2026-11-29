@@ -1,18 +1,12 @@
 ; ARM64 SMCCC, Gunyah-safe Single-Instruction MMIO, and D-Cache Clean primitives (armasm64.exe)
-; VOID      S23SmcCall(ULONGLONG Regs[8])
-; ULONG     S23MmioRd32(const volatile VOID *Addr)
-; VOID      S23MmioWr32(volatile VOID *Addr, ULONG Val)
-; VOID      S23MmioWr64(volatile VOID *Addr, ULONGLONG Val)
-; VOID      S23CleanCacheRange(const VOID *Addr, SIZE_T Len)
-
     AREA    |.text|, CODE, READONLY, ALIGN=4
-    EXPORT  S23SmcCall
-    EXPORT  S23MmioRd32
-    EXPORT  S23MmioWr32
-    EXPORT  S23MmioWr64
-    EXPORT  S23CleanCacheRange
+    EXPORT  QcomSmcCall
+    EXPORT  QcomMmioRd32
+    EXPORT  QcomMmioWr32
+    EXPORT  QcomMmioWr64
+    EXPORT  QcomCleanCacheRange
 
-S23SmcCall PROC
+QcomSmcCall PROC
     stp     x19, lr, [sp, #-16]!
     mov     x19, x0
     ldp     x0, x1, [x19, #0]
@@ -28,32 +22,28 @@ S23SmcCall PROC
     ret
     ENDP
 
-; Single 32-bit LDR (ISV=1 for Gunyah EL2 Stage-2 vSMMU traps)
-S23MmioRd32 PROC
+QcomMmioRd32 PROC
     dmb     sy
     ldr     w0, [x0]
     dmb     sy
     ret
     ENDP
 
-; Single 32-bit STR from w1 (never STP, never WZR/r31 for Gunyah EL2 vSMMU traps)
-S23MmioWr32 PROC
+QcomMmioWr32 PROC
     dmb     sy
     str     w1, [x0]
     dmb     sy
     ret
     ENDP
 
-; Single 64-bit STR from x1 (never STP, never XZR/r31)
-S23MmioWr64 PROC
+QcomMmioWr64 PROC
     dmb     sy
     str     x1, [x0]
     dmb     sy
     ret
     ENDP
 
-; Clean data cache to Point of Coherency (PoC) for non-coherent ADSP DMA reads
-S23CleanCacheRange PROC
+QcomCleanCacheRange PROC
     cbz     x1, clean_done
     add     x1, x0, x1
     bic     x0, x0, #63
