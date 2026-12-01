@@ -1003,8 +1003,56 @@ static BOOLEAN LoadElfSplitSegments(PCWSTR dirPrefix, PCWSTR imgName, uint64_t p
     return TRUE;
 }
 
+static BOOLEAN AdspFileExists(PCWSTR dirPrefix, PCWSTR fileName) {
+    WCHAR path[320];
+    _snwprintf(path, 319, L"%s\\%s", dirPrefix, fileName);
+    path[319] = 0;
+    UNICODE_STRING u; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK isb; HANDLE h = NULL;
+    RtlInitUnicodeString(&u, path);
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &isb, NULL, 0,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                                 FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0))) {
+        return FALSE;
+    }
+    ZwClose(h);
+    return TRUE;
+}
+
+static VOID NotifyAdspOwnerHandover(VOID) {
+    UNICODE_STRING cbName;
+    OBJECT_ATTRIBUTES oa;
+    PCALLBACK_OBJECT cbObj = NULL;
+    RtlInitUnicodeString(&cbName, L"\\Callback\\WinShengAdspOwner");
+    InitializeObjectAttributes(&oa, &cbName, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+    if (NT_SUCCESS(ExCreateCallback(&cbObj, &oa, TRUE, TRUE)) && cbObj) {
+        ExNotifyCallback(cbObj, (PVOID)(ULONG_PTR)1U, NULL);
+        ObDereferenceObject(cbObj);
+        SleepMs(60U); /* allow QcomSensors SnsAdspThread to cleanly detach from SMEM GLink + IPCC */
+    }
+}
+
 static BOOLEAN BootAdspFresh(VOID) {
-    PCWSTR fwDir = L"\\??\\C:\\Windows\\System32\\drivers\\sheng_adsp";
+    static const PCWSTR kFwDirs[] = {
+        L"\\??\\C:\\Windows\\System32\\drivers\\sheng_adsp",
+        L"\\??\\C:\\Windows\\System32\\drivers\\WinShengFw\\fw_adsp",
+        L"\\??\\C:\\Windows\\System32\\drivers\\s23audio\\fw"
+    };
+    PCWSTR fwDir = NULL;
+    for (uint32_t d = 0; d < 3U; d++) {
+        if (AdspFileExists(kFwDirs[d], L"adsp_dtb.mdt") && AdspFileExists(kFwDirs[d], L"adsp.mdt")) {
+            fwDir = kFwDirs[d];
+            break;
+        }
+    }
+    if (!fwDir) {
+        QcomAudLogFmt("[PIL] Missing adsp_dtb.mdt/adsp.mdt in sheng_adsp, WinShengFw\\fw_adsp, and s23audio\\fw\r\n");
+        QcomAudLogFlush();
+        return FALSE;
+    }
+
+    /* Ask QcomSensors to cleanly release SMEM GLink items 478/479/480 BEFORE resetting ADSP */
+    NotifyAdspOwnerHandover();
 
     /* If ADSP was previously booted in this session, shut it down cleanly and zero GLink descriptors */
     volatile uint8_t *smemPre = MapIo(PA_SMEM_BASE, SZ_SMEM);

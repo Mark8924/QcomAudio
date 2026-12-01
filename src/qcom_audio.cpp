@@ -1693,7 +1693,7 @@ static NTSTATUS DpTopoPropJackDescription(_In_ PPCPROPERTY_REQUEST Req) {
         jd->GeoLocation    = eGeoLocHDMI;
         jd->GenLocation    = eGenLocPrimaryBox;
         jd->PortConnection = ePortConnJack;
-        jd->IsConnected    = TRUE;
+        jd->IsConnected    = FALSE; /* Avoid hijacking default audio from 6-speaker built-in Speakers when no DP monitor is attached */
         Req->ValueSize     = needSize;
         return STATUS_SUCCESS;
     }
