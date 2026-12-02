@@ -91,13 +91,14 @@ QCOMAUD_INLINE uint32_t cirrus_halo_dsp_addr(uint16_t mem_type, uint32_t word_of
 #define QCOMAUD_2MS_BYTES             384U
 #define QCOMAUD_1MS_BYTES             192U
 #define QCOMAUD_HW_FIFO_BYTES         128U
+#define QCOMAUD_STAGE_BYTES           8192U          /* 2x 4KB contiguous ADSP DMA staging ring */
 #define QCOMAUD_MAX_NOTIFY_EVENTS     8U
 
-/* Volume range in 1/65536 dB: -96 dB to 0 dB (hardware clamped <= -6 dB in CS35L43) */
+/* Volume range in 1/65536 dB: -96 dB to 0 dB (CS35L43: 0.0 dB digital max, +12.5 dB analog, 7.45V VBST cap) */
 #define QCOMAUD_VOL_MIN_DB_FIXED      (-96 * 65536)
 #define QCOMAUD_VOL_MAX_DB_FIXED      (0)
 #define QCOMAUD_VOL_STEP_DB_FIXED     (32768)        /* 0.5 dB */
-#define QCOMAUD_VOL_DEFAULT_DB_FIXED  (-18 * 65536)  /* -18 dB initial safe default */
+#define QCOMAUD_VOL_DEFAULT_DB_FIXED  (-12 * 65536)  /* -12 dB initial comfortable default */
 
 typedef struct _QCOM_AUD_HW QCOM_AUD_HW;
 

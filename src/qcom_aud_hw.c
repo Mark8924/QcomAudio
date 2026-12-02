@@ -5,9 +5,9 @@
  *   - Idempotent ADSP PIL (adsp_dtb PAS 36 + RPMh xo/lcx/lmx/ldob1 + AOSS QMP + adsp PAS 1)
  *   - GLink SMEM Native ("adsp_apps") + GPRv2 + PRM clocks + AudioReach WR_SH_MEM_EP -> I2S_SINK
  *   - Gunyah-safe apps-smmu@15000000 Identity Pass-Through CB (SID 0x1001 mask 0x80 & 0x1061)
- *   - Dual Cirrus Logic CS35L43 (@0x40 Right/Bot slot 1, @0x41 Left/Earpiece slot 0) on I2C_HUB SE6
- *     with hardware safety caps (VBST <= 6.0V, BST_IPK <= 2.0A, digital volume <= -6.0 dB ceiling)
- *   - Real-time kernel pump thread with D-cache PoC clean, cumulative position, and period KEVENTs
+ *   - 6x Cirrus Logic CS35L43 (@0x40..0x42 on QUP1 SE5 Top/Left & QUP2 SE0 Bot/Right)
+ *     with hardware safety caps (VBST <= 7.45V Class-H, BST_IPK = 3.0A, AMP_GAIN = +12.5 dB, 0.0 dB digital max)
+ *   - Real-time kernel pump thread with decoupled 8KB ADSP DMA staging ring, D-cache PoC clean, and period KEVENTs
  */
 #include <ntddk.h>
 #include "qcom_aud_hw.h"
@@ -233,6 +233,7 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define CS35L43_GLOBAL_ENABLES      0x00002014U
 #define CS35L43_BLOCK_ENABLES       0x00002018U
 #define CS35L43_BLOCK_ENABLES2      0x0000201CU
+#define CS35L43_ERROR_RELEASE       0x00002034U
 #define CS35L43_TST_OSC             0x00002084U
 #define CS35L43_GPIO_PAD_CTRL       0x0000242CU
 #define CS35L43_REFCLK_INPUT        0x00002C04U
@@ -256,6 +257,13 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define CS35L43_IRQ1_EINT_1         0x00010010U
 #define CS35L43_IRQ1_EINT_2         0x00010014U
 #define CS35L43_IRQ1_EINT_4         0x0001001CU
+#define CS35L43_EINT1_SAFEMODE_MASK 0x0C700000U /* AMP_ERR | TEMP_ERR | BST_SHORT | BST_DCM_UVP | BST_OVP */
+#define CS35L43_ERR_RLS_MASK        0x0000007EU /* TEMP_ERR | TEMP_WARN | BST_UVP | BST_OVP | BST_SHORT | AMP_SHORT */
+#define CS35L43_AMP_CTRL_BASE       ((1U << 15) | 0x03U) /* HPF_EN | 2ms PCM soft ramp */
+#define CS35L43_AMP_CTRL_MUTE       (CS35L43_AMP_CTRL_BASE | (0x4CFU << 3))
+#define CS35L43_AMP_GAIN_SAFE_VAL   ((1U << 10) | (12U << 5)) /* AMP_GAIN_ZC=1 | AMP_GAIN_PCM=12 (+12.5 dB -> 4.22 Vpk @ 0 dBFS) */
+#define CS35L43_VBST_CTL1_SAFE_VAL  0x32U /* 2550 + (50-1)*100 = 7450 mV Class-H ceiling (>3.2V headroom over 4.22 Vpk) */
+#define CS35L43_BST_IPK_SAFE_VAL    0x2CU /* 1600 + (44-16)*50 = 3000 mA (below sheng.dts 4000 mA / 0x40 rating) */
 
 /* ============================================================================
  * Bounded File Logger (C:\Users\Public\qcom_audio.log)
@@ -586,6 +594,13 @@ struct _QCOM_AUD_HW {
     uint32_t            ChunkBytes;
     uint32_t            MaxInFlight;
     uint32_t            FifoBytes;
+
+    /* Dedicated contiguous 8KB ADSP DMA staging ring (decouples ADSP in-flight queue from WaveRT RingVa) */
+    uint8_t            *StageVa;
+    uint64_t            StagePa;
+    uint64_t            StageDmaAddr;
+    uint32_t            StageSize;
+    uint32_t            StageSlotIdx;
 
     /* Volume & Mute state (ch 0 = Left/@0x41, ch 1 = Right/@0x40) */
     LONG                VolFixedDb[2];
@@ -2058,21 +2073,21 @@ static uint32_t CsUpdateBits32(volatile uint8_t *se, uint8_t addr7, uint32_t reg
     return CsWriteReg32(se, addr7, reg, (cur & ~mask) | (val & mask));
 }
 
-/* Convert Windows 1/65536 dB + mute to CS35L43 AMP_CTRL (0x6000) with hard -6.0 dB safety ceiling */
+/* Convert Windows 1/65536 dB + mute to CS35L43 AMP_CTRL (0x6000) with 0.0 dB ceiling & 2ms soft ramp */
 static uint32_t ComputeCsAmpCtrl(LONG fixedDb, BOOLEAN muted) {
     if (muted || fixedDb <= (-96 * 65536)) {
-        return (1U << 15) | (0x4CFU << 3); /* HPF_EN | MUTE */
+        return CS35L43_AMP_CTRL_MUTE; /* HPF_EN | MUTE | 2ms soft ramp */
     }
-    /* Hard safety ceiling: -6.0 dB (0x7D0) while Halo DSP excursion protection is uncalibrated */
-    const LONG maxSafeDb = -6 * 65536;
-    if (fixedDb > maxSafeDb) fixedDb = maxSafeDb;
+    /* Match QCOMAUD_VOL_MAX_DB_FIXED (0.0 dB) for smooth 0%-100% slider with zero dead zone and zero digital boost.
+     * Speaker electrical safety without Halo DSP is enforced by +12.5 dB AMP_GAIN (4.22 Vpk) + 7.45V VBST cap. */
+    if (fixedDb > 0) fixedDb = 0;
     if (fixedDb < (-96 * 65536)) fixedDb = -96 * 65536;
     /* CS35L43 step = 0.125 dB = 8192 units of 1/65536 dB (signed 11-bit two's complement) */
     LONG steps = fixedDb / 8192;
-    if (steps > -48) steps = -48;    /* <= -6.0 dB */
-    if (steps < -768) steps = -768;  /* >= -96.0 dB */
+    if (steps > 0) steps = 0;       /* <= 0.0 dB */
+    if (steps < -768) steps = -768; /* >= -96.0 dB */
     uint32_t vol11 = ((uint32_t)steps) & 0x7FFU;
-    return (1U << 15) | (vol11 << 3);
+    return CS35L43_AMP_CTRL_BASE | (vol11 << 3);
 }
 
 static VOID CsApplyChannelVolumeLocked(QCOM_AUD_HW *Hw, int ch) {
@@ -2198,15 +2213,23 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
                 QcomAudLogFmt("[CS35L43 bus%d @0x%02x] Bad DEVID=0x%08x err=0x%x\r\n", ch, a, did, err);
                 continue;
             }
+            uint32_t preE1 = 0U;
+            if (CsReadReg32(se, a, CS35L43_IRQ1_EINT_1, &preE1) == 0U && (preE1 & CS35L43_EINT1_SAFEMODE_MASK) != 0U) {
+                QcomAudLogFmt("[CS35L43 bus%d @0x%02x] Clearing latched fault preE1=0x%08x\r\n", ch, a, preE1);
+                (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_1, preE1 & CS35L43_EINT1_SAFEMODE_MASK);
+                (void)CsWriteReg32(se, a, CS35L43_ERROR_RELEASE, 0U);
+                (void)CsUpdateBits32(se, a, CS35L43_ERROR_RELEASE, CS35L43_ERR_RLS_MASK, CS35L43_ERR_RLS_MASK);
+                (void)CsUpdateBits32(se, a, CS35L43_ERROR_RELEASE, CS35L43_ERR_RLS_MASK, 0U);
+            }
             err |= CsWriteReg32(se, a, CS35L43_TST_DAC_MSM_CFG, 0x11330000U);
-            err |= CsUpdateBits32(se, a, CS35L43_AMP_CTRL, 0x7FFU << 3, 0x4CFU << 3);
+            err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, CS35L43_AMP_CTRL_MUTE);
             err |= CsUpdateBits32(se, a, CS35L43_ALIVE_DCIN_WD, 0x03U, 0x03U);
             err |= CsUpdateBits32(se, a, CS35L43_GPIO_PAD_CTRL, 0x07U << 24, 0x04U << 24);
             err |= CsUpdateBits32(se, a, CS35L43_VPBR_CONFIG, 0xFF1FU, 8U | (3U << 8) | (5U << 12));
             err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES2, 1U << 12, 1U << 12);
-            err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_1, 0xFFU, 0x23U);
+            err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_1, 0xFFU, CS35L43_VBST_CTL1_SAFE_VAL);
             err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_2, 0x04U, 0x04U);
-            err |= CsUpdateBits32(se, a, CS35L43_BST_IPK_CTL, 0x7FU, 0x18U);
+            err |= CsUpdateBits32(se, a, CS35L43_BST_IPK_CTL, 0x7FU, CS35L43_BST_IPK_SAFE_VAL);
             err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 1U << 11);
             err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x3FU << 5, 0x1BU << 5);
             err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 0U);
@@ -2221,17 +2244,18 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, 16U);
             err |= CsWriteReg32(se, a, CS35L43_ASP_ENABLES1, 1U << 16);
             err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, 0x08U);
-            err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, 0x1FU << 5, 4U << 5);
+            err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), CS35L43_AMP_GAIN_SAFE_VAL);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_1, 0xFFFFFFFFU);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_2, 0xFFFFFFFFU);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_4, 0xFFFFFFFFU);
+            err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x30U, 0x20U);
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x55U);
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
             err |= CsWriteReg32(se, a, CS35L43_TST_OSC, 0x000F1AA0U);
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xCCU);
             err |= CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x33U);
             err |= CsWriteReg32(se, a, CS35L43_GLOBAL_ENABLES, 1U);
-            err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x31U, 0x21U);
+            err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x01U, 0x01U);
             SleepMs(4U);
             err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
             QcomAudLogFmt("[CS35L43 bus%d @0x%02x] up err=0x%x\r\n", ch, a, err);
@@ -2257,8 +2281,8 @@ static VOID CsPowerDownPair(QCOM_AUD_HW *Hw) {
             volatile uint8_t *se = buses[ch];
             if (!se) continue;
             for (uint8_t a = 0x40U; a <= 0x42U; a++) {
-                (void)CsUpdateBits32(se, a, CS35L43_AMP_CTRL, 0x7FFU << 3, 0x4CFU << 3);
-                SleepMs(2U);
+                (void)CsWriteReg32(se, a, CS35L43_AMP_CTRL, CS35L43_AMP_CTRL_MUTE);
+                SleepMs(4U);
                 (void)CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x31U, 0U);
                 (void)CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0x55U);
                 (void)CsWriteReg32(se, a, CS35L43_TEST_KEY_CTRL, 0xAAU);
@@ -2288,16 +2312,36 @@ static VOID SignalNotificationEvents(QCOM_AUD_HW *Hw) {
     KeReleaseSpinLock(&Hw->EventLock, irql);
 }
 
-static BOOLEAN SubmitOneChunk(QCOM_AUD_HW *Hw) {
-    uint32_t off = Hw->NextSubmitOff;
-    uint32_t sz  = Hw->ChunkBytes;
-    if (off + sz > Hw->RingSize) {
-        off = 0U;
+static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
+    uint32_t sz = Hw->ChunkBytes;
+    if (!Hw->StageVa || sz == 0U || sz > Hw->StageSize) {
+        return FALSE;
     }
-    /* Clean CPU D-cache lines for this chunk to PoC so non-coherent ADSP DMA sees fresh PCM */
-    QcomCleanCacheRange(Hw->RingVa + off, sz);
+    uint32_t numSlots = Hw->StageSize / sz;
+    if (numSlots == 0U) {
+        return FALSE;
+    }
+    uint32_t slot     = Hw->StageSlotIdx % numSlots;
+    uint32_t stageOff = slot * sz;
+    uint8_t *dst      = Hw->StageVa + stageOff;
+    uint32_t ringOff  = Hw->NextSubmitOff;
 
-    uint64_t bpa = Hw->DspDmaAddr + (uint64_t)off;
+    if (Silence) {
+        RtlZeroMemory(dst, sz);
+    } else {
+        if (!Hw->RingVa || Hw->RingSize == 0U) {
+            return FALSE;
+        }
+        if (ringOff + sz > Hw->RingSize) {
+            ringOff = 0U;
+        }
+        /* Copy WaveRT PCM into dedicated ADSP staging slot so RingVa is immediately free for AudioDG */
+        RtlCopyMemory(dst, Hw->RingVa + ringOff, sz);
+    }
+    /* Clean CPU D-cache lines for this staging slot to PoC so non-coherent ADSP DMA sees fresh PCM */
+    QcomCleanCacheRange(dst, sz);
+
+    uint64_t bpa = Hw->StageDmaAddr + (uint64_t)stageOff;
     uint8_t db[44]; RtlZeroMemory(db, sizeof(db));
     uint32_t blo = (uint32_t)bpa, bhi = (uint32_t)(bpa >> 32);
     RtlCopyMemory(db + 0,  &blo, 4);
@@ -2321,7 +2365,10 @@ static BOOLEAN SubmitOneChunk(QCOM_AUD_HW *Hw) {
     if (!GlinkSendData(&Hw->Glink, gp, 68U)) {
         return FALSE;
     }
-    Hw->NextSubmitOff = (off + sz) % Hw->RingSize;
+    Hw->StageSlotIdx = (slot + 1U) % numSlots;
+    if (!Silence) {
+        Hw->NextSubmitOff = (ringOff + sz) % Hw->RingSize;
+    }
     return TRUE;
 }
 
@@ -2365,9 +2412,10 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
             KeReleaseSpinLock(&Hw->PosLock, irql);
         }
 
-        /* Prime initial pipeline */
+        /* Prime ADSP staging pipeline with silence so zero RingVa bytes are pre-fetched ahead of PlayOffset,
+         * startup ADSP container buffering drains silence instead of jumping PlayOffset, and amp unmute is pop-free. */
         while (inFlight < Hw->MaxInFlight && !InterlockedCompareExchange(&Hw->StreamStopReq, 0, 0)) {
-            if (SubmitOneChunk(Hw)) {
+            if (SubmitStageChunk(Hw, TRUE)) {
                 inFlight++;
             } else {
                 break;
@@ -2396,7 +2444,21 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
                     if (inFlight > 0U) Hw->PumpUnderruns++;
                     inFlight = 0U;
                 }
+            }
 
+            /* Top up ADSP staging pipeline from WaveRT RingVa; advance CompletedBytes (=RingReadBytes)
+             * in lockstep with NextSubmitOff so AudioDG always gets the full period write window (10-12ms). */
+            uint32_t submittedNow = 0U;
+            while (inFlight < Hw->MaxInFlight && !InterlockedCompareExchange(&Hw->StreamStopReq, 0, 0)) {
+                if (SubmitStageChunk(Hw, FALSE)) {
+                    inFlight++;
+                    submittedNow++;
+                } else {
+                    break;
+                }
+            }
+
+            if (submittedNow > 0U) {
                 LONGLONG prevBytes = 0;
                 LONGLONG newBytes  = 0;
                 {
@@ -2404,7 +2466,7 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
                     LONGLONG doneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
                     KeAcquireSpinLock(&Hw->PosLock, &irql);
                     prevBytes = Hw->CompletedBytes;
-                    newBytes  = prevBytes + (LONGLONG)delta * (LONGLONG)Hw->ChunkBytes;
+                    newBytes  = prevBytes + (LONGLONG)submittedNow * (LONGLONG)Hw->ChunkBytes;
                     Hw->CompletedBytes = newBytes;
                     Hw->LastDoneQpc    = doneQpc;
                     KeReleaseSpinLock(&Hw->PosLock, irql);
@@ -2413,15 +2475,6 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
                 if (Hw->PeriodBytes > 0U &&
                     ((ULONGLONG)prevBytes / Hw->PeriodBytes) != ((ULONGLONG)newBytes / Hw->PeriodBytes)) {
                     SignalNotificationEvents(Hw);
-                }
-            }
-
-            /* Always top up ADSP pipeline so transient intent pressure can never stall playback */
-            while (inFlight < Hw->MaxInFlight && !InterlockedCompareExchange(&Hw->StreamStopReq, 0, 0)) {
-                if (SubmitOneChunk(Hw)) {
-                    inFlight++;
-                } else {
-                    break;
                 }
             }
 
@@ -2598,7 +2651,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.1.1.0 starting ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.1.2.0 starting ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -2643,6 +2696,19 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         QcomAudHwDestroy(hw);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+
+    hw->StageSize = QCOMAUD_STAGE_BYTES;
+    hw->StageVa   = (uint8_t *)AllocContig36(hw->StageSize, &hw->StagePa);
+    if (!hw->StageVa || hw->StagePa == 0ULL || (hw->StagePa + hw->StageSize) > 0x100000000ULL) {
+        QcomAudLogFmt("[HW] FATAL: failed to alloc %uB ADSP staging ring (va=%p pa=0x%llx)\r\n",
+                      hw->StageSize, hw->StageVa, hw->StagePa);
+        QcomAudLogFlush();
+        QcomAudHwDestroy(hw);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    hw->StageDmaAddr = hw->StagePa | AUDIO_SMMU_SID_BITS;
+    hw->StageSlotIdx = 0U;
+    QcomAudLogFmt("[HW] StageRing va=%p pa=0x%llx sz=%u\r\n", hw->StageVa, hw->StagePa, hw->StageSize);
 
     /* sheng: shared 6x CS35L43 hardware reset pulse on GPIO 90 (NEVER touch GPIO 128 backlight!) */
     Wr32(hw->Tlmm, 90U * 0x1000U + 4U, 0U); Wr32(hw->Tlmm, 90U * 0x1000U, 0x0200U);
@@ -2726,6 +2792,13 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     }
     UnlockMutex(&Hw->CtrlLock);
 
+    if (Hw->StageVa) {
+        MmFreeContiguousMemorySpecifyCache(Hw->StageVa, Hw->StageSize, MmNonCached);
+        Hw->StageVa      = NULL;
+        Hw->StagePa      = 0ULL;
+        Hw->StageDmaAddr = 0ULL;
+    }
+
     UnmapIo(&Hw->SeTop, SZ_SE);
     UnmapIo(&Hw->Se6, SZ_SE);
     UnmapIo(&Hw->Tlmm, SZ_TLMM);
@@ -2758,18 +2831,21 @@ NTSTATUS QcomAudHwAttachRing(
     Hw->PeriodBytes = RingSize / Hw->NotifyCount;
     if (Hw->PeriodBytes < QCOMAUD_5MS_BYTES) Hw->PeriodBytes = QCOMAUD_5MS_BYTES;
 
-    /* Prefer 2ms (384B = 2x 1ms AudioReach LOW_LATENCY frames, 64B cacheline-aligned) with 3 in-flight
-     * (6ms queued -> 4ms underrun cushion vs 0.5ms high-res timer, while giving AudioDG 6ms/10ms write headroom). */
+    /* Prefer 2ms (384B = 2x 1ms AudioReach LOW_LATENCY frames, 64B cacheline-aligned) with 4 in-flight
+     * inside the dedicated 8KB ADSP staging ring (8ms ADSP queue -> 6ms underrun cushion vs 0.5ms high-res timer,
+     * while decoupling ADSP DMA from RingVa so AudioDG gets the full 10-12ms period write headroom). */
     if ((RingSize % QCOMAUD_2MS_BYTES) == 0U &&
         (Hw->PeriodBytes % QCOMAUD_2MS_BYTES) == 0U &&
-        RingSize >= 6U * QCOMAUD_2MS_BYTES) {
+        RingSize >= 4U * QCOMAUD_2MS_BYTES) {
         Hw->ChunkBytes  = QCOMAUD_2MS_BYTES;
-        Hw->MaxInFlight = 3U;
-    } else if (RingSize < 4U * QCOMAUD_10MS_BYTES) {
-        Hw->ChunkBytes  = QCOMAUD_5MS_BYTES;
-        Hw->MaxInFlight = (RingSize >= 4U * QCOMAUD_5MS_BYTES) ? 2U : 1U;
-    } else {
+        Hw->MaxInFlight = 4U;
+    } else if (RingSize >= 4U * QCOMAUD_10MS_BYTES &&
+               (RingSize % QCOMAUD_10MS_BYTES) == 0U &&
+               (Hw->PeriodBytes % QCOMAUD_10MS_BYTES) == 0U) {
         Hw->ChunkBytes  = QCOMAUD_10MS_BYTES;
+        Hw->MaxInFlight = 2U;
+    } else {
+        Hw->ChunkBytes  = QCOMAUD_5MS_BYTES;
         Hw->MaxInFlight = 2U;
     }
     /* Hardware DMA burst FIFO latency must stay strictly < minimum period (192B = 1ms) for AUDIOKSE SetBuffer */
@@ -2785,6 +2861,7 @@ NTSTATUS QcomAudHwAttachRing(
         KeReleaseSpinLock(&Hw->PosLock, irql);
     }
     Hw->NextSubmitOff = 0U;
+    Hw->StageSlotIdx  = 0U;
 
     QcomAudLogFmt("[HW] AttachRing va=%p pa=0x%llx sz=%u alloc=%u n=%u period=%u chunk=%u inflight=%u fifo=%u\r\n",
                  RingVa, RingPa, RingSize, AllocSize, Hw->NotifyCount, Hw->PeriodBytes, Hw->ChunkBytes, Hw->MaxInFlight, Hw->FifoBytes);
@@ -2810,7 +2887,7 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
         UnlockMutex(&Hw->CtrlLock);
         return STATUS_SUCCESS;
     }
-    if (!Hw->RingVa || Hw->RingSize == 0U) {
+    if (!Hw->RingVa || Hw->RingSize == 0U || !Hw->StageVa || Hw->StageSize == 0U) {
         UnlockMutex(&Hw->CtrlLock);
         return STATUS_INVALID_DEVICE_STATE;
     }
@@ -2865,9 +2942,9 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
         return STATUS_UNSUCCESSFUL;
     }
 
-    /* 4. AudioReach Graph Open + SHMEM Map + Prepare + Start */
+    /* 4. AudioReach Graph Open + SHMEM Map (dedicated 8KB staging ring) + Prepare + Start */
     Hw->MemHandle = 0U;
-    if (!ArOpenAndStartGraph(&Hw->Glink, Hw->DspDmaAddr, Hw->AllocSize, &Hw->MemHandle)) {
+    if (!ArOpenAndStartGraph(&Hw->Glink, Hw->StageDmaAddr, Hw->StageSize, &Hw->MemHandle)) {
         QcomAudLogFmt("[HW] ArOpenAndStartGraph failed\r\n");
         AppsSmmuUnmapAudio(&Hw->Smmu);
         (void)PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 0U, FALSE);
@@ -2879,14 +2956,38 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     }
     Hw->GraphOpen = TRUE;
 
-    /* 5. Power up & unmute dual CS35L43 smart speaker amps */
+    /* 5. Power up & unmute 6x CS35L43 smart speaker amps */
     if (!CsPowerUpPair(Hw)) {
         QcomAudLogFmt("[HW] CsPowerUpPair failed (continuing DMA stream)\r\n");
     }
 
-    /* 6. Launch real-time pump loop */
-    Hw->Glink.wr_done_cnt = 0U;
+    /* 6. Resync ring cursor to CompletedBytes & flush log BEFORE waking pump so SetState(RUN) returns immediately */
+    LONGLONG startBytes = 0;
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&Hw->PosLock, &irql);
+        startBytes = (Hw->CompletedBytes > 0) ? Hw->CompletedBytes : 0;
+        Hw->LastReportedPlay = startBytes;
+        KeReleaseSpinLock(&Hw->PosLock, irql);
+    }
+    if (Hw->RingSize > 0U) {
+        uint32_t alignedOff = (uint32_t)((ULONGLONG)startBytes % (ULONGLONG)Hw->RingSize);
+        if (Hw->ChunkBytes > 0U) {
+            alignedOff = (alignedOff / Hw->ChunkBytes) * Hw->ChunkBytes;
+        }
+        Hw->NextSubmitOff = alignedOff;
+    } else {
+        Hw->NextSubmitOff = 0U;
+    }
+    Hw->StageSlotIdx          = 0U;
+    Hw->Glink.wr_done_cnt     = 0U;
     Hw->Glink.wr_done_err_cnt = 0U;
+
+    QcomAudLogFmt("[HW] Stream STARTED (handle=0x%08x stageDma=0x%llx nextOff=%u bytes=%lld)\r\n",
+                  Hw->MemHandle, Hw->StageDmaAddr, Hw->NextSubmitOff, startBytes);
+    QcomAudLogFlush();
+
+    /* 7. Launch real-time pump loop (zero blocking I/O after StreamActive=1!) */
     KeClearEvent(&Hw->PumpStopEvent);
     InterlockedExchange(&Hw->StreamStopReq, 0);
     {
@@ -2899,8 +3000,6 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     InterlockedExchange(&Hw->StreamActive, 1);
     KeSetEvent(&Hw->PumpWakeEvent, IO_SOUND_INCREMENT, FALSE);
 
-    QcomAudLogFmt("[HW] Stream STARTED (handle=0x%08x dspDma=0x%llx)\r\n", Hw->MemHandle, Hw->DspDmaAddr);
-    QcomAudLogFlush();
     UnlockMutex(&Hw->CtrlLock);
     return STATUS_SUCCESS;
 }
@@ -2916,16 +3015,20 @@ VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
         KeWaitForSingleObject(&Hw->PumpIdleEvent, Executive, KernelMode, FALSE, &timeout);
         InterlockedExchange(&Hw->StreamActive, 0);
 
-        uint32_t irqTop = 0U, irqBot = 0U, e1Top = 0U, e1Bot = 0U;
+        uint32_t e1TopOr = 0U, e2TopOr = 0U, e1BotOr = 0U, e2BotOr = 0U;
         if (Hw->AmpsPowered) {
             LockMutex(&Hw->I2cLock);
-            if (Hw->SeTop) {
-                (void)CsReadReg32(Hw->SeTop, 0x40U, CS35L43_IRQ1_STATUS, &irqTop);
-                (void)CsReadReg32(Hw->SeTop, 0x40U, CS35L43_IRQ1_EINT_1, &e1Top);
-            }
-            if (Hw->Se6) {
-                (void)CsReadReg32(Hw->Se6, 0x40U, CS35L43_IRQ1_STATUS, &irqBot);
-                (void)CsReadReg32(Hw->Se6, 0x40U, CS35L43_IRQ1_EINT_1, &e1Bot);
+            for (uint8_t a = 0x40U; a <= 0x42U; a++) {
+                uint32_t v1 = 0U, v2 = 0U;
+                if (Hw->SeTop) {
+                    if (CsReadReg32(Hw->SeTop, a, CS35L43_IRQ1_EINT_1, &v1) == 0U) e1TopOr |= v1;
+                    if (CsReadReg32(Hw->SeTop, a, CS35L43_IRQ1_EINT_2, &v2) == 0U) e2TopOr |= v2;
+                }
+                v1 = 0U; v2 = 0U;
+                if (Hw->Se6) {
+                    if (CsReadReg32(Hw->Se6, a, CS35L43_IRQ1_EINT_1, &v1) == 0U) e1BotOr |= v1;
+                    if (CsReadReg32(Hw->Se6, a, CS35L43_IRQ1_EINT_2, &v2) == 0U) e2BotOr |= v2;
+                }
             }
             UnlockMutex(&Hw->I2cLock);
         }
@@ -2937,10 +3040,10 @@ VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
             totalBytes = Hw->CompletedBytes;
             KeReleaseSpinLock(&Hw->PosLock, irql);
         }
-        QcomAudLogFmt("[HW] Stream stopped (done_ok=%u done_err=%u underruns=%u max_gap_us=%u hires=%d bytes=%lld irqTop=0x%x/0x%x irqBot=0x%x/0x%x)\r\n",
+        QcomAudLogFmt("[HW] Stream stopped (done_ok=%u done_err=%u underruns=%u max_gap_us=%u hires=%d bytes=%lld e12Top=0x%x/0x%x e12Bot=0x%x/0x%x)\r\n",
                      Hw->Glink.wr_done_cnt, Hw->Glink.wr_done_err_cnt,
                      Hw->PumpUnderruns, Hw->PumpMaxPollGapUs, Hw->PumpHighResTimer ? 1 : 0,
-                     totalBytes, irqTop, e1Top, irqBot, e1Bot);
+                     totalBytes, e1TopOr, e2TopOr, e1BotOr, e2BotOr);
     }
 
     CsPowerDownPair(Hw);
@@ -2970,6 +3073,26 @@ VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
         Hw->LastDoneQpc      = KeQueryPerformanceCounter(NULL).QuadPart;
         KeReleaseSpinLock(&Hw->PosLock, irql);
         Hw->NextSubmitOff = 0U;
+        Hw->StageSlotIdx  = 0U;
+    } else {
+        /* Resync NextSubmitOff & LastReportedPlay to CompletedBytes on Pause so Resume never skews the ring */
+        KIRQL irql;
+        LONGLONG curBytes = 0;
+        KeAcquireSpinLock(&Hw->PosLock, &irql);
+        curBytes = (Hw->CompletedBytes > 0) ? Hw->CompletedBytes : 0;
+        Hw->LastReportedPlay = curBytes;
+        Hw->LastDoneQpc      = KeQueryPerformanceCounter(NULL).QuadPart;
+        KeReleaseSpinLock(&Hw->PosLock, irql);
+        if (Hw->RingSize > 0U) {
+            uint32_t alignedOff = (uint32_t)((ULONGLONG)curBytes % (ULONGLONG)Hw->RingSize);
+            if (Hw->ChunkBytes > 0U) {
+                alignedOff = (alignedOff / Hw->ChunkBytes) * Hw->ChunkBytes;
+            }
+            Hw->NextSubmitOff = alignedOff;
+        } else {
+            Hw->NextSubmitOff = 0U;
+        }
+        Hw->StageSlotIdx = 0U;
     }
 
     QcomAudLogFlush();
