@@ -6,7 +6,7 @@
  *   - GLink SMEM Native ("adsp_apps") + GPRv2 + PRM clocks + AudioReach WR_SH_MEM_EP -> I2S_SINK
  *   - Gunyah-safe apps-smmu@15000000 Identity Pass-Through CB (SID 0x1001 mask 0x80 & 0x1061)
  *   - 6x Cirrus Logic CS35L43 (@0x40..0x42 on QUP1 SE5 Top/Left & QUP2 SE0 Bot/Right)
- *     with hardware safety caps (VBST <= 7.45V Class-H, BST_IPK = 3.0A, AMP_GAIN = +12.5 dB, 0.0 dB digital max)
+ *     matching mainline Linux sheng.dts + HiFi.conf (AMP_GAIN=18/+18.5 dB, 0.0 dB digital max, 4ms soft ramp, Class-H default VBST, BST_IPK=4000 mA)
  *   - Real-time kernel pump thread with decoupled 8KB ADSP DMA staging ring, D-cache PoC clean, and period KEVENTs
  */
 #include <ntddk.h>
@@ -259,11 +259,10 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define CS35L43_IRQ1_EINT_4         0x0001001CU
 #define CS35L43_EINT1_SAFEMODE_MASK 0x0C700000U /* AMP_ERR | TEMP_ERR | BST_SHORT | BST_DCM_UVP | BST_OVP */
 #define CS35L43_ERR_RLS_MASK        0x0000007EU /* TEMP_ERR | TEMP_WARN | BST_UVP | BST_OVP | BST_SHORT | AMP_SHORT */
-#define CS35L43_AMP_CTRL_BASE       ((1U << 15) | 0x03U) /* HPF_EN | 2ms PCM soft ramp */
+#define CS35L43_AMP_CTRL_BASE       ((1U << 15) | 0x04U) /* HPF_EN | 4ms PCM soft ramp (mainline sheng HiFi.conf) */
 #define CS35L43_AMP_CTRL_MUTE       (CS35L43_AMP_CTRL_BASE | (0x4CFU << 3))
-#define CS35L43_AMP_GAIN_SAFE_VAL   ((1U << 10) | (12U << 5)) /* AMP_GAIN_ZC=1 | AMP_GAIN_PCM=12 (+12.5 dB -> 4.22 Vpk @ 0 dBFS) */
-#define CS35L43_VBST_CTL1_SAFE_VAL  0x32U /* 2550 + (50-1)*100 = 7450 mV Class-H ceiling (>3.2V headroom over 4.22 Vpk) */
-#define CS35L43_BST_IPK_SAFE_VAL    0x2CU /* 1600 + (44-16)*50 = 3000 mA (below sheng.dts 4000 mA / 0x40 rating) */
+#define CS35L43_AMP_GAIN_MAINLINE   ((1U << 10) | (18U << 5)) /* AMP_GAIN_ZC=1 | AMP_GAIN_PCM=18 (+18.5 dB, mainline sheng HiFi.conf) */
+#define CS35L43_BST_IPK_MAINLINE    0x40U /* 1600 + (64-16)*50 = 4000 mA (sheng.dts cirrus,bst-ipk-ma = 0xfa0) */
 
 /* ============================================================================
  * Bounded File Logger (C:\Users\Public\qcom_audio.log)
@@ -2073,13 +2072,12 @@ static uint32_t CsUpdateBits32(volatile uint8_t *se, uint8_t addr7, uint32_t reg
     return CsWriteReg32(se, addr7, reg, (cur & ~mask) | (val & mask));
 }
 
-/* Convert Windows 1/65536 dB + mute to CS35L43 AMP_CTRL (0x6000) with 0.0 dB ceiling & 2ms soft ramp */
+/* Convert Windows 1/65536 dB + mute to CS35L43 AMP_CTRL (0x6000) with 0.0 dB ceiling & 4ms soft ramp */
 static uint32_t ComputeCsAmpCtrl(LONG fixedDb, BOOLEAN muted) {
     if (muted || fixedDb <= (-96 * 65536)) {
-        return CS35L43_AMP_CTRL_MUTE; /* HPF_EN | MUTE | 2ms soft ramp */
+        return CS35L43_AMP_CTRL_MUTE; /* HPF_EN | MUTE | 4ms soft ramp */
     }
-    /* Match QCOMAUD_VOL_MAX_DB_FIXED (0.0 dB) for smooth 0%-100% slider with zero dead zone and zero digital boost.
-     * Speaker electrical safety without Halo DSP is enforced by +12.5 dB AMP_GAIN (4.22 Vpk) + 7.45V VBST cap. */
+    /* Match QCOMAUD_VOL_MAX_DB_FIXED (0.0 dB) & mainline sheng HiFi.conf (AMP_GAIN=18, 0.0 dB digital max). */
     if (fixedDb > 0) fixedDb = 0;
     if (fixedDb < (-96 * 65536)) fixedDb = -96 * 65536;
     /* CS35L43 step = 0.125 dB = 8192 units of 1/65536 dB (signed 11-bit two's complement) */
@@ -2227,9 +2225,9 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_GPIO_PAD_CTRL, 0x07U << 24, 0x04U << 24);
             err |= CsUpdateBits32(se, a, CS35L43_VPBR_CONFIG, 0xFF1FU, 8U | (3U << 8) | (5U << 12));
             err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES2, 1U << 12, 1U << 12);
-            err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_1, 0xFFU, CS35L43_VBST_CTL1_SAFE_VAL);
-            err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_2, 0x04U, 0x04U);
-            err |= CsUpdateBits32(se, a, CS35L43_BST_IPK_CTL, 0x7FU, CS35L43_BST_IPK_SAFE_VAL);
+            /* Match mainline sheng.dts: no VBST_CTL_1 ceiling (Class-H default, LIM_EN=0) + 4000 mA BST_IPK */
+            err |= CsUpdateBits32(se, a, CS35L43_VBST_CTL_2, 0x04U, 0U);
+            err |= CsUpdateBits32(se, a, CS35L43_BST_IPK_CTL, 0x7FU, CS35L43_BST_IPK_MAINLINE);
             err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 11, 1U << 11);
             err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 0x3FU << 5, 0x1BU << 5);
             err |= CsUpdateBits32(se, a, CS35L43_REFCLK_INPUT, 1U << 4, 0U);
@@ -2244,7 +2242,7 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, 16U);
             err |= CsWriteReg32(se, a, CS35L43_ASP_ENABLES1, 1U << 16);
             err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, 0x08U);
-            err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), CS35L43_AMP_GAIN_SAFE_VAL);
+            err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), CS35L43_AMP_GAIN_MAINLINE);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_1, 0xFFFFFFFFU);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_2, 0xFFFFFFFFU);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_4, 0xFFFFFFFFU);
