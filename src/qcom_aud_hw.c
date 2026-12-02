@@ -553,6 +553,7 @@ struct _QCOM_AUD_HW {
     KMUTEX              CtrlLock;
     KMUTEX              I2cLock;
     KSPIN_LOCK          EventLock;
+    KSPIN_LOCK          PosLock;
 
     volatile uint8_t   *Gcc;
     volatile uint8_t   *Tlmm;
@@ -588,8 +589,14 @@ struct _QCOM_AUD_HW {
 
     /* Real-time streaming pump thread & position state */
     PETHREAD            PumpThreadObj;
+    PEX_TIMER           PumpTimer;
     KEVENT              PumpWakeEvent;
+    KEVENT              PumpTickEvent;
+    KEVENT              PumpStopEvent;
     KEVENT              PumpIdleEvent;
+    BOOLEAN             PumpHighResTimer;
+    ULONG               PumpUnderruns;
+    ULONG               PumpMaxPollGapUs;
     volatile LONG       PumpTerminate;
     volatile LONG       StreamActive;
     volatile LONG       StreamStopReq;
@@ -1460,13 +1467,13 @@ static BOOLEAN GlinkSendData(GLINK_CTX *g, const void *buf, uint32_t len) {
         }
         if (sel != 0xFFFFFFFFU) break;
         GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ, g->lcid, len);
-        for (ULONG w = 0; w < 60U; w++) {
+        for (ULONG w = 0; w < 200U; w++) {
             GlinkPollOnce(g);
             for (uint32_t i = 0; i < g->riid_cnt; i++) {
                 if (!g->riid_used[i] && g->riid_sz[i] >= len) { sel = i; break; }
             }
             if (sel != 0xFFFFFFFFU) break;
-            SleepMs(2U);
+            KeStallExecutionProcessor(100U);
         }
     }
     if (sel == 0xFFFFFFFFU) return FALSE;
@@ -2253,9 +2260,23 @@ static BOOLEAN SubmitOneChunk(QCOM_AUD_HW *Hw) {
     return TRUE;
 }
 
+static VOID QcomAudPumpTimerCb(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context) {
+    UNREFERENCED_PARAMETER(Timer);
+    PKEVENT ev = (PKEVENT)Context;
+    if (ev) {
+        KeSetEvent(ev, IO_SOUND_INCREMENT, FALSE);
+    }
+}
+
 static VOID QcomAudPumpThreadProc(PVOID Context) {
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)Context;
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY + 4);
+
+    EXT_SET_PARAMETERS timerParams;
+    ExInitializeSetTimerParameters(&timerParams);
+    PVOID waitObjs[2];
+    waitObjs[0] = &Hw->PumpTickEvent;
+    waitObjs[1] = &Hw->PumpStopEvent;
 
     while (!InterlockedCompareExchange(&Hw->PumpTerminate, 0, 0)) {
         KeSetEvent(&Hw->PumpIdleEvent, IO_NO_INCREMENT, FALSE);
@@ -2267,7 +2288,17 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
 
         uint32_t inFlight = 0U;
         uint32_t lastDoneSeen = Hw->Glink.wr_done_cnt + Hw->Glink.wr_done_err_cnt;
-        InterlockedExchange64(&Hw->LastDoneQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+        Hw->PumpUnderruns = 0U;
+        Hw->PumpMaxPollGapUs = 0U;
+
+        LONGLONG startQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        LONGLONG prevPollQpc = startQpc;
+        {
+            KIRQL irql;
+            KeAcquireSpinLock(&Hw->PosLock, &irql);
+            Hw->LastDoneQpc = startQpc;
+            KeReleaseSpinLock(&Hw->PosLock, irql);
+        }
 
         /* Prime initial pipeline */
         while (inFlight < Hw->MaxInFlight && !InterlockedCompareExchange(&Hw->StreamStopReq, 0, 0)) {
@@ -2280,34 +2311,72 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
 
         while (!InterlockedCompareExchange(&Hw->StreamStopReq, 0, 0) &&
                !InterlockedCompareExchange(&Hw->PumpTerminate, 0, 0)) {
+            LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+            if (nowQpc > prevPollQpc && Hw->QpcFreq.QuadPart > 0) {
+                ULONGLONG gapUs = ((ULONGLONG)(nowQpc - prevPollQpc) * 1000000ULL) / (ULONGLONG)Hw->QpcFreq.QuadPart;
+                if (gapUs > (ULONGLONG)Hw->PumpMaxPollGapUs) {
+                    Hw->PumpMaxPollGapUs = (gapUs > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (ULONG)gapUs;
+                }
+            }
+            prevPollQpc = nowQpc;
+
             GlinkPollOnce(&Hw->Glink);
             uint32_t curDone = Hw->Glink.wr_done_cnt + Hw->Glink.wr_done_err_cnt;
             if (curDone != lastDoneSeen) {
                 uint32_t delta = curDone - lastDoneSeen;
                 lastDoneSeen = curDone;
-                if (delta <= inFlight) inFlight -= delta; else inFlight = 0U;
+                if (delta < inFlight) {
+                    inFlight -= delta;
+                } else {
+                    if (inFlight > 0U) Hw->PumpUnderruns++;
+                    inFlight = 0U;
+                }
 
-                LONGLONG prevBytes = InterlockedAdd64(&Hw->CompletedBytes, 0);
-                LONGLONG newBytes  = prevBytes + (LONGLONG)delta * (LONGLONG)Hw->ChunkBytes;
-                InterlockedExchange64(&Hw->CompletedBytes, newBytes);
-                InterlockedExchange64(&Hw->LastDoneQpc, KeQueryPerformanceCounter(NULL).QuadPart);
+                LONGLONG prevBytes = 0;
+                LONGLONG newBytes  = 0;
+                {
+                    KIRQL irql;
+                    LONGLONG doneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+                    KeAcquireSpinLock(&Hw->PosLock, &irql);
+                    prevBytes = Hw->CompletedBytes;
+                    newBytes  = prevBytes + (LONGLONG)delta * (LONGLONG)Hw->ChunkBytes;
+                    Hw->CompletedBytes = newBytes;
+                    Hw->LastDoneQpc    = doneQpc;
+                    KeReleaseSpinLock(&Hw->PosLock, irql);
+                }
 
                 if (Hw->PeriodBytes > 0U &&
                     ((ULONGLONG)prevBytes / Hw->PeriodBytes) != ((ULONGLONG)newBytes / Hw->PeriodBytes)) {
                     SignalNotificationEvents(Hw);
                 }
+            }
 
-                while (inFlight < Hw->MaxInFlight && !InterlockedCompareExchange(&Hw->StreamStopReq, 0, 0)) {
-                    if (SubmitOneChunk(Hw)) {
-                        inFlight++;
-                    } else {
-                        break;
-                    }
+            /* Always top up ADSP pipeline so transient intent pressure can never stall playback */
+            while (inFlight < Hw->MaxInFlight && !InterlockedCompareExchange(&Hw->StreamStopReq, 0, 0)) {
+                if (SubmitOneChunk(Hw)) {
+                    inFlight++;
+                } else {
+                    break;
                 }
             }
-            SleepMs(1U);
+
+            if (InterlockedCompareExchange(&Hw->StreamStopReq, 0, 0) ||
+                InterlockedCompareExchange(&Hw->PumpTerminate, 0, 0)) {
+                break;
+            }
+
+            if (Hw->PumpTimer) {
+                KeClearEvent(&Hw->PumpTickEvent);
+                (void)ExSetTimer(Hw->PumpTimer, -5000LL, 0LL, &timerParams); /* 0.5 ms high-resolution wait */
+                (void)KeWaitForMultipleObjects(2U, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            } else {
+                SleepMs(1U);
+            }
         }
 
+        if (Hw->PumpTimer) {
+            (void)ExCancelTimer(Hw->PumpTimer, NULL);
+        }
         KeSetEvent(&Hw->PumpIdleEvent, IO_NO_INCREMENT, FALSE);
     }
 
@@ -2464,7 +2533,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v1.0.0.6 starting ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.1.0.0 starting ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -2473,10 +2542,22 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     KeInitializeMutex(&hw->CtrlLock, 0U);
     KeInitializeMutex(&hw->I2cLock, 0U);
     KeInitializeSpinLock(&hw->EventLock);
+    KeInitializeSpinLock(&hw->PosLock);
     KeInitializeEvent(&hw->PumpWakeEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&hw->PumpTickEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&hw->PumpStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&hw->PumpIdleEvent, NotificationEvent, TRUE);
+    hw->PumpTimer = ExAllocateTimer(QcomAudPumpTimerCb, &hw->PumpTickEvent, EX_TIMER_HIGH_RESOLUTION);
+    if (hw->PumpTimer) {
+        hw->PumpHighResTimer = TRUE;
+    } else {
+        hw->PumpTimer = ExAllocateTimer(QcomAudPumpTimerCb, &hw->PumpTickEvent, 0U);
+        hw->PumpHighResTimer = FALSE;
+    }
     (void)KeQueryPerformanceCounter(&hw->QpcFreq);
     if (hw->QpcFreq.QuadPart <= 0) hw->QpcFreq.QuadPart = 19200000LL;
+    QcomAudLogFmt("[HW] PumpTimer=%p hires=%d qpcFreq=%lld\r\n",
+                 hw->PumpTimer, hw->PumpHighResTimer ? 1 : 0, hw->QpcFreq.QuadPart);
 
     hw->VolFixedDb[0] = QCOMAUD_VOL_DEFAULT_DB_FIXED;
     hw->VolFixedDb[1] = QCOMAUD_VOL_DEFAULT_DB_FIXED;
@@ -2546,10 +2627,15 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
 
     if (Hw->PumpThreadObj) {
         InterlockedExchange(&Hw->PumpTerminate, 1);
+        KeSetEvent(&Hw->PumpStopEvent, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&Hw->PumpWakeEvent, IO_NO_INCREMENT, FALSE);
         KeWaitForSingleObject(Hw->PumpThreadObj, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(Hw->PumpThreadObj);
         Hw->PumpThreadObj = NULL;
+    }
+    if (Hw->PumpTimer) {
+        (void)ExDeleteTimer(Hw->PumpTimer, TRUE, TRUE, NULL);
+        Hw->PumpTimer = NULL;
     }
 
     LockMutex(&Hw->CtrlLock);
@@ -2607,8 +2693,14 @@ NTSTATUS QcomAudHwAttachRing(
     Hw->PeriodBytes = RingSize / Hw->NotifyCount;
     if (Hw->PeriodBytes < QCOMAUD_5MS_BYTES) Hw->PeriodBytes = QCOMAUD_5MS_BYTES;
 
-    /* Choose 5ms (960B) chunks for small rings (<7680B) so in-flight <= RingSize/2 */
-    if (RingSize < 4U * QCOMAUD_10MS_BYTES) {
+    /* Prefer 2ms (384B = 2x 1ms AudioReach LOW_LATENCY frames, 64B cacheline-aligned) with 3 in-flight
+     * (6ms queued -> 4ms underrun cushion vs 0.5ms high-res timer, while giving AudioDG 6ms/10ms write headroom). */
+    if ((RingSize % QCOMAUD_2MS_BYTES) == 0U &&
+        (Hw->PeriodBytes % QCOMAUD_2MS_BYTES) == 0U &&
+        RingSize >= 6U * QCOMAUD_2MS_BYTES) {
+        Hw->ChunkBytes  = QCOMAUD_2MS_BYTES;
+        Hw->MaxInFlight = 3U;
+    } else if (RingSize < 4U * QCOMAUD_10MS_BYTES) {
         Hw->ChunkBytes  = QCOMAUD_5MS_BYTES;
         Hw->MaxInFlight = (RingSize >= 4U * QCOMAUD_5MS_BYTES) ? 2U : 1U;
     } else {
@@ -2619,12 +2711,18 @@ NTSTATUS QcomAudHwAttachRing(
     Hw->FifoBytes = QCOMAUD_HW_FIFO_BYTES;
     if (OutFifoBytes) *OutFifoBytes = Hw->FifoBytes;
 
-    InterlockedExchange64(&Hw->CompletedBytes, 0);
-    InterlockedExchange64(&Hw->LastReportedPlay, 0);
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&Hw->PosLock, &irql);
+        Hw->CompletedBytes   = 0;
+        Hw->LastReportedPlay = 0;
+        Hw->LastDoneQpc      = KeQueryPerformanceCounter(NULL).QuadPart;
+        KeReleaseSpinLock(&Hw->PosLock, irql);
+    }
     Hw->NextSubmitOff = 0U;
 
-    QcomAudLogFmt("[HW] AttachRing va=%p pa=0x%llx sz=%u alloc=%u n=%u period=%u chunk=%u fifo=%u\r\n",
-                 RingVa, RingPa, RingSize, AllocSize, Hw->NotifyCount, Hw->PeriodBytes, Hw->ChunkBytes, Hw->FifoBytes);
+    QcomAudLogFmt("[HW] AttachRing va=%p pa=0x%llx sz=%u alloc=%u n=%u period=%u chunk=%u inflight=%u fifo=%u\r\n",
+                 RingVa, RingPa, RingSize, AllocSize, Hw->NotifyCount, Hw->PeriodBytes, Hw->ChunkBytes, Hw->MaxInFlight, Hw->FifoBytes);
     QcomAudLogFlush();
     UnlockMutex(&Hw->CtrlLock);
     return STATUS_SUCCESS;
@@ -2712,9 +2810,16 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     /* 6. Launch real-time pump loop */
     Hw->Glink.wr_done_cnt = 0U;
     Hw->Glink.wr_done_err_cnt = 0U;
+    KeClearEvent(&Hw->PumpStopEvent);
     InterlockedExchange(&Hw->StreamStopReq, 0);
+    {
+        KIRQL irql;
+        LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        KeAcquireSpinLock(&Hw->PosLock, &irql);
+        Hw->LastDoneQpc = nowQpc;
+        KeReleaseSpinLock(&Hw->PosLock, irql);
+    }
     InterlockedExchange(&Hw->StreamActive, 1);
-    InterlockedExchange64(&Hw->LastDoneQpc, KeQueryPerformanceCounter(NULL).QuadPart);
     KeSetEvent(&Hw->PumpWakeEvent, IO_SOUND_INCREMENT, FALSE);
 
     QcomAudLogFmt("[HW] Stream STARTED (handle=0x%08x dspDma=0x%llx)\r\n", Hw->MemHandle, Hw->DspDmaAddr);
@@ -2729,12 +2834,36 @@ VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
 
     if (InterlockedCompareExchange(&Hw->StreamActive, 0, 0)) {
         InterlockedExchange(&Hw->StreamStopReq, 1);
+        KeSetEvent(&Hw->PumpStopEvent, IO_SOUND_INCREMENT, FALSE);
         LARGE_INTEGER timeout; timeout.QuadPart = -500LL * 10000LL;
         KeWaitForSingleObject(&Hw->PumpIdleEvent, Executive, KernelMode, FALSE, &timeout);
         InterlockedExchange(&Hw->StreamActive, 0);
-        QcomAudLogFmt("[HW] Stream stopped (done_ok=%u done_err=%u bytes=%lld)\r\n",
+
+        uint32_t irqTop = 0U, irqBot = 0U, e1Top = 0U, e1Bot = 0U;
+        if (Hw->AmpsPowered) {
+            LockMutex(&Hw->I2cLock);
+            if (Hw->SeTop) {
+                (void)CsReadReg32(Hw->SeTop, 0x40U, CS35L43_IRQ1_STATUS, &irqTop);
+                (void)CsReadReg32(Hw->SeTop, 0x40U, CS35L43_IRQ1_EINT_1, &e1Top);
+            }
+            if (Hw->Se6) {
+                (void)CsReadReg32(Hw->Se6, 0x40U, CS35L43_IRQ1_STATUS, &irqBot);
+                (void)CsReadReg32(Hw->Se6, 0x40U, CS35L43_IRQ1_EINT_1, &e1Bot);
+            }
+            UnlockMutex(&Hw->I2cLock);
+        }
+
+        LONGLONG totalBytes = 0;
+        {
+            KIRQL irql;
+            KeAcquireSpinLock(&Hw->PosLock, &irql);
+            totalBytes = Hw->CompletedBytes;
+            KeReleaseSpinLock(&Hw->PosLock, irql);
+        }
+        QcomAudLogFmt("[HW] Stream stopped (done_ok=%u done_err=%u underruns=%u max_gap_us=%u hires=%d bytes=%lld irqTop=0x%x/0x%x irqBot=0x%x/0x%x)\r\n",
                      Hw->Glink.wr_done_cnt, Hw->Glink.wr_done_err_cnt,
-                     InterlockedAdd64(&Hw->CompletedBytes, 0));
+                     Hw->PumpUnderruns, Hw->PumpMaxPollGapUs, Hw->PumpHighResTimer ? 1 : 0,
+                     totalBytes, irqTop, e1Top, irqBot, e1Bot);
     }
 
     CsPowerDownPair(Hw);
@@ -2757,8 +2886,12 @@ VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
     }
 
     if (ResetPosition) {
-        InterlockedExchange64(&Hw->CompletedBytes, 0);
-        InterlockedExchange64(&Hw->LastReportedPlay, 0);
+        KIRQL irql;
+        KeAcquireSpinLock(&Hw->PosLock, &irql);
+        Hw->CompletedBytes   = 0;
+        Hw->LastReportedPlay = 0;
+        Hw->LastDoneQpc      = KeQueryPerformanceCounter(NULL).QuadPart;
+        KeReleaseSpinLock(&Hw->PosLock, irql);
         Hw->NextSubmitOff = 0U;
     }
 
@@ -2769,34 +2902,48 @@ VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
 VOID QcomAudHwGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *OutWriteOffset) {
     if (!Hw || !OutPlayOffset || !OutWriteOffset) return;
 
-    LONGLONG basePlay = InterlockedAdd64(&Hw->CompletedBytes, 0);
-    if (!InterlockedCompareExchange(&Hw->StreamActive, 0, 0)) {
-        *OutPlayOffset  = (ULONGLONG)basePlay;
-        *OutWriteOffset = (ULONGLONG)basePlay;
-        return;
-    }
+    BOOLEAN active = (InterlockedCompareExchange(&Hw->StreamActive, 0, 0) != 0);
+    LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    KIRQL irql;
+    KeAcquireSpinLock(&Hw->PosLock, &irql);
 
-    LONGLONG baseQpc = InterlockedAdd64(&Hw->LastDoneQpc, 0);
-    LONGLONG nowQpc  = KeQueryPerformanceCounter(NULL).QuadPart;
-    ULONGLONG subBytes = 0ULL;
-    if (nowQpc > baseQpc && Hw->QpcFreq.QuadPart > 0) {
-        ULONGLONG dt = (ULONGLONG)(nowQpc - baseQpc);
-        subBytes = (dt * (ULONGLONG)QCOMAUD_AVG_BYTES_PER_SEC) / (ULONGLONG)Hw->QpcFreq.QuadPart;
-        ULONGLONG cap = (Hw->ChunkBytes > QCOMAUD_BLOCK_ALIGN) ? (ULONGLONG)(Hw->ChunkBytes - QCOMAUD_BLOCK_ALIGN) : 0ULL;
-        if (subBytes > cap) subBytes = cap;
-        subBytes &= ~((ULONGLONG)(QCOMAUD_BLOCK_ALIGN - 1U));
-    }
+    ULONGLONG basePlay  = (ULONGLONG)((Hw->CompletedBytes > 0) ? Hw->CompletedBytes : 0);
+    LONGLONG  baseQpc   = Hw->LastDoneQpc;
+    ULONG     ringSize  = Hw->RingSize;
+    ULONG     chunkBytes = Hw->ChunkBytes;
+    ULONG     fifoBytes = Hw->FifoBytes;
 
-    ULONGLONG playPos = (ULONGLONG)basePlay + subBytes;
-    LONGLONG prevRep = InterlockedAdd64(&Hw->LastReportedPlay, 0);
-    if ((LONGLONG)playPos < prevRep) {
-        playPos = (ULONGLONG)prevRep;
+    ULONGLONG playPos = basePlay;
+    if (active) {
+        ULONGLONG subBytes = 0ULL;
+        if (nowQpc > baseQpc && Hw->QpcFreq.QuadPart > 0) {
+            ULONGLONG dt = (ULONGLONG)(nowQpc - baseQpc);
+            subBytes = (dt * (ULONGLONG)QCOMAUD_AVG_BYTES_PER_SEC) / (ULONGLONG)Hw->QpcFreq.QuadPart;
+            ULONGLONG cap = (chunkBytes > QCOMAUD_BLOCK_ALIGN) ? (ULONGLONG)(chunkBytes - QCOMAUD_BLOCK_ALIGN) : 0ULL;
+            if (subBytes > cap) subBytes = cap;
+            subBytes &= ~((ULONGLONG)(QCOMAUD_BLOCK_ALIGN - 1U));
+        }
+        playPos = basePlay + subBytes;
+        if ((LONGLONG)playPos < Hw->LastReportedPlay) {
+            playPos = (ULONGLONG)Hw->LastReportedPlay;
+        } else {
+            Hw->LastReportedPlay = (LONGLONG)playPos;
+        }
+    }
+    KeReleaseSpinLock(&Hw->PosLock, irql);
+
+    /* IMiniportWaveRTStream::GetPosition returns cyclic buffer-relative offsets [0, RingSize) */
+    if (ringSize > 0U) {
+        ULONGLONG playOff = playPos % (ULONGLONG)ringSize;
+        playOff &= ~((ULONGLONG)(QCOMAUD_BLOCK_ALIGN - 1U));
+        ULONGLONG writeOff = active ? ((playOff + (ULONGLONG)fifoBytes) % (ULONGLONG)ringSize) : playOff;
+        writeOff &= ~((ULONGLONG)(QCOMAUD_BLOCK_ALIGN - 1U));
+        *OutPlayOffset  = playOff;
+        *OutWriteOffset = writeOff;
     } else {
-        InterlockedExchange64(&Hw->LastReportedPlay, (LONGLONG)playPos);
+        *OutPlayOffset  = playPos;
+        *OutWriteOffset = active ? (playPos + (ULONGLONG)fifoBytes) : playPos;
     }
-
-    *OutPlayOffset  = playPos;
-    *OutWriteOffset = playPos + (ULONGLONG)Hw->FifoBytes;
 }
 
 NTSTATUS QcomAudHwRegisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event) {

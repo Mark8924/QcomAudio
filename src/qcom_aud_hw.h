@@ -88,6 +88,8 @@ QCOMAUD_INLINE uint32_t cirrus_halo_dsp_addr(uint16_t mem_type, uint32_t word_of
 #define QCOMAUD_AVG_BYTES_PER_SEC     (QCOMAUD_SAMPLE_RATE * QCOMAUD_BLOCK_ALIGN) /* 192000 */
 #define QCOMAUD_10MS_BYTES            1920U
 #define QCOMAUD_5MS_BYTES             960U
+#define QCOMAUD_2MS_BYTES             384U
+#define QCOMAUD_1MS_BYTES             192U
 #define QCOMAUD_HW_FIFO_BYTES         128U
 #define QCOMAUD_MAX_NOTIFY_EVENTS     8U
 
