@@ -495,7 +495,7 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 /* ============================================================================
  * Context Structs
  * ========================================================================== */
-#define MAX_GLINK_INTENTS   16U
+#define MAX_GLINK_INTENTS   32U
 #define MAX_REMOTE_INTENTS  64U
 
 typedef struct _GLINK_CTX {
@@ -526,7 +526,11 @@ typedef struct _GLINK_CTX {
     uint32_t liid_off[MAX_GLINK_INTENTS];
     uint32_t liid_cnt;
 
+    BOOLEAN  awaiting_rsp;
+    uint32_t expected_token;
+    uint32_t next_gpr_token;
     BOOLEAN  rsp_valid;
+    uint32_t rsp_token;
     uint32_t rsp_hdr_op;
     uint32_t rsp_basic_op;
     uint32_t rsp_status;
@@ -1243,7 +1247,8 @@ static VOID GlinkSendMsg8(GLINK_CTX *g, uint16_t cmd, uint16_t p1, uint32_t p2) 
     (void)GlinkTxWriteRaw(g, msg, 8U, NULL, 0U);
 }
 
-static VOID GlinkAdvertiseIntents(GLINK_CTX *g, uint32_t cnt) {
+static uint32_t GlinkAdvertiseIntents(GLINK_CTX *g, uint32_t cnt) {
+    uint32_t added = 0U;
     for (uint32_t i = 0; i < cnt && g->liid_cnt < MAX_GLINK_INTENTS; i++) {
         uint32_t idx = g->liid_cnt++;
         g->liid_off[idx] = 0U;
@@ -1255,8 +1260,14 @@ static VOID GlinkAdvertiseIntents(GLINK_CTX *g, uint32_t cnt) {
         RtlCopyMemory(pkt + 4,  &c1, 4);
         RtlCopyMemory(pkt + 8,  &sz, 4);
         RtlCopyMemory(pkt + 12, &id, 4);
-        (void)GlinkTxWriteRaw(g, pkt, 16U, NULL, 0U);
+        if (GlinkTxWriteRaw(g, pkt, 16U, NULL, 0U)) {
+            added++;
+        } else {
+            g->liid_cnt--;
+            break;
+        }
     }
+    return added;
 }
 
 static VOID OnGprPacket(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
@@ -1264,6 +1275,7 @@ static VOID OnGprPacket(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
     uint32_t hdr0   = Le32(buf + 0);
     uint32_t hwords = (hdr0 >> 4) & 0xFU;
     uint32_t hbytes = hwords * 4U;
+    uint32_t tok    = Le32(buf + 16);
     uint32_t op     = Le32(buf + 20);
     if (hbytes < 24U || hbytes > len) hbytes = 24U;
     const uint8_t *pay = buf + hbytes;
@@ -1275,6 +1287,11 @@ static VOID OnGprPacket(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
         return;
     }
 
+    if (!g->awaiting_rsp || tok != g->expected_token) {
+        return;
+    }
+
+    g->rsp_token   = tok;
     g->rsp_hdr_op  = op;
     g->rsp_pay_len = (plen > sizeof(g->rsp_pay)) ? sizeof(g->rsp_pay) : plen;
     if (g->rsp_pay_len > 0U) RtlCopyMemory(g->rsp_pay, pay, g->rsp_pay_len);
@@ -1318,7 +1335,7 @@ static VOID GlinkPollOnce(GLINK_CTX *g) {
             if (strcmp(cname, "adsp_apps") == 0) {
                 g->rcid = p1;
                 g->ch_opened_remote = TRUE;
-                GlinkAdvertiseIntents(g, 12U);
+                (void)GlinkAdvertiseIntents(g, 16U);
             }
         } else if (cmd == GLINK_CMD_OPEN_ACK) {
             GlinkRxAdv(g, 8U);
@@ -1329,12 +1346,20 @@ static VOID GlinkPollOnce(GLINK_CTX *g) {
                 uint8_t ip[8]; GlinkRxPeek(g, ip, 8U + i * 8U, 8U);
                 uint32_t isz = Le32(ip + 0), iid = Le32(ip + 4);
                 if (p1 == g->rcid) {
-                    if (g->riid_cnt < MAX_REMOTE_INTENTS) {
+                    BOOLEAN stored = FALSE;
+                    for (uint32_t r = 0; r < g->riid_cnt; r++) {
+                        if (g->riid_sz[r] == 0U) {
+                            g->riid_id[r] = iid; g->riid_sz[r] = isz; g->riid_used[r] = FALSE;
+                            stored = TRUE;
+                            break;
+                        }
+                    }
+                    if (!stored && g->riid_cnt < MAX_REMOTE_INTENTS) {
                         g->riid_id[g->riid_cnt]   = iid;
                         g->riid_sz[g->riid_cnt]   = isz;
                         g->riid_used[g->riid_cnt] = FALSE;
                         g->riid_cnt++;
-                    } else {
+                    } else if (!stored) {
                         for (uint32_t r = 0; r < MAX_REMOTE_INTENTS; r++) {
                             if (!g->riid_used[r] && g->riid_sz[r] < isz) {
                                 g->riid_id[r] = iid; g->riid_sz[r] = isz; g->riid_used[r] = FALSE;
@@ -1348,14 +1373,24 @@ static VOID GlinkPollOnce(GLINK_CTX *g) {
         } else if (cmd == GLINK_CMD_RX_INTENT_REQ) {
             GlinkRxAdv(g, 8U);
             if (p1 == g->rcid) {
-                GlinkAdvertiseIntents(g, 1U);
-                GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->lcid, 1U);
+                uint32_t added = GlinkAdvertiseIntents(g, 1U);
+                GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->lcid, (added > 0U) ? 1U : 0U);
             }
-        } else if (cmd == GLINK_CMD_RX_DONE || cmd == GLINK_CMD_RX_DONE_W_REUSE) {
+        } else if (cmd == GLINK_CMD_RX_DONE_W_REUSE) {
             GlinkRxAdv(g, 8U);
             if (p1 == g->rcid) {
                 for (uint32_t i = 0; i < g->riid_cnt; i++) {
                     if (g->riid_id[i] == p2) g->riid_used[i] = FALSE;
+                }
+            }
+        } else if (cmd == GLINK_CMD_RX_DONE) {
+            GlinkRxAdv(g, 8U);
+            if (p1 == g->rcid) {
+                for (uint32_t i = 0; i < g->riid_cnt; i++) {
+                    if (g->riid_id[i] == p2) {
+                        g->riid_sz[i] = 0U;
+                        g->riid_used[i] = TRUE;
+                    }
                 }
             }
         } else if (cmd == GLINK_CMD_RX_INTENT_REQ_ACK || cmd == GLINK_CMD_SIGNALS) {
@@ -1388,7 +1423,7 @@ static VOID GlinkPollOnce(GLINK_CTX *g) {
                 }
             } else {
                 GlinkRxAdv(g, 16U + csz);
-                if (idx != 0xFFFFFFFFU && lsz == 0U) {
+                if (p1 == g->rcid && idx != 0xFFFFFFFFU && lsz == 0U) {
                     g->liid_off[idx] = 0U;
                     GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->lcid, liid);
                 }
@@ -1456,6 +1491,12 @@ static VOID GlinkClose(GLINK_CTX *g) {
     UnmapIo(&g->smem, SZ_SMEM);
 }
 
+static VOID GlinkCloseFast(GLINK_CTX *g) {
+    UnmapIo(&g->ipcc, SZ_IPCC);
+    UnmapIo(&g->smem, SZ_SMEM);
+    RtlZeroMemory(g, sizeof(*g));
+}
+
 static BOOLEAN GlinkSendData(GLINK_CTX *g, const void *buf, uint32_t len) {
     uint32_t sel = 0xFFFFFFFFU;
     for (ULONG retry = 0; retry < 2U; retry++) {
@@ -1496,6 +1537,14 @@ static BOOLEAN GlinkSendData(GLINK_CTX *g, const void *buf, uint32_t len) {
 
 static BOOLEAN GprSendSync(GLINK_CTX *g, uint32_t dstPort, uint32_t srcPort, uint32_t token,
                            uint32_t opcode, const void *pay, uint32_t plen, uint32_t expRspOp) {
+    UNREFERENCED_PARAMETER(token);
+    uint32_t seqTok = ++g->next_gpr_token;
+    if (seqTok == 0U) seqTok = ++g->next_gpr_token;
+
+    /* Drain any queued idle/DATA_DONE packets before sending a synchronous GPR command */
+    g->awaiting_rsp = FALSE;
+    GlinkPollOnce(g);
+
     uint32_t total = 24U + plen;
     uint8_t *pkt = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, total, QCOM_AUDIO_TAG);
     if (!pkt) return FALSE;
@@ -1504,18 +1553,34 @@ static BOOLEAN GprSendSync(GLINK_CTX *g, uint32_t dstPort, uint32_t srcPort, uin
     pkt[4] = GPR_DOMAIN_ADSP; pkt[5] = GPR_DOMAIN_APPS; pkt[6] = 0; pkt[7] = 0;
     RtlCopyMemory(pkt + 8,  &srcPort, 4);
     RtlCopyMemory(pkt + 12, &dstPort, 4);
-    RtlCopyMemory(pkt + 16, &token,   4);
+    RtlCopyMemory(pkt + 16, &seqTok,  4);
     RtlCopyMemory(pkt + 20, &opcode,  4);
     if (plen > 0U && pay) RtlCopyMemory(pkt + 24, pay, plen);
 
-    g->rsp_valid = FALSE;
+    g->expected_token = seqTok;
+    g->rsp_valid      = FALSE;
+    g->awaiting_rsp   = TRUE;
     BOOLEAN ok = GlinkSendData(g, pkt, total);
     ExFreePoolWithTag(pkt, QCOM_AUDIO_TAG);
-    if (!ok) return FALSE;
+    if (!ok) {
+        g->awaiting_rsp = FALSE;
+        return FALSE;
+    }
 
-    for (ULONG w = 0; w < 400U && !g->rsp_valid; w++) { GlinkPollOnce(g); SleepMs(5U); }
+    for (ULONG w = 0; w < 150U && !g->rsp_valid; w++) { GlinkPollOnce(g); SleepMs(5U); }
+    g->awaiting_rsp = FALSE;
     if (!g->rsp_valid) {
-        QcomAudLogFmt("[GPR] Timeout op=0x%08x dst=0x%x\r\n", opcode, dstPort);
+        uint32_t freeRiid = 0U, smp2p = 0U;
+        for (uint32_t i = 0; i < g->riid_cnt; i++) {
+            if (!g->riid_used[i] && g->riid_sz[i] > 0U) freeRiid++;
+        }
+        if (g->smem) (void)ReadSmp2pEntry(g->smem, SMEM_SMP2P_ADSP_IN, "slave-kernel", &smp2p);
+        QcomAudLogFmt("[GPR] Timeout op=0x%08x dst=0x%x tok=%u tx=(%u/%u) rx=(%u/%u) freeRiid=%u/%u liid=%u ch=(%d/%d) smp2p=0x%x\r\n",
+                      opcode, dstPort, seqTok,
+                      g->tx_head ? *g->tx_head : 0U, g->tx_tail ? *g->tx_tail : 0U,
+                      g->rx_head ? *g->rx_head : 0U, g->rx_tail ? *g->rx_tail : 0U,
+                      freeRiid, g->riid_cnt, g->liid_cnt,
+                      g->ch_opened_local ? 1 : 0, g->ch_opened_remote ? 1 : 0, smp2p);
         return FALSE;
     }
     if (expRspOp != 0U && g->rsp_hdr_op != expRspOp && g->rsp_hdr_op != GPR_IBASIC_RSP_RESULT) return FALSE;
@@ -2533,7 +2598,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.1.0.0 starting ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.1.1.0 starting ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -2755,10 +2820,22 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
         return STATUS_DEVICE_NOT_READY;
     }
 
-    /* 1. PRM Clocks: LPASS_CORE + PRI_MI2S_IBIT (1.536 MHz) */
-    if (!PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, TRUE) ||
-        !PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE)) {
-        QcomAudLogFmt("[HW] PRM clock enable failed\r\n");
+    /* 1. PRM Clocks: LPASS_CORE + PRI_MI2S_IBIT (1.536 MHz), with automatic clean ADSP recovery on stall/reset */
+    BOOLEAN prmOk = PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, TRUE) &&
+                    PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE);
+    if (!prmOk) {
+        QcomAudLogFmt("[HW] PRM clock enable failed -> attempting clean ADSP recovery\r\n");
+        QcomAudLogFlush();
+        GlinkCloseFast(&Hw->Glink);
+        Hw->GlinkOpen = FALSE;
+        Hw->AdspReady = FALSE;
+        if (EnsureAdspReadyLocked(Hw)) {
+            prmOk = PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, TRUE) &&
+                    PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE);
+        }
+    }
+    if (!prmOk) {
+        QcomAudLogFmt("[HW] PRM clock enable failed after ADSP recovery\r\n");
         QcomAudLogFlush();
         UnlockMutex(&Hw->CtrlLock);
         return STATUS_UNSUCCESSFUL;
