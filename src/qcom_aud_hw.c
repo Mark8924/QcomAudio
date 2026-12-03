@@ -1274,6 +1274,28 @@ static BOOLEAN BootAdspFresh(VOID) {
         (void)RpmhWriteTcs0(rsc, ldob1 + 0x8U, 7U);
         (void)RpmhWriteTcs0(rsc, ldob1 + 0x4U, 1U);
     }
+    /* USB-C / Type-C / eUSB2-repeater PM8550 rails from sheng.dtb (needed before ADSP charger_pd LPD/Type-C init):
+     * - bobb1 (3296mV, PMIC5_BOB_MODE_AUTO=6): fsa4480@42 SBU1/SBU2 mux vcc-supply
+     * - ldob5 (3104mV, NPM=7): pm8550b-eusb2-repeater vdd3-supply
+     * - ldob15 (1800mV, NPM=7): pm8550b-eusb2-repeater vdd18-supply */
+    uint32_t bobb1 = CmdDbLookup(db, "bobb1");
+    if (bobb1 != 0U) {
+        (void)RpmhWriteTcs0(rsc, bobb1 + 0x0U, 3296U);
+        (void)RpmhWriteTcs0(rsc, bobb1 + 0x8U, 6U);
+        (void)RpmhWriteTcs0(rsc, bobb1 + 0x4U, 1U);
+    }
+    uint32_t ldob5 = CmdDbLookup(db, "ldob5");
+    if (ldob5 != 0U) {
+        (void)RpmhWriteTcs0(rsc, ldob5 + 0x0U, 3104U);
+        (void)RpmhWriteTcs0(rsc, ldob5 + 0x8U, 7U);
+        (void)RpmhWriteTcs0(rsc, ldob5 + 0x4U, 1U);
+    }
+    uint32_t ldob15 = CmdDbLookup(db, "ldob15");
+    if (ldob15 != 0U) {
+        (void)RpmhWriteTcs0(rsc, ldob15 + 0x0U, 1800U);
+        (void)RpmhWriteTcs0(rsc, ldob15 + 0x8U, 7U);
+        (void)RpmhWriteTcs0(rsc, ldob15 + 0x4U, 1U);
+    }
     UnmapIo(&rsc, SZ_RSC_DRV2);
     UnmapIo((volatile uint8_t **)&db, SZ_CMD_DB);
 
@@ -1282,7 +1304,8 @@ static BOOLEAN BootAdspFresh(VOID) {
         QcomAudLogFlush();
         return FALSE;
     }
-    QcomAudLogFmt("[PIL] RPMh + AOSS QMP adsp=on OK\r\n");
+    QcomAudLogFmt("[PIL] RPMh (ldob1=0x%x bobb1=0x%x ldob5=0x%x ldob15=0x%x) + AOSS QMP adsp=on OK\r\n",
+                  ldob1, bobb1, ldob5, ldob15);
     QcomAudLogFlush();
 
     PVOID dtbMetaVa = NULL; SIZE_T dtbMetaSz = 0;
@@ -3384,6 +3407,7 @@ static VOID DumpPm8550bChargerSpmi(const char *tag) {
     static const uint8_t kPm8550bPages[8] = { 0x26U, 0x27U, 0x28U, 0x29U, 0x2bU, 0x2cU, 0x2dU, 0x90U };
     static const uint8_t kStdRegs[4]      = { 0x06U, 0x0aU, 0x40U, 0x44U };
     static const uint8_t kTypecCidRegs[4] = { 0x0eU, 0x48U, 0x80U, 0x84U };
+    static const uint8_t kTypecLpdRegs[4] = { 0x68U, 0x6cU, 0x70U, 0x74U };
     static const uint8_t kSdamRegs[4]     = { 0x40U, 0x44U, 0x5cU, 0x60U };
 
     volatile uint8_t *core = MapIo(PA_SPMI_CORE, SZ_SPMI_CORE);
@@ -3442,8 +3466,9 @@ static VOID DumpPm8550bChargerSpmi(const char *tag) {
     for (uint32_t k = 0; k < 8U; k++) {
         DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, kPm8550bPages[k], kStdRegs);
     }
-    /* Extra Type-C CID/status regs (0x2b0e, 0x2b48, 0x2b80 CID cfg, 0x2b84) */
+    /* Extra Type-C CID/status + LPD/Water/SBU regs (0x2b0e, 0x2b48, 0x2b68..0x2b77, 0x2b80..0x2b87) */
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecCidRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecLpdRegs);
 
     /* PMIC2 (sid=2) GPIO2 (0x89 usb-switch) and GPIO3 (0x8a wls-load-switch) from adsp_dtb wls_chg_cfg */
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 2U, 0x89U, kStdRegs);
@@ -3460,27 +3485,12 @@ out:
     QcomAudLogFlush();
 }
 
-/* Returns number of ULOG payload bytes captured (> 0 only when rlen > 12U). */
-static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
-    if (!Hw || !Hw->Glink.active) return 0U;
+/* Send a request on PMIC_LOGS_ADSP_APPS and wait for one reply into outBuf (<= outCap). */
+static uint32_t UlogTransact(QCOM_AUD_HW *Hw, const uint8_t *req, uint32_t reqLen,
+                             uint8_t *outBuf, uint32_t outCap) {
+    if (!Hw || !Hw->Glink.active || !req || reqLen == 0U) return 0U;
     GLINK_CTX *g = &Hw->Glink;
-    if (!g->ulog_opened_local || !g->ulog_opened_remote) {
-        QcomAudLogFmt("[ADSP-ULOG] (%s) channel not open (loc=%d rem=%d ri=%u li=%u)\r\n",
-                      tag, g->ulog_opened_local ? 1 : 0, g->ulog_opened_remote ? 1 : 0,
-                      g->ulog_riid_cnt, g->ulog_liid_cnt);
-        QcomAudLogFlush();
-        return 0U;
-    }
-
-    uint8_t req[16];
-    uint32_t owner = PMIC_GLINK_OWNER_BATTMGR;
-    uint32_t type  = PMIC_GLINK_REQ_RESP;
-    uint32_t op    = PMIC_ULOG_GET_REQ;
-    uint32_t sz    = PMIC_ULOG_MAX_SIZE;
-    RtlCopyMemory(req + 0,  &owner, 4U);
-    RtlCopyMemory(req + 4,  &type,  4U);
-    RtlCopyMemory(req + 8,  &op,    4U);
-    RtlCopyMemory(req + 12, &sz,    4U);
+    if (!g->ulog_opened_local || !g->ulog_opened_remote) return 0U;
 
     BOOLEAN sent = FALSE;
     for (ULONG retry = 0; retry < 3U && !sent; retry++) {
@@ -3494,7 +3504,7 @@ static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
         GlinkPollOnceLocked(g);
         uint32_t sel = 0xFFFFFFFFU, bestSz = 0xFFFFFFFFU;
         for (uint32_t i = 0; i < g->ulog_riid_cnt; i++) {
-            if (!g->ulog_riid_used[i] && g->ulog_riid_sz[i] >= sizeof(req) && g->ulog_riid_sz[i] < bestSz) {
+            if (!g->ulog_riid_used[i] && g->ulog_riid_sz[i] >= reqLen && g->ulog_riid_sz[i] < bestSz) {
                 bestSz = g->ulog_riid_sz[i]; sel = i;
             }
         }
@@ -3502,18 +3512,18 @@ static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
             g->ulog_riid_used[sel] = TRUE;
             uint8_t hdr16[16];
             uint16_t cmd = GLINK_CMD_TX_DATA;
-            uint32_t plen = (uint32_t)sizeof(req), left = 0U;
+            uint32_t left = 0U;
             RtlCopyMemory(hdr16 + 0,  &cmd, 2);
             RtlCopyMemory(hdr16 + 2,  &g->ulog_lcid, 2);
             RtlCopyMemory(hdr16 + 4,  &g->ulog_riid_id[sel], 4);
-            RtlCopyMemory(hdr16 + 8,  &plen, 4);
+            RtlCopyMemory(hdr16 + 8,  &reqLen, 4);
             RtlCopyMemory(hdr16 + 12, &left, 4);
-            sent = GlinkTxWriteRaw(g, hdr16, 16U, req, plen);
+            sent = GlinkTxWriteRaw(g, hdr16, 16U, req, reqLen);
             if (!sent) g->ulog_riid_used[sel] = FALSE;
             GlinkLockRelease(g);
             break;
         }
-        GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ, g->ulog_lcid, (uint32_t)sizeof(req));
+        GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ, g->ulog_lcid, reqLen);
         GlinkLockRelease(g);
         for (ULONG w = 0; w < 20U; w++) {
             GlinkPollOnce(g);
@@ -3521,22 +3531,16 @@ static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
             SleepMs(5U);
         }
     }
-    if (!sent) {
-        QcomAudLogFmt("[ADSP-ULOG] (%s) send failed (ri=%u)\r\n", tag, g->ulog_riid_cnt);
-        QcomAudLogFlush();
-        return 0U;
-    }
+    if (!sent) return 0U;
 
-    uint8_t *copy = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, ULOG_RX_PKT_MAX + 1U, QCOM_AUDIO_TAG);
-    if (!copy) return 0U;
     uint32_t rlen = 0U;
     for (ULONG w = 0; w < 80U; w++) {
         GlinkLockAcquire(g);
         GlinkPollOnceLocked(g);
         if (g->ulog_rx_ready) {
             rlen = g->ulog_rx_len;
-            if (rlen > ULOG_RX_PKT_MAX) rlen = ULOG_RX_PKT_MAX;
-            RtlCopyMemory(copy, g->ulog_rx_buf, rlen);
+            if (rlen > outCap) rlen = outCap;
+            if (outBuf && rlen > 0U) RtlCopyMemory(outBuf, g->ulog_rx_buf, rlen);
             g->ulog_rx_ready = FALSE;
             GlinkLockRelease(g);
             break;
@@ -3545,10 +3549,54 @@ static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
         ServiceIpcrtr(Hw);
         SleepMs(10U);
     }
+    return rlen;
+}
+
+static VOID SetAdspChargerUlogProps(QCOM_AUD_HW *Hw, uint64_t categories, uint32_t level) {
+    uint8_t req[28];
+    uint32_t owner = PMIC_GLINK_OWNER_BATTMGR;
+    uint32_t type  = PMIC_GLINK_REQ_RESP;
+    uint32_t op    = PMIC_ULOG_SET_PROP_REQ;
+    uint32_t pad   = 0U;
+    RtlCopyMemory(req + 0,  &owner, 4U);
+    RtlCopyMemory(req + 4,  &type,  4U);
+    RtlCopyMemory(req + 8,  &op,    4U);
+    RtlCopyMemory(req + 12, &pad,   4U);
+    RtlCopyMemory(req + 16, &categories, 8U);
+    RtlCopyMemory(req + 24, &level, 4U);
+    uint8_t rsp[32];
+    uint32_t rlen = UlogTransact(Hw, req, (uint32_t)sizeof(req), rsp, (uint32_t)sizeof(rsp));
+    QcomAudLogFmt("[ADSP-ULOG] set_props cats=0x%llx lvl=%u rlen=%u\r\n", categories, level, rlen);
+    QcomAudLogFlush();
+}
+
+static uint32_t DumpAdspChargerUlogOp(QCOM_AUD_HW *Hw, const char *tag, uint32_t op, uint32_t maxLines) {
+    if (!Hw || !Hw->Glink.active) return 0U;
+    GLINK_CTX *g = &Hw->Glink;
+    if (!g->ulog_opened_local || !g->ulog_opened_remote) {
+        QcomAudLogFmt("[ADSP-ULOG] (%s) channel not open (loc=%d rem=%d ri=%u li=%u)\r\n",
+                      tag, g->ulog_opened_local ? 1 : 0, g->ulog_opened_remote ? 1 : 0,
+                      g->ulog_riid_cnt, g->ulog_liid_cnt);
+        QcomAudLogFlush();
+        return 0U;
+    }
+
+    uint8_t req[16];
+    uint32_t owner = PMIC_GLINK_OWNER_BATTMGR;
+    uint32_t type  = PMIC_GLINK_REQ_RESP;
+    uint32_t sz    = PMIC_ULOG_MAX_SIZE;
+    RtlCopyMemory(req + 0,  &owner, 4U);
+    RtlCopyMemory(req + 4,  &type,  4U);
+    RtlCopyMemory(req + 8,  &op,    4U);
+    RtlCopyMemory(req + 12, &sz,    4U);
+
+    uint8_t *copy = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, ULOG_RX_PKT_MAX + 1U, QCOM_AUDIO_TAG);
+    if (!copy) return 0U;
+    uint32_t rlen = UlogTransact(Hw, req, (uint32_t)sizeof(req), copy, ULOG_RX_PKT_MAX);
 
     uint32_t capturedBytes = 0U;
     if (rlen <= 12U) {
-        QcomAudLogFmt("[ADSP-ULOG] (%s) timeout/short rlen=%u\r\n", tag, rlen);
+        QcomAudLogFmt("[ADSP-ULOG] (%s op=0x%x) timeout/short rlen=%u\r\n", tag, op, rlen);
     } else {
         uint32_t rop = Le32(copy + 8);
         copy[rlen] = 0U;
@@ -3558,7 +3606,7 @@ static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
         uint32_t linesLogged = 0U;
         QcomAudLogFmt("[ADSP-ULOG] === %s (op=0x%x bytes=%u) ===\r\n", tag, rop, tlen);
         uint32_t pos = 0U;
-        while (pos < tlen && text[pos] != 0 && linesLogged < 48U) {
+        while (pos < tlen && text[pos] != 0 && linesLogged < maxLines) {
             while (pos < tlen && (text[pos] == '\r' || text[pos] == '\n')) pos++;
             if (pos >= tlen || text[pos] == 0) break;
             uint32_t start = pos;
@@ -3577,6 +3625,13 @@ static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
     ExFreePoolWithTag(copy, QCOM_AUDIO_TAG);
     QcomAudLogFlush();
     return capturedBytes;
+}
+
+/* Returns number of ULOG payload bytes captured (> 0 only when rlen > 12U). */
+static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
+    uint32_t nInit = DumpAdspChargerUlogOp(Hw, tag, PMIC_ULOG_GET_INIT_REQ, 200U);
+    uint32_t nRun  = DumpAdspChargerUlogOp(Hw, tag, PMIC_ULOG_GET_REQ, 140U);
+    return nInit + nRun;
 }
 
 static int BmIoSend(void *ctx, const uint8_t *buf, uint32_t len) {
@@ -3850,12 +3905,15 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 }
             }
 
-            /* Capture initial ADSP charger_pd ULOG (PMIC_LOGS_ADSP_APPS); retry later if not open yet */
+            /* Capture initial ADSP charger_pd ULOG (INIT op=0x23 + runtime op=0x18); if usb==0, enable verbose PDPhy/TypeC/LPD ULOG */
             if (!initUlogDone && ulogDumps < 4U) {
                 initUlogAttempts++;
                 if (DumpAdspChargerUlog(Hw, "INIT") > 0U) {
                     initUlogDone = TRUE;
                     ulogDumps++;
+                    if (snap.UsbOnline == 0U) {
+                        SetAdspChargerUlogProps(Hw, 0xFFFFFFFFFFFFFFFFULL, 5U);
+                    }
                 }
             }
 
@@ -3969,6 +4027,9 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                         if (DumpAdspChargerUlog(Hw, "INIT_RETRY") > 0U) {
                             initUlogDone = TRUE;
                             ulogDumps++;
+                            if (snap.UsbOnline == 0U) {
+                                SetAdspChargerUlogProps(Hw, 0xFFFFFFFFFFFFFFFFULL, 5U);
+                            }
                         }
                     }
                 } else if (pollTicks == 6U) {
@@ -3976,6 +4037,10 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                                   Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0,
                                   Hw->Glink.ulog_riid_cnt);
                     QcomAudLogFlush();
+                }
+            } else if (initUlogDone && snap.UsbOnline == 0U && pollTicks == 6U && ulogDumps < 4U) {
+                if (DumpAdspChargerUlogOp(Hw, "LATER_USB0", PMIC_ULOG_GET_REQ, 160U) > 0U) {
+                    ulogDumps++;
                 }
             }
 
@@ -4122,7 +4187,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.4.1 starting (AudioReach + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + UCSI 6.5.4 + PM8550B-sid7 SPMI-OBS RO + ULOG + MiPPS) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.5.0 starting (AudioReach + RPMh bobb1/ldob5/ldob15 + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + UCSI 6.5.4 + SPMI-OBS + ULOG INIT/RUN + MiPPS) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);

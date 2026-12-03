@@ -98,6 +98,8 @@ extern "C" {
 
 /* Mainline PMIC_LOGS_ADSP_APPS charger_pd ULOG (drivers/soc/qcom/pmic_pdcharger_ulog.c) */
 #define PMIC_ULOG_GET_REQ               0x18U
+#define PMIC_ULOG_SET_PROP_REQ          0x19U
+#define PMIC_ULOG_GET_INIT_REQ          0x23U
 #define PMIC_ULOG_MAX_SIZE              8192U
 
 /* Mainline Altmode PAN over PMIC GLINK (owner = PMIC_GLINK_OWNER_USBC_PAN 32780) */
