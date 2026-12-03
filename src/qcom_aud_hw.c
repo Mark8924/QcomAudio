@@ -1205,6 +1205,8 @@ static VOID NotifyAdspOwnerHandover(VOID) {
     }
 }
 
+static VOID DumpPm8550bChargerSpmi(const char *tag);
+
 static BOOLEAN BootAdspFresh(VOID) {
     static const PCWSTR kFwDirs[] = {
         L"\\??\\C:\\Windows\\System32\\drivers\\sheng_adsp",
@@ -1305,6 +1307,9 @@ static BOOLEAN BootAdspFresh(VOID) {
         QcomAudLogFlush();
         return FALSE;
     }
+    /* Strictly READ-ONLY SPMI snapshot right BEFORE ADSP charger_pd boots (while still charging!) */
+    DumpPm8550bChargerSpmi("PRE-ADSP");
+
     (void)ScmCall64(0x42000205ULL, 1ULL, PAS_ID_ADSP, 0ULL, 0ULL, 0ULL, &r0, &r1);
     QcomAudLogFmt("[PIL] PAS_AUTH_AND_RESET(1) r0=0x%llx r1=0x%llx\r\n", r0, r1);
     QcomAudLogFlush();
@@ -1335,6 +1340,9 @@ static BOOLEAN BootAdspFresh(VOID) {
         SleepMs(10U);
     }
     UnmapIo(&smem, SZ_SMEM);
+    if (ready) {
+        DumpPm8550bChargerSpmi("POST-ADSP");
+    }
     return ready;
 }
 
@@ -3343,9 +3351,40 @@ static BOOLEAN SpmiObsRead8(volatile uint8_t *obs, SIZE_T obsSz, int apid, uint8
     return FALSE;
 }
 
+static VOID DumpSpmiPageRegs(volatile uint8_t *obs, SIZE_T obsSz,
+                             const volatile uint8_t *core, const volatile uint8_t *cnfg,
+                             uint32_t apids, const char *tag, uint32_t sid, uint8_t page,
+                             const uint8_t first[4]) {
+    int apid = SpmiObsFindApid(core, cnfg, apids, (sid << 8) | (uint32_t)page);
+    if (apid < 0) return;
+
+    uint8_t ptype = 0xEEU, psub = 0xEEU;
+    (void)SpmiObsRead8(obs, obsSz, apid, 0x04U, &ptype);
+    (void)SpmiObsRead8(obs, obsSz, apid, 0x05U, &psub);
+
+    uint32_t w[4];
+    for (uint32_t g = 0; g < 4U; g++) {
+        uint32_t word = 0U;
+        for (uint32_t i = 0; i < 4U; i++) {
+            uint8_t v = 0xEEU;
+            (void)SpmiObsRead8(obs, obsSz, apid, (uint8_t)(first[g] + i), &v);
+            word |= ((uint32_t)v << (8U * i));
+        }
+        w[g] = word;
+    }
+
+    QcomAudLogFmt("[PMIC-OBS] (%s) s%x p%02x apid=%d t%02x/%02x r[%02x]=%08x r[%02x]=%08x r[%02x]=%08x r[%02x]=%08x\r\n",
+                  tag, sid, (uint32_t)page, apid, (uint32_t)ptype, (uint32_t)psub,
+                  (uint32_t)first[0], w[0], (uint32_t)first[1], w[1],
+                  (uint32_t)first[2], w[2], (uint32_t)first[3], w[3]);
+}
+
 static VOID DumpPm8550bChargerSpmi(const char *tag) {
-    static const uint8_t kPages[7] = { 0x11U, 0x26U, 0x27U, 0x28U, 0x29U, 0x2bU, 0x2cU };
-    static const uint8_t kFirst[4] = { 0x06U, 0x0aU, 0x40U, 0x44U };
+    /* PM8550B (sid=7) charger/Type-C/PDPHY/GPIO9 pages */
+    static const uint8_t kPm8550bPages[8] = { 0x26U, 0x27U, 0x28U, 0x29U, 0x2bU, 0x2cU, 0x2dU, 0x90U };
+    static const uint8_t kStdRegs[4]      = { 0x06U, 0x0aU, 0x40U, 0x44U };
+    static const uint8_t kTypecCidRegs[4] = { 0x0eU, 0x48U, 0x80U, 0x84U };
+    static const uint8_t kSdamRegs[4]     = { 0x40U, 0x44U, 0x5cU, 0x60U };
 
     volatile uint8_t *core = MapIo(PA_SPMI_CORE, SZ_SPMI_CORE);
     volatile uint8_t *cnfg = MapIo(PA_SPMI_CNFG, SZ_SPMI_CNFG);
@@ -3371,43 +3410,48 @@ static VOID DumpPm8550bChargerSpmi(const char *tag) {
         goto out;
     }
 
+    /* Prefer PM8550B sid=7 directly; fallback to scanning for real charger peripheral type (NOT PMK8550 sid=0 clk 0x14/temp 0x07). */
     int chgSid = -1;
-    for (uint32_t sid = 0; sid < 16U; sid++) {
-        if (SpmiObsFindApid(core, cnfg, apids, (sid << 8) | 0x29U) >= 0 &&
-            SpmiObsFindApid(core, cnfg, apids, (sid << 8) | 0x2bU) >= 0) {
-            chgSid = (int)sid;
-            break;
+    {
+        int apid7 = SpmiObsFindApid(core, cnfg, apids, (7U << 8) | 0x2bU);
+        if (apid7 >= 0) {
+            uint8_t pt7 = 0xEEU;
+            if (SpmiObsRead8(obs, obsSz, apid7, 0x04U, &pt7) && pt7 != 0x14U && pt7 != 0x07U && pt7 != 0x00U && pt7 != 0xFFU) {
+                chgSid = 7;
+            }
         }
     }
     if (chgSid < 0) {
-        QcomAudLogFmt("[PMIC-OBS] (%s) charger PMIC SID (0x29+0x2b) not found (apids=%u)\r\n", tag, apids);
+        for (uint32_t sid = 0; sid < 16U; sid++) {
+            int apid29 = SpmiObsFindApid(core, cnfg, apids, (sid << 8) | 0x29U);
+            int apid2b = SpmiObsFindApid(core, cnfg, apids, (sid << 8) | 0x2bU);
+            if (apid29 < 0 || apid2b < 0) continue;
+            uint8_t pt2b = 0xEEU;
+            if (SpmiObsRead8(obs, obsSz, apid2b, 0x04U, &pt2b) &&
+                (pt2b == 0x1bU || pt2b == 0x1cU || pt2b == 0x3bU || pt2b == 0x27U)) {
+                chgSid = (int)sid;
+                break;
+            }
+        }
+    }
+    if (chgSid < 0) {
+        QcomAudLogFmt("[PMIC-OBS] (%s) PM8550B charger SID not found (apids=%u)\r\n", tag, apids);
         goto out;
     }
 
-    for (uint32_t k = 0; k < 7U; k++) {
-        uint8_t page = kPages[k];
-        int apid = SpmiObsFindApid(core, cnfg, apids, ((uint32_t)chgSid << 8) | (uint32_t)page);
-        if (apid < 0) continue;
-
-        uint8_t ptype = 0xEEU, psub = 0xEEU;
-        (void)SpmiObsRead8(obs, obsSz, apid, 0x04U, &ptype);
-        (void)SpmiObsRead8(obs, obsSz, apid, 0x05U, &psub);
-
-        uint32_t w[4];
-        for (uint32_t g = 0; g < 4U; g++) {
-            uint32_t word = 0U;
-            for (uint32_t i = 0; i < 4U; i++) {
-                uint8_t v = 0xEEU;
-                (void)SpmiObsRead8(obs, obsSz, apid, (uint8_t)(kFirst[g] + i), &v);
-                word |= ((uint32_t)v << (8U * i));
-            }
-            w[g] = word;
-        }
-
-        QcomAudLogFmt("[PMIC-OBS] (%s) s%x p%02x apid=%d t%02x/%02x st %08x %08x cfg %08x %08x\r\n",
-                      tag, (uint32_t)chgSid, (uint32_t)page, apid,
-                      (uint32_t)ptype, (uint32_t)psub, w[0], w[1], w[2], w[3]);
+    for (uint32_t k = 0; k < 8U; k++) {
+        DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, kPm8550bPages[k], kStdRegs);
     }
+    /* Extra Type-C CID/status regs (0x2b0e, 0x2b48, 0x2b80 CID cfg, 0x2b84) */
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecCidRegs);
+
+    /* PMIC2 (sid=2) GPIO2 (0x89 usb-switch) and GPIO3 (0x8a wls-load-switch) from adsp_dtb wls_chg_cfg */
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 2U, 0x89U, kStdRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 2U, 0x8aU, kStdRegs);
+
+    /* SDAM 0x7f (PmSdamBm_GetOS reads 0x7f5e bit 0) on sid=0 and sid=1 */
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 0U, 0x7fU, kSdamRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 1U, 0x7fU, kSdamRegs);
 
 out:
     UnmapIo(&obs, obsSz);
@@ -4078,7 +4122,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.4.0 starting (AudioReach + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + UCSI 6.5.4 + SPMI-OBS RO + ULOG + MiPPS) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.4.1 starting (AudioReach + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + UCSI 6.5.4 + PM8550B-sid7 SPMI-OBS RO + ULOG + MiPPS) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
