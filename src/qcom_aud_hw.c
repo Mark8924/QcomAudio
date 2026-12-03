@@ -27,6 +27,7 @@ typedef INT32   int32_t;
 
 #include "qcom_lpass_proto.h"
 #include "cirrus_fw.h"
+#include "qcom_battmgr_mipps.h"
 
 extern VOID  QcomSmcCall(ULONGLONG Regs[8]);
 extern ULONG QcomMmioRd32(const volatile VOID *Addr);
@@ -502,10 +503,24 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 /* ============================================================================
  * Context Structs
  * ========================================================================== */
-#define MAX_GLINK_INTENTS   32U
-#define MAX_REMOTE_INTENTS  64U
+#define MAX_GLINK_INTENTS        32U
+#define MAX_REMOTE_INTENTS       64U
+#define MAX_PMIC_LOCAL_INTENTS   16U
+#define MAX_PMIC_REMOTE_INTENTS  32U
+#define PMIC_RX_Q_CAP            16U
+#define PMIC_RX_PKT_MAX          256U
+
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
+static const GUID kQcomAudGuidConsoleDisplayState = {
+    0x6fe69556U, 0x704aU, 0x47a0U,
+    { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 }
+};
 
 typedef struct _GLINK_CTX {
+    PKMUTEX           lock;
+    PKEVENT           pmic_rx_ev;
+    BOOLEAN           active;
+
     volatile uint8_t  *smem;
     volatile uint8_t  *ipcc;
     volatile uint32_t *tx_tail;
@@ -532,6 +547,27 @@ typedef struct _GLINK_CTX {
     uint8_t  liid_buf[MAX_GLINK_INTENTS][2048];
     uint32_t liid_off[MAX_GLINK_INTENTS];
     uint32_t liid_cnt;
+
+    /* Logical channel 2: PMIC_RTR_ADSP_APPS (mainline qcom-battmgr + MiPPS) */
+    BOOLEAN  pmic_opened_local;
+    BOOLEAN  pmic_opened_remote;
+    BOOLEAN  pmic_close_acked;
+    uint16_t pmic_lcid;
+    uint16_t pmic_rcid;
+
+    uint32_t pmic_riid_id[MAX_PMIC_REMOTE_INTENTS];
+    uint32_t pmic_riid_sz[MAX_PMIC_REMOTE_INTENTS];
+    BOOLEAN  pmic_riid_used[MAX_PMIC_REMOTE_INTENTS];
+    uint32_t pmic_riid_cnt;
+
+    uint8_t  pmic_liid_buf[MAX_PMIC_LOCAL_INTENTS][512];
+    uint32_t pmic_liid_off[MAX_PMIC_LOCAL_INTENTS];
+    uint32_t pmic_liid_cnt;
+
+    uint8_t  pmic_rx_q[PMIC_RX_Q_CAP][PMIC_RX_PKT_MAX];
+    uint32_t pmic_rx_len[PMIC_RX_Q_CAP];
+    uint32_t pmic_rx_head;
+    uint32_t pmic_rx_tail;
 
     BOOLEAN  awaiting_rsp;
     uint32_t expected_token;
@@ -563,8 +599,10 @@ typedef struct _APPS_SMMU_AUDIO_CTX {
 struct _QCOM_AUD_HW {
     KMUTEX              CtrlLock;
     KMUTEX              I2cLock;
+    KMUTEX              GlinkLock;
     KSPIN_LOCK          EventLock;
     KSPIN_LOCK          PosLock;
+    KSPIN_LOCK          BattSnapLock;
 
     volatile uint8_t   *Gcc;
     volatile uint8_t   *Tlmm;
@@ -575,6 +613,7 @@ struct _QCOM_AUD_HW {
     APPS_SMMU_AUDIO_CTX Smmu;
     BOOLEAN             AdspReady;
     BOOLEAN             GlinkOpen;
+    volatile LONG       AdspGen;
     BOOLEAN             ClocksOn;
     BOOLEAN             GraphOpen;
     BOOLEAN             AmpsPowered;
@@ -628,6 +667,23 @@ struct _QCOM_AUD_HW {
 
     /* Registered WaveRT notification events */
     PKEVENT             NotifyEvents[QCOMAUD_MAX_NOTIFY_EVENTS];
+
+    /* Shared ADSP PMIC_RTR_ADSP_APPS Battmgr + MiPPS 120W background worker */
+    PETHREAD            BattmgrThreadObj;
+    KEVENT              PmicRxEvent;
+    KEVENT              BattmgrWakeEvent;
+    KEVENT              BattmgrStopEvent;
+    volatile LONG       BattmgrTerminate;
+    volatile LONG       BattResyncReq;
+    volatile LONG       DisplayOff;
+    PVOID               DispPowerReg;
+    PCALLBACK_OBJECT    BattmgrPubCb;
+    PCALLBACK_OBJECT    BattmgrReqCb;
+    PVOID               BattmgrReqReg;
+    WINSHENG_BATTMGR_SNAPSHOT LastBattSnap;
+    BOOLEAN             HasBattSnap;
+    uint8_t             DrbgState[32];
+    uint64_t            DrbgCounter;
 };
 
 /* ============================================================================
@@ -1252,6 +1308,18 @@ static BOOLEAN GlinkTxWriteRaw(GLINK_CTX *g, const void *h, uint32_t hlen, const
     return TRUE;
 }
 
+static VOID GlinkLockAcquire(GLINK_CTX *g) {
+    if (g && g->lock) {
+        KeWaitForSingleObject(g->lock, Executive, KernelMode, FALSE, NULL);
+    }
+}
+
+static VOID GlinkLockRelease(GLINK_CTX *g) {
+    if (g && g->lock) {
+        KeReleaseMutex(g->lock, FALSE);
+    }
+}
+
 static VOID GlinkSendMsg8(GLINK_CTX *g, uint16_t cmd, uint16_t p1, uint32_t p2) {
     uint8_t msg[8];
     msg[0] = (uint8_t)(cmd & 0xFFU); msg[1] = (uint8_t)(cmd >> 8);
@@ -1282,6 +1350,43 @@ static uint32_t GlinkAdvertiseIntents(GLINK_CTX *g, uint32_t cnt) {
         }
     }
     return added;
+}
+
+static uint32_t GlinkAdvertisePmicIntents(GLINK_CTX *g, uint32_t cnt) {
+    uint32_t added = 0U;
+    for (uint32_t i = 0; i < cnt && g->pmic_liid_cnt < MAX_PMIC_LOCAL_INTENTS; i++) {
+        uint32_t idx = g->pmic_liid_cnt++;
+        g->pmic_liid_off[idx] = 0U;
+        uint8_t pkt[16];
+        uint16_t cmd = GLINK_CMD_INTENT;
+        uint32_t c1 = 1U, sz = 512U, id = idx + 1U;
+        RtlCopyMemory(pkt + 0,  &cmd, 2);
+        RtlCopyMemory(pkt + 2,  &g->pmic_lcid, 2);
+        RtlCopyMemory(pkt + 4,  &c1, 4);
+        RtlCopyMemory(pkt + 8,  &sz, 4);
+        RtlCopyMemory(pkt + 12, &id, 4);
+        if (GlinkTxWriteRaw(g, pkt, 16U, NULL, 0U)) {
+            added++;
+        } else {
+            g->pmic_liid_cnt--;
+            break;
+        }
+    }
+    return added;
+}
+
+static VOID OnPmicPacketLocked(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
+    if (!buf || len == 0U || len > PMIC_RX_PKT_MAX) return;
+    uint32_t nextTail = (g->pmic_rx_tail + 1U) % PMIC_RX_Q_CAP;
+    if (nextTail == g->pmic_rx_head) {
+        g->pmic_rx_head = (g->pmic_rx_head + 1U) % PMIC_RX_Q_CAP;
+    }
+    RtlCopyMemory(g->pmic_rx_q[g->pmic_rx_tail], buf, len);
+    g->pmic_rx_len[g->pmic_rx_tail] = len;
+    g->pmic_rx_tail = nextTail;
+    if (g->pmic_rx_ev) {
+        KeSetEvent(g->pmic_rx_ev, IO_NO_INCREMENT, FALSE);
+    }
 }
 
 static VOID OnGprPacket(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
@@ -1325,7 +1430,31 @@ static VOID OnGprPacket(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
     g->rsp_valid = TRUE;
 }
 
-static VOID GlinkPollOnce(GLINK_CTX *g) {
+static VOID GlinkStoreRemoteIntent(uint32_t *ids, uint32_t *szs, BOOLEAN *used, uint32_t *cnt,
+                                   uint32_t maxCnt, uint32_t iid, uint32_t isz) {
+    for (uint32_t r = 0; r < *cnt; r++) {
+        if (szs[r] == 0U) {
+            ids[r] = iid; szs[r] = isz; used[r] = FALSE;
+            return;
+        }
+    }
+    if (*cnt < maxCnt) {
+        ids[*cnt]  = iid;
+        szs[*cnt]  = isz;
+        used[*cnt] = FALSE;
+        (*cnt)++;
+        return;
+    }
+    for (uint32_t r = 0; r < maxCnt; r++) {
+        if (!used[r] && szs[r] < isz) {
+            ids[r] = iid; szs[r] = isz; used[r] = FALSE;
+            return;
+        }
+    }
+}
+
+static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
+    if (!g || !g->active) return;
     while (GlinkRxAvail(g) >= 8U) {
         uint32_t avail = GlinkRxAvail(g);
         uint8_t h8[8]; GlinkRxPeek(g, h8, 0U, 8U);
@@ -1349,61 +1478,77 @@ static VOID GlinkPollOnce(GLINK_CTX *g) {
             if (strcmp(cname, "adsp_apps") == 0) {
                 g->rcid = p1;
                 g->ch_opened_remote = TRUE;
-                (void)GlinkAdvertiseIntents(g, 16U);
+                if (g->ch_opened_local && g->liid_cnt == 0U) {
+                    (void)GlinkAdvertiseIntents(g, 16U);
+                }
+            } else if (strcmp(cname, "PMIC_RTR_ADSP_APPS") == 0) {
+                g->pmic_rcid = p1;
+                g->pmic_opened_remote = TRUE;
+                if (g->pmic_opened_local && g->pmic_liid_cnt == 0U) {
+                    (void)GlinkAdvertisePmicIntents(g, 16U);
+                }
             }
         } else if (cmd == GLINK_CMD_OPEN_ACK) {
             GlinkRxAdv(g, 8U);
-            g->ch_opened_local = TRUE;
+            if (p1 == g->lcid) {
+                g->ch_opened_local = TRUE;
+                if (g->ch_opened_remote && g->liid_cnt == 0U) {
+                    (void)GlinkAdvertiseIntents(g, 16U);
+                }
+            } else if (p1 == g->pmic_lcid) {
+                g->pmic_opened_local = TRUE;
+                if (g->pmic_opened_remote && g->pmic_liid_cnt == 0U) {
+                    (void)GlinkAdvertisePmicIntents(g, 16U);
+                }
+            }
         } else if (cmd == GLINK_CMD_INTENT) {
             if (avail < 8U + p2 * 8U) break;
             for (uint32_t i = 0; i < p2; i++) {
                 uint8_t ip[8]; GlinkRxPeek(g, ip, 8U + i * 8U, 8U);
                 uint32_t isz = Le32(ip + 0), iid = Le32(ip + 4);
-                if (p1 == g->rcid) {
-                    BOOLEAN stored = FALSE;
-                    for (uint32_t r = 0; r < g->riid_cnt; r++) {
-                        if (g->riid_sz[r] == 0U) {
-                            g->riid_id[r] = iid; g->riid_sz[r] = isz; g->riid_used[r] = FALSE;
-                            stored = TRUE;
-                            break;
-                        }
-                    }
-                    if (!stored && g->riid_cnt < MAX_REMOTE_INTENTS) {
-                        g->riid_id[g->riid_cnt]   = iid;
-                        g->riid_sz[g->riid_cnt]   = isz;
-                        g->riid_used[g->riid_cnt] = FALSE;
-                        g->riid_cnt++;
-                    } else if (!stored) {
-                        for (uint32_t r = 0; r < MAX_REMOTE_INTENTS; r++) {
-                            if (!g->riid_used[r] && g->riid_sz[r] < isz) {
-                                g->riid_id[r] = iid; g->riid_sz[r] = isz; g->riid_used[r] = FALSE;
-                                break;
-                            }
-                        }
-                    }
+                if (g->ch_opened_remote && p1 == g->rcid) {
+                    GlinkStoreRemoteIntent(g->riid_id, g->riid_sz, g->riid_used, &g->riid_cnt,
+                                           MAX_REMOTE_INTENTS, iid, isz);
+                } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
+                    GlinkStoreRemoteIntent(g->pmic_riid_id, g->pmic_riid_sz, g->pmic_riid_used, &g->pmic_riid_cnt,
+                                           MAX_PMIC_REMOTE_INTENTS, iid, isz);
                 }
             }
             GlinkRxAdv(g, 8U + p2 * 8U);
         } else if (cmd == GLINK_CMD_RX_INTENT_REQ) {
             GlinkRxAdv(g, 8U);
-            if (p1 == g->rcid) {
+            if (g->ch_opened_remote && p1 == g->rcid) {
                 uint32_t added = GlinkAdvertiseIntents(g, 1U);
                 GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->lcid, (added > 0U) ? 1U : 0U);
+            } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
+                uint32_t added = GlinkAdvertisePmicIntents(g, 1U);
+                GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->pmic_lcid, (added > 0U) ? 1U : 0U);
             }
         } else if (cmd == GLINK_CMD_RX_DONE_W_REUSE) {
             GlinkRxAdv(g, 8U);
-            if (p1 == g->rcid) {
+            if (g->ch_opened_remote && p1 == g->rcid) {
                 for (uint32_t i = 0; i < g->riid_cnt; i++) {
                     if (g->riid_id[i] == p2) g->riid_used[i] = FALSE;
+                }
+            } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
+                for (uint32_t i = 0; i < g->pmic_riid_cnt; i++) {
+                    if (g->pmic_riid_id[i] == p2) g->pmic_riid_used[i] = FALSE;
                 }
             }
         } else if (cmd == GLINK_CMD_RX_DONE) {
             GlinkRxAdv(g, 8U);
-            if (p1 == g->rcid) {
+            if (g->ch_opened_remote && p1 == g->rcid) {
                 for (uint32_t i = 0; i < g->riid_cnt; i++) {
                     if (g->riid_id[i] == p2) {
                         g->riid_sz[i] = 0U;
                         g->riid_used[i] = TRUE;
+                    }
+                }
+            } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
+                for (uint32_t i = 0; i < g->pmic_riid_cnt; i++) {
+                    if (g->pmic_riid_id[i] == p2) {
+                        g->pmic_riid_sz[i] = 0U;
+                        g->pmic_riid_used[i] = TRUE;
                     }
                 }
             }
@@ -1415,32 +1560,56 @@ static VOID GlinkPollOnce(GLINK_CTX *g) {
         } else if (cmd == GLINK_CMD_CLOSE) {
             GlinkRxAdv(g, 8U);
             GlinkSendMsg8(g, GLINK_CMD_CLOSE_ACK, p1, 0U);
-            if (p1 == g->rcid) g->ch_opened_remote = FALSE;
+            if (g->ch_opened_remote && p1 == g->rcid) g->ch_opened_remote = FALSE;
+            else if (g->pmic_opened_remote && p1 == g->pmic_rcid) g->pmic_opened_remote = FALSE;
         } else if (cmd == GLINK_CMD_CLOSE_ACK) {
             GlinkRxAdv(g, 8U);
             if (p1 == g->lcid) { g->close_acked = TRUE; g->ch_opened_local = FALSE; }
+            else if (p1 == g->pmic_lcid) { g->pmic_close_acked = TRUE; g->pmic_opened_local = FALSE; }
         } else if (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) {
             if (avail < 16U) break;
             uint8_t h16[16]; GlinkRxPeek(g, h16, 0U, 16U);
             uint32_t csz = Le32(h16 + 8), lsz = Le32(h16 + 12);
             if (avail < 16U + csz) break;
             uint32_t liid = p2;
-            uint32_t idx = (liid >= 1U && liid <= g->liid_cnt) ? (liid - 1U) : 0xFFFFFFFFU;
-            if (idx != 0xFFFFFFFFU && p1 == g->rcid && csz <= sizeof(g->liid_buf[idx]) - g->liid_off[idx]) {
-                GlinkRxPeek(g, g->liid_buf[idx] + g->liid_off[idx], 16U, csz);
-                g->liid_off[idx] += csz;
-                GlinkRxAdv(g, 16U + csz);
-                if (lsz == 0U) {
-                    OnGprPacket(g, g->liid_buf[idx], g->liid_off[idx]);
-                    g->liid_off[idx] = 0U;
-                    GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->lcid, liid);
+            if (g->ch_opened_remote && p1 == g->rcid) {
+                uint32_t idx = (liid >= 1U && liid <= g->liid_cnt) ? (liid - 1U) : 0xFFFFFFFFU;
+                if (idx != 0xFFFFFFFFU && csz <= sizeof(g->liid_buf[idx]) - g->liid_off[idx]) {
+                    GlinkRxPeek(g, g->liid_buf[idx] + g->liid_off[idx], 16U, csz);
+                    g->liid_off[idx] += csz;
+                    GlinkRxAdv(g, 16U + csz);
+                    if (lsz == 0U) {
+                        OnGprPacket(g, g->liid_buf[idx], g->liid_off[idx]);
+                        g->liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->lcid, liid);
+                    }
+                } else {
+                    GlinkRxAdv(g, 16U + csz);
+                    if (idx != 0xFFFFFFFFU && lsz == 0U) {
+                        g->liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->lcid, liid);
+                    }
+                }
+            } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
+                uint32_t idx = (liid >= 1U && liid <= g->pmic_liid_cnt) ? (liid - 1U) : 0xFFFFFFFFU;
+                if (idx != 0xFFFFFFFFU && csz <= sizeof(g->pmic_liid_buf[idx]) - g->pmic_liid_off[idx]) {
+                    GlinkRxPeek(g, g->pmic_liid_buf[idx] + g->pmic_liid_off[idx], 16U, csz);
+                    g->pmic_liid_off[idx] += csz;
+                    GlinkRxAdv(g, 16U + csz);
+                    if (lsz == 0U) {
+                        OnPmicPacketLocked(g, g->pmic_liid_buf[idx], g->pmic_liid_off[idx]);
+                        g->pmic_liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->pmic_lcid, liid);
+                    }
+                } else {
+                    GlinkRxAdv(g, 16U + csz);
+                    if (idx != 0xFFFFFFFFU && lsz == 0U) {
+                        g->pmic_liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->pmic_lcid, liid);
+                    }
                 }
             } else {
                 GlinkRxAdv(g, 16U + csz);
-                if (p1 == g->rcid && idx != 0xFFFFFFFFU && lsz == 0U) {
-                    g->liid_off[idx] = 0U;
-                    GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->lcid, liid);
-                }
             }
         } else {
             GlinkRxAdv(g, 8U);
@@ -1448,16 +1617,31 @@ static VOID GlinkPollOnce(GLINK_CTX *g) {
     }
 }
 
-static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g) {
+static VOID GlinkPollOnce(GLINK_CTX *g) {
+    GlinkLockAcquire(g);
+    GlinkPollOnceLocked(g);
+    GlinkLockRelease(g);
+}
+
+static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv) {
+    if (lock) KeWaitForSingleObject(lock, Executive, KernelMode, FALSE, NULL);
     RtlZeroMemory(g, sizeof(*g));
+    g->lock       = lock;
+    g->pmic_rx_ev = pmicRxEv;
+    g->lcid       = 1U;
+    g->pmic_lcid  = 2U;
     g->smem = MapIo(PA_SMEM_BASE, SZ_SMEM);
     g->ipcc = MapIo(PA_IPCC_BASE, SZ_IPCC);
-    if (!g->smem || !g->ipcc) return FALSE;
+    if (!g->smem || !g->ipcc) {
+        if (lock) KeReleaseMutex(lock, FALSE);
+        return FALSE;
+    }
 
     uint32_t doff = 0, dsz = 0, f0o = 0, f0s = 0, f1o = 0, f1s = 0;
     if (!SmemFindItem(g->smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_GLINK_DESC, &doff, &dsz) ||
         !SmemFindItem(g->smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_GLINK_FIFO_0, &f0o, &f0s) ||
         !SmemFindItem(g->smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_GLINK_FIFO_1, &f1o, &f1s)) {
+        if (lock) KeReleaseMutex(lock, FALSE);
         return FALSE;
     }
     volatile uint32_t *descs = (volatile uint32_t *)(g->smem + doff);
@@ -1465,88 +1649,248 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g) {
     g->rx_tail = &descs[2]; g->rx_head = &descs[3];
     g->tx_fifo = g->smem + f0o; g->tx_len = f0s;
     g->rx_fifo = g->smem + f1o; g->rx_len = f1s;
+    g->active  = TRUE;
 
-    GlinkPollOnce(g);
+    GlinkPollOnceLocked(g);
     if (!g->ver_acked) {
         GlinkSendMsg8(g, GLINK_CMD_VERSION, 1U, GLINK_FEATURE_INTENT_REUSE);
-        for (ULONG w = 0; w < 100U && !g->ver_acked; w++) { GlinkPollOnce(g); SleepMs(5U); }
-        if (!g->ver_acked) return FALSE;
+    }
+    if (lock) KeReleaseMutex(lock, FALSE);
+
+    for (ULONG w = 0; w < 100U && !g->ver_acked; w++) { GlinkPollOnce(g); SleepMs(5U); }
+    if (!g->ver_acked) return FALSE;
+
+    /* Open channel 1: "adsp_apps" (AudioReach GPRv2 / PRM) */
+    {
+        uint8_t opkt[24]; RtlZeroMemory(opkt, sizeof(opkt));
+        uint16_t cmd = GLINK_CMD_OPEN; uint32_t nlen = 10U;
+        RtlCopyMemory(opkt + 0, &cmd, 2);
+        RtlCopyMemory(opkt + 2, &g->lcid, 2);
+        RtlCopyMemory(opkt + 4, &nlen, 4);
+        RtlCopyMemory(opkt + 8, "adsp_apps", 10);
+        GlinkLockAcquire(g);
+        (void)GlinkTxWriteRaw(g, opkt, 24U, NULL, 0U);
+        GlinkLockRelease(g);
     }
 
-    g->lcid = 1U;
-    uint8_t opkt[24]; RtlZeroMemory(opkt, sizeof(opkt));
-    uint16_t cmd = GLINK_CMD_OPEN; uint32_t nlen = 10U;
-    RtlCopyMemory(opkt + 0, &cmd, 2);
-    RtlCopyMemory(opkt + 2, &g->lcid, 2);
-    RtlCopyMemory(opkt + 4, &nlen, 4);
-    RtlCopyMemory(opkt + 8, "adsp_apps", 10);
-    (void)GlinkTxWriteRaw(g, opkt, 24U, NULL, 0U);
+    /* Open channel 2: "PMIC_RTR_ADSP_APPS" (mainline qcom-battmgr + Xiaomi MiPPS) */
+    {
+        uint8_t ppkt[32]; RtlZeroMemory(ppkt, sizeof(ppkt));
+        uint16_t cmd = GLINK_CMD_OPEN; uint32_t nlen = 19U;
+        RtlCopyMemory(ppkt + 0, &cmd, 2);
+        RtlCopyMemory(ppkt + 2, &g->pmic_lcid, 2);
+        RtlCopyMemory(ppkt + 4, &nlen, 4);
+        RtlCopyMemory(ppkt + 8, "PMIC_RTR_ADSP_APPS", 19);
+        GlinkLockAcquire(g);
+        (void)GlinkTxWriteRaw(g, ppkt, 32U, NULL, 0U);
+        GlinkLockRelease(g);
+    }
 
-    for (ULONG w = 0; w < 120U && (!g->ch_opened_local || !g->ch_opened_remote || g->riid_cnt < 4U); w++) {
+    for (ULONG w = 0; w < 160U; w++) {
         GlinkPollOnce(g);
+        BOOLEAN audOk  = (g->ch_opened_local && g->ch_opened_remote && g->riid_cnt >= 4U);
+        BOOLEAN pmicOk = (g->pmic_opened_local && g->pmic_opened_remote && g->pmic_riid_cnt >= 1U);
+        if (audOk && (pmicOk || w >= 120U)) break;
         SleepMs(5U);
     }
-    GlinkSendMsg8(g, GLINK_CMD_SIGNALS, g->lcid, NATIVE_DTR_SIG | NATIVE_CTS_SIG);
-    QcomAudLogFmt("[GLINK] open(adsp_apps) local=%d remote=%d rcid=%u r_intents=%u\r\n",
-                 g->ch_opened_local ? 1 : 0, g->ch_opened_remote ? 1 : 0, g->rcid, g->riid_cnt);
+
+    GlinkLockAcquire(g);
+    if (g->ch_opened_local) {
+        GlinkSendMsg8(g, GLINK_CMD_SIGNALS, g->lcid, NATIVE_DTR_SIG | NATIVE_CTS_SIG);
+    }
+    if (g->pmic_opened_local) {
+        GlinkSendMsg8(g, GLINK_CMD_SIGNALS, g->pmic_lcid, NATIVE_DTR_SIG | NATIVE_CTS_SIG);
+    }
+    GlinkLockRelease(g);
+
+    QcomAudLogFmt("[GLINK] open(adsp_apps)=%d/%d rcid=%u ri=%u | open(PMIC_RTR)=%d/%d rcid=%u ri=%u li=%u\r\n",
+                  g->ch_opened_local ? 1 : 0, g->ch_opened_remote ? 1 : 0, g->rcid, g->riid_cnt,
+                  g->pmic_opened_local ? 1 : 0, g->pmic_opened_remote ? 1 : 0, g->pmic_rcid, g->pmic_riid_cnt, g->pmic_liid_cnt);
     return (g->ch_opened_local && g->ch_opened_remote && g->riid_cnt > 0U);
 }
 
 static VOID GlinkClose(GLINK_CTX *g) {
-    if (g->smem && g->ipcc && g->ch_opened_local) {
-        g->close_acked = FALSE;
-        GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->lcid, 0U);
-        for (ULONG w = 0; w < 60U && (!g->close_acked || g->ch_opened_remote); w++) {
+    BOOLEAN doCloseAud = FALSE, doClosePmic = FALSE;
+    GlinkLockAcquire(g);
+    if (g->active && g->smem && g->ipcc) {
+        if (g->pmic_opened_local) {
+            g->pmic_close_acked = FALSE;
+            GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->pmic_lcid, 0U);
+            doClosePmic = TRUE;
+        }
+        if (g->ch_opened_local) {
+            g->close_acked = FALSE;
+            GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->lcid, 0U);
+            doCloseAud = TRUE;
+        }
+    }
+    GlinkLockRelease(g);
+
+    if (doCloseAud || doClosePmic) {
+        for (ULONG w = 0; w < 60U; w++) {
+            BOOLEAN doneAud  = (!doCloseAud  || (g->close_acked && !g->ch_opened_remote));
+            BOOLEAN donePmic = (!doClosePmic || (g->pmic_close_acked && !g->pmic_opened_remote));
+            if (doneAud && donePmic) break;
             GlinkPollOnce(g);
             SleepMs(5U);
         }
     }
+
+    GlinkLockAcquire(g);
+    g->active = FALSE;
     UnmapIo(&g->ipcc, SZ_IPCC);
     UnmapIo(&g->smem, SZ_SMEM);
+    GlinkLockRelease(g);
 }
 
 static VOID GlinkCloseFast(GLINK_CTX *g) {
+    PKMUTEX lock = g->lock;
+    PKEVENT rxEv = g->pmic_rx_ev;
+    if (lock) KeWaitForSingleObject(lock, Executive, KernelMode, FALSE, NULL);
+    g->active = FALSE;
     UnmapIo(&g->ipcc, SZ_IPCC);
     UnmapIo(&g->smem, SZ_SMEM);
     RtlZeroMemory(g, sizeof(*g));
+    g->lock       = lock;
+    g->pmic_rx_ev = rxEv;
+    if (lock) KeReleaseMutex(lock, FALSE);
 }
 
 static BOOLEAN GlinkSendData(GLINK_CTX *g, const void *buf, uint32_t len) {
-    uint32_t sel = 0xFFFFFFFFU;
     for (ULONG retry = 0; retry < 2U; retry++) {
-        uint32_t bestSz = 0xFFFFFFFFU;
+        GlinkLockAcquire(g);
+        if (!g->active || !g->ch_opened_local || !g->ch_opened_remote) {
+            GlinkLockRelease(g);
+            return FALSE;
+        }
+        uint32_t sel = 0xFFFFFFFFU, bestSz = 0xFFFFFFFFU;
         for (uint32_t i = 0; i < g->riid_cnt; i++) {
             if (!g->riid_used[i] && g->riid_sz[i] >= len && g->riid_sz[i] < bestSz) {
                 bestSz = g->riid_sz[i]; sel = i;
             }
         }
-        if (sel != 0xFFFFFFFFU) break;
+        if (sel != 0xFFFFFFFFU) {
+            g->riid_used[sel] = TRUE;
+            uint8_t hdr16[16];
+            uint16_t cmd = GLINK_CMD_TX_DATA;
+            uint32_t left = 0U;
+            RtlCopyMemory(hdr16 + 0,  &cmd, 2);
+            RtlCopyMemory(hdr16 + 2,  &g->lcid, 2);
+            RtlCopyMemory(hdr16 + 4,  &g->riid_id[sel], 4);
+            RtlCopyMemory(hdr16 + 8,  &len, 4);
+            RtlCopyMemory(hdr16 + 12, &left, 4);
+            BOOLEAN ok = GlinkTxWriteRaw(g, hdr16, 16U, buf, len);
+            if (!ok) g->riid_used[sel] = FALSE;
+            GlinkLockRelease(g);
+            return ok;
+        }
         GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ, g->lcid, len);
+        GlinkLockRelease(g);
         for (ULONG w = 0; w < 200U; w++) {
             GlinkPollOnce(g);
+            GlinkLockAcquire(g);
+            BOOLEAN found = FALSE;
             for (uint32_t i = 0; i < g->riid_cnt; i++) {
-                if (!g->riid_used[i] && g->riid_sz[i] >= len) { sel = i; break; }
+                if (!g->riid_used[i] && g->riid_sz[i] >= len) { found = TRUE; break; }
             }
-            if (sel != 0xFFFFFFFFU) break;
+            GlinkLockRelease(g);
+            if (found) break;
             KeStallExecutionProcessor(100U);
         }
     }
-    if (sel == 0xFFFFFFFFU) return FALSE;
-    g->riid_used[sel] = TRUE;
+    return FALSE;
+}
 
-    uint8_t hdr16[16];
-    uint16_t cmd = GLINK_CMD_TX_DATA;
-    uint32_t left = 0U;
-    RtlCopyMemory(hdr16 + 0,  &cmd, 2);
-    RtlCopyMemory(hdr16 + 2,  &g->lcid, 2);
-    RtlCopyMemory(hdr16 + 4,  &g->riid_id[sel], 4);
-    RtlCopyMemory(hdr16 + 8,  &len, 4);
-    RtlCopyMemory(hdr16 + 12, &left, 4);
-    if (!GlinkTxWriteRaw(g, hdr16, 16U, buf, len)) {
-        g->riid_used[sel] = FALSE;
-        return FALSE;
+static BOOLEAN GlinkSendPmicData(GLINK_CTX *g, const void *buf, uint32_t len) {
+    for (ULONG retry = 0; retry < 3U; retry++) {
+        GlinkLockAcquire(g);
+        if (!g->active || !g->pmic_opened_local || !g->pmic_opened_remote) {
+            GlinkLockRelease(g);
+            return FALSE;
+        }
+        GlinkPollOnceLocked(g);
+        uint32_t sel = 0xFFFFFFFFU, bestSz = 0xFFFFFFFFU;
+        for (uint32_t i = 0; i < g->pmic_riid_cnt; i++) {
+            if (!g->pmic_riid_used[i] && g->pmic_riid_sz[i] >= len && g->pmic_riid_sz[i] < bestSz) {
+                bestSz = g->pmic_riid_sz[i]; sel = i;
+            }
+        }
+        if (sel != 0xFFFFFFFFU) {
+            g->pmic_riid_used[sel] = TRUE;
+            uint8_t hdr16[16];
+            uint16_t cmd = GLINK_CMD_TX_DATA;
+            uint32_t left = 0U;
+            RtlCopyMemory(hdr16 + 0,  &cmd, 2);
+            RtlCopyMemory(hdr16 + 2,  &g->pmic_lcid, 2);
+            RtlCopyMemory(hdr16 + 4,  &g->pmic_riid_id[sel], 4);
+            RtlCopyMemory(hdr16 + 8,  &len, 4);
+            RtlCopyMemory(hdr16 + 12, &left, 4);
+            BOOLEAN ok = GlinkTxWriteRaw(g, hdr16, 16U, buf, len);
+            if (!ok) g->pmic_riid_used[sel] = FALSE;
+            GlinkLockRelease(g);
+            return ok;
+        }
+        GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ, g->pmic_lcid, len);
+        GlinkLockRelease(g);
+        for (ULONG w = 0; w < 30U; w++) {
+            GlinkPollOnce(g);
+            GlinkLockAcquire(g);
+            BOOLEAN found = FALSE;
+            for (uint32_t i = 0; i < g->pmic_riid_cnt; i++) {
+                if (!g->pmic_riid_used[i] && g->pmic_riid_sz[i] >= len) { found = TRUE; break; }
+            }
+            GlinkLockRelease(g);
+            if (found) break;
+            SleepMs(5U);
+        }
     }
-    return TRUE;
+    return FALSE;
+}
+
+static int GlinkRecvPmicData(GLINK_CTX *g, uint8_t *outBuf, uint32_t cap, uint32_t timeoutMs, PKEVENT stopEv) {
+    LARGE_INTEGER freq;
+    LONGLONG startQpc = KeQueryPerformanceCounter(&freq).QuadPart;
+    if (freq.QuadPart <= 0) freq.QuadPart = 19200000LL;
+    LONGLONG deadlineQpc = startQpc + ((LONGLONG)timeoutMs * freq.QuadPart) / 1000LL;
+
+    for (;;) {
+        GlinkLockAcquire(g);
+        if (!g->active) {
+            GlinkLockRelease(g);
+            return -1;
+        }
+        GlinkPollOnceLocked(g);
+        if (g->pmic_rx_head != g->pmic_rx_tail) {
+            uint32_t len = g->pmic_rx_len[g->pmic_rx_head];
+            if (len > cap) len = cap;
+            RtlCopyMemory(outBuf, g->pmic_rx_q[g->pmic_rx_head], len);
+            g->pmic_rx_head = (g->pmic_rx_head + 1U) % PMIC_RX_Q_CAP;
+            GlinkLockRelease(g);
+            return (int)len;
+        }
+        GlinkLockRelease(g);
+
+        LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        if (nowQpc >= deadlineQpc) return 0;
+
+        LONGLONG remMs = ((deadlineQpc - nowQpc) * 1000LL) / freq.QuadPart;
+        if (remMs <= 0) remMs = 1;
+        if (remMs > 10) remMs = 10;
+        LARGE_INTEGER to;
+        to.QuadPart = -remMs * 10000LL;
+        PVOID objs[2];
+        ULONG cnt = 0;
+        if (g->pmic_rx_ev) objs[cnt++] = g->pmic_rx_ev;
+        if (stopEv)        objs[cnt++] = stopEv;
+        if (cnt > 0U) {
+            NTSTATUS wt = KeWaitForMultipleObjects(cnt, objs, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
+            if (stopEv && wt == (NTSTATUS)(STATUS_WAIT_0 + (cnt - 1U))) {
+                return -2;
+            }
+        } else {
+            SleepMs((ULONG)remMs);
+        }
+    }
 }
 
 static BOOLEAN GprSendSync(GLINK_CTX *g, uint32_t dstPort, uint32_t srcPort, uint32_t token,
@@ -2510,7 +2854,7 @@ static BOOLEAN EnsureAdspReadyLocked(QCOM_AUD_HW *Hw) {
         QcomAudLogFlush();
         return FALSE;
     }
-    if (!GlinkInitAndOpen(&Hw->Glink)) {
+    if (!GlinkInitAndOpen(&Hw->Glink, &Hw->GlinkLock, &Hw->PmicRxEvent)) {
         QcomAudLogFmt("[HW] GlinkInitAndOpen failed\r\n");
         GlinkClose(&Hw->Glink);
         QcomAudLogFlush();
@@ -2537,9 +2881,307 @@ static BOOLEAN EnsureAdspReadyLocked(QCOM_AUD_HW *Hw) {
     }
 
     Hw->AdspReady = TRUE;
-    QcomAudLogFmt("[HW] ADSP + GLink + SPF READY!\r\n");
+    InterlockedIncrement(&Hw->AdspGen);
+    KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+    QcomAudLogFmt("[HW] ADSP + GLink + SPF READY (gen=%ld pmic=%d/%d)!\r\n",
+                  InterlockedCompareExchange(&Hw->AdspGen, 0, 0),
+                  Hw->Glink.pmic_opened_local ? 1 : 0,
+                  Hw->Glink.pmic_opened_remote ? 1 : 0);
     QcomAudLogFlush();
     return TRUE;
+}
+
+/* ============================================================================
+ * Shared ADSP PMIC_RTR_ADSP_APPS Battmgr + MiPPS 120W Worker & IPC Bridge
+ * ========================================================================== */
+static int BmIoSend(void *ctx, const uint8_t *buf, uint32_t len) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    return GlinkSendPmicData(&Hw->Glink, buf, len) ? 0 : -1;
+}
+
+static int BmIoRecv(void *ctx, uint8_t *buf, uint32_t cap, uint32_t timeoutMs) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    return GlinkRecvPmicData(&Hw->Glink, buf, cap, timeoutMs, &Hw->BattmgrStopEvent);
+}
+
+static void BmIoSleepMs(void *ctx, uint32_t ms) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    if (ms == 0U) return;
+    LARGE_INTEGER to;
+    to.QuadPart = -(LONGLONG)ms * 10000LL;
+    (void)KeWaitForSingleObject(&Hw->BattmgrStopEvent, Executive, KernelMode, FALSE, &to);
+}
+
+static uint64_t BmIoNowMs(void *ctx) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    LONGLONG qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    LONGLONG freq = (Hw->QpcFreq.QuadPart > 0) ? Hw->QpcFreq.QuadPart : 19200000LL;
+    return (qpc > 0) ? (((uint64_t)qpc * 1000ULL) / (uint64_t)freq) : 0ULL;
+}
+
+static void BmIoRandBytes(void *ctx, uint8_t *out, size_t len) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    size_t pos = 0U;
+    while (pos < len) {
+        uint8_t in[48];
+        uint8_t dig[32];
+        LONGLONG qpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        ULONGLONG it = KeQueryInterruptTime();
+        uint64_t ctr = ++Hw->DrbgCounter;
+        RtlCopyMemory(in + 0,  Hw->DrbgState, 32U);
+        RtlCopyMemory(in + 32, &qpc, 8U);
+        RtlCopyMemory(in + 40, &ctr, 8U);
+        in[32] ^= (uint8_t)(it & 0xFFULL);
+        in[33] ^= (uint8_t)((it >> 8) & 0xFFULL);
+        bm_sha256(in, sizeof(in), dig);
+        RtlCopyMemory(Hw->DrbgState, dig, 32U);
+
+        uint8_t outBlk[32];
+        in[0] ^= 0x5CU;
+        bm_sha256(in, sizeof(in), outBlk);
+        size_t take = len - pos;
+        if (take > sizeof(outBlk)) take = sizeof(outBlk);
+        RtlCopyMemory(out + pos, outBlk, take);
+        pos += take;
+    }
+}
+
+static int BmIoIsStopping(void *ctx) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    return (InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0) != 0) ? 1 : 0;
+}
+
+static void BmIoLogLine(void *ctx, const char *line) {
+    UNREFERENCED_PARAMETER(ctx);
+    if (line) {
+        QcomAudLogFmt("%s", line);
+        QcomAudLogFlush();
+    }
+}
+
+static VOID PublishBattSnapshot(QCOM_AUD_HW *Hw, const WINSHENG_BATTMGR_SNAPSHOT *Snap) {
+    if (!Hw || !Snap) return;
+    KIRQL irql;
+    KeAcquireSpinLock(&Hw->BattSnapLock, &irql);
+    Hw->LastBattSnap = *Snap;
+    Hw->HasBattSnap  = TRUE;
+    KeReleaseSpinLock(&Hw->BattSnapLock, irql);
+
+    if (Hw->BattmgrPubCb) {
+        WINSHENG_BATTMGR_SNAPSHOT copy = *Snap;
+        ExNotifyCallback(Hw->BattmgrPubCb, &copy, NULL);
+    }
+}
+
+static VOID QcomAudBattmgrReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    UNREFERENCED_PARAMETER(Argument1);
+    UNREFERENCED_PARAMETER(Argument2);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
+    if (!Hw) return;
+    InterlockedExchange(&Hw->BattResyncReq, 1);
+    KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
+static NTSTATUS QcomAudDispPowerCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    UNREFERENCED_PARAMETER(SettingGuid);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)Context;
+    if (!Hw || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    ULONG st = *(const ULONG *)Value;
+    LONG off = (st == 0U) ? 1 : 0;
+    if (InterlockedExchange(&Hw->DisplayOff, off) != off && off == 0) {
+        KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID QcomAudBattmgrThreadProc(PVOID Context) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)Context;
+    KeSetPriorityThread(KeGetCurrentThread(), LOW_PRIORITY + 2);
+
+    /* Wait 3s after PnP StartDevice so boot stays fast & QcomSensors settles cleanly */
+    {
+        LARGE_INTEGER initWait;
+        initWait.QuadPart = -3000LL * 10000LL;
+        if (KeWaitForSingleObject(&Hw->BattmgrStopEvent, Executive, KernelMode, FALSE, &initWait) == STATUS_SUCCESS) {
+            PsTerminateSystemThread(STATUS_SUCCESS);
+            return;
+        }
+    }
+
+    BM_IO_OPS ops;
+    ops.ctx         = Hw;
+    ops.send_pkt    = BmIoSend;
+    ops.recv_pkt    = BmIoRecv;
+    ops.sleep_ms    = BmIoSleepMs;
+    ops.now_ms      = BmIoNowMs;
+    ops.rand_bytes  = BmIoRandBytes;
+    ops.is_stopping = BmIoIsStopping;
+    ops.log_line    = BmIoLogLine;
+
+    BM_CLIENT cli;
+    bm_client_init(&cli, &ops);
+
+    WINSHENG_BATTMGR_SNAPSHOT snap;
+    RtlZeroMemory(&snap, sizeof(snap));
+    LONG lastGen = -1;
+    ULONG bootRetries = 0U;
+    ULONG pollTicks = 0U;
+    uint32_t prevPct = 0xFFFFFFFFU, prevUsb = 0xFFFFFFFFU, prevSt = 0xFFFFFFFFU;
+    uint32_t prevPdVer = 0xFFFFFFFFU, prevFast = 0xFFFFFFFFU, prevPmax = 0xFFFFFFFFU;
+
+    while (!InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) {
+        /* 1. Ensure ADSP + GLink are up (serialised with audio via CtrlLock) */
+        if (!Hw->AdspReady || !Hw->GlinkOpen) {
+            LockMutex(&Hw->CtrlLock);
+            BOOLEAN ok = EnsureAdspReadyLocked(Hw);
+            UnlockMutex(&Hw->CtrlLock);
+            if (!ok) {
+                bootRetries++;
+                LARGE_INTEGER retryWait;
+                retryWait.QuadPart = -(LONGLONG)((bootRetries < 5U) ? 3000LL : 10000LL) * 10000LL;
+                (void)KeWaitForSingleObject(&Hw->BattmgrStopEvent, Executive, KernelMode, FALSE, &retryWait);
+                continue;
+            }
+            bootRetries = 0U;
+        }
+
+        /* 2. Check PMIC_RTR_ADSP_APPS channel readiness */
+        if (!Hw->Glink.pmic_opened_local || !Hw->Glink.pmic_opened_remote) {
+            GlinkPollOnce(&Hw->Glink);
+            if (!Hw->Glink.pmic_opened_local || !Hw->Glink.pmic_opened_remote) {
+                LARGE_INTEGER w; w.QuadPart = -500LL * 10000LL;
+                (void)KeWaitForSingleObject(&Hw->BattmgrStopEvent, Executive, KernelMode, FALSE, &w);
+                continue;
+            }
+        }
+
+        /* 3. Handle fresh ADSP boot or recovery generation */
+        LONG curGen = InterlockedCompareExchange(&Hw->AdspGen, 0, 0);
+        BOOLEAN freshGen = (curGen != lastGen);
+        if (freshGen) {
+            lastGen = curGen;
+            bm_client_init(&cli, &ops);
+            int enRc = bm_enable_notifications(&cli);
+            QcomAudLogFmt("[BATTMGR] gen=%ld enable_notif rc=%d (pmic_rcid=%u ri=%u)\r\n",
+                          curGen, enRc, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt);
+            QcomAudLogFlush();
+
+            /* Immediate first telemetry poll so Windows leaves boot UNKNOWN state right away */
+            if (bm_poll_snapshot(&cli, &snap, 1) == 0) {
+                PublishBattSnapshot(Hw, &snap);
+                prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
+                prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
+                QcomAudLogFmt("[BATTMGR] INIT soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW auth=%u/%u pdv=%u fast=%u\r\n",
+                              snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
+                              snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
+                              (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
+                              snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
+                              snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode);
+                QcomAudLogFlush();
+            }
+
+            /* Authenticate both dual fuel gauges (FG1 + FG2) right after ADSP boot */
+            if (!InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) {
+                int a0 = 0, a1 = 0;
+                (void)bm_verify_fuel_gauges(&cli, &a0, &a1);
+                QcomAudLogFmt("[BATTMGR] startup FG auth: fg1=%d fg2=%d\r\n", a0, a1);
+                QcomAudLogFlush();
+            }
+
+            /* If already plugged into a charger at boot, run MiPPS 120W auth immediately */
+            if (snap.UsbOnline && !InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) {
+                int pdAuth = 0; uint32_t pmax = 0U;
+                (void)bm_run_mipps_auth(&cli, -1, &pdAuth, &pmax);
+                cli.mipps_attempted_for_attach = 1;
+                cli.last_usb_online = 1U;
+                if (bm_poll_snapshot(&cli, &snap, 1) == 0) {
+                    PublishBattSnapshot(Hw, &snap);
+                }
+            } else {
+                cli.last_usb_online = snap.UsbOnline;
+                cli.mipps_attempted_for_attach = 0;
+            }
+        }
+
+        /* 4. Handle QcomPower resync ping (boot-order independent) */
+        if (InterlockedExchange(&Hw->BattResyncReq, 0) != 0) {
+            WINSHENG_BATTMGR_SNAPSHOT cached;
+            BOOLEAN has = FALSE;
+            KIRQL irql;
+            KeAcquireSpinLock(&Hw->BattSnapLock, &irql);
+            has = Hw->HasBattSnap;
+            if (has) cached = Hw->LastBattSnap;
+            KeReleaseSpinLock(&Hw->BattSnapLock, irql);
+            if (has && Hw->BattmgrPubCb) {
+                ExNotifyCallback(Hw->BattmgrPubCb, &cached, NULL);
+            }
+        }
+
+        /* 5. Drain any queued ADSP async notifications */
+        {
+            uint8_t tmp[PMIC_RX_PKT_MAX];
+            while (GlinkRecvPmicData(&Hw->Glink, tmp, sizeof(tmp), 0U, &Hw->BattmgrStopEvent) > 0) {
+                if (Le32(tmp + 0) == PMIC_GLINK_OWNER_BATTMGR && Le32(tmp + 8) == BATTMGR_NOTIFICATION) {
+                    cli.notif_count++;
+                    cli.notif_pending = 1;
+                }
+            }
+        }
+
+        /* 6. Periodic or notification-driven poll */
+        int includeSlow = ((pollTicks % 12U) == 0U) ? 1 : 0;
+        cli.notif_pending = 0;
+        if (bm_poll_snapshot(&cli, &snap, includeSlow) == 0) {
+            PublishBattSnapshot(Hw, &snap);
+            pollTicks++;
+
+            /* Trigger MiPPS 120W auth on USB plug-in (0 -> 1) */
+            if (snap.UsbOnline && (!cli.last_usb_online || !cli.mipps_attempted_for_attach)) {
+                cli.last_usb_online = 1U;
+                cli.mipps_attempted_for_attach = 1;
+                QcomAudLogFmt("[MIPPS] USB attached (rtype=%u pdo2=0x%08x svid=0x%04x) -> starting MiPPS auth\r\n",
+                              snap.RealType, snap.Pdo2, snap.AdapterSvid);
+                QcomAudLogFlush();
+                int pdAuth = 0; uint32_t pmax = 0U;
+                (void)bm_run_mipps_auth(&cli, -1, &pdAuth, &pmax);
+                if (bm_poll_snapshot(&cli, &snap, 1) == 0) {
+                    PublishBattSnapshot(Hw, &snap);
+                }
+            } else if (!snap.UsbOnline && cli.last_usb_online) {
+                cli.last_usb_online = 0U;
+                cli.mipps_attempted_for_attach = 0;
+            }
+
+            BOOLEAN changed = (snap.Percent != prevPct || snap.UsbOnline != prevUsb ||
+                               snap.BattStatus != prevSt || snap.PdVerified != prevPdVer ||
+                               snap.FastchgMode != prevFast || snap.PowerMaxW != prevPmax);
+            if (changed || (pollTicks % 12U) == 0U) {
+                prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
+                prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
+                QcomAudLogFmt("[BATTMGR] soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW auth=%u/%u pdv=%u fast=%u\r\n",
+                              snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
+                              snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
+                              (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
+                              snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
+                              snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode);
+                QcomAudLogFlush();
+            }
+        }
+
+        if (InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) break;
+
+        /* 7. Sleep 5s while screen is ON, 30s while screen is OFF (wakes immediately on ADSP notif / QcomPower req) */
+        LONGLONG periodMs = InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) ? 30000LL : 5000LL;
+        LARGE_INTEGER waitTo;
+        waitTo.QuadPart = -periodMs * 10000LL;
+        PVOID waitObjs[3];
+        waitObjs[0] = &Hw->BattmgrStopEvent;
+        waitObjs[1] = &Hw->BattmgrWakeEvent;
+        waitObjs[2] = &Hw->PmicRxEvent;
+        (void)KeWaitForMultipleObjects(3U, waitObjs, WaitAny, Executive, KernelMode, FALSE, &waitTo, NULL);
+    }
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 /* ============================================================================
@@ -2649,7 +3291,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.1.2.0 starting ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.0.0 starting (AudioReach + Shared PMIC_RTR Battmgr + MiPPS) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -2657,12 +3299,26 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
 
     KeInitializeMutex(&hw->CtrlLock, 0U);
     KeInitializeMutex(&hw->I2cLock, 0U);
+    KeInitializeMutex(&hw->GlinkLock, 0U);
     KeInitializeSpinLock(&hw->EventLock);
     KeInitializeSpinLock(&hw->PosLock);
+    KeInitializeSpinLock(&hw->BattSnapLock);
     KeInitializeEvent(&hw->PumpWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&hw->PumpTickEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&hw->PumpStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&hw->PumpIdleEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&hw->PmicRxEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&hw->BattmgrWakeEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&hw->BattmgrStopEvent, NotificationEvent, FALSE);
+    {
+        LONGLONG q = KeQueryPerformanceCounter(NULL).QuadPart;
+        ULONGLONG it = KeQueryInterruptTime();
+        uint8_t seedIn[24];
+        RtlCopyMemory(seedIn + 0,  &q, 8U);
+        RtlCopyMemory(seedIn + 8,  &it, 8U);
+        RtlCopyMemory(seedIn + 16, &hw, 8U);
+        bm_sha256(seedIn, sizeof(seedIn), hw->DrbgState);
+    }
     hw->PumpTimer = ExAllocateTimer(QcomAudPumpTimerCb, &hw->PumpTickEvent, EX_TIMER_HIGH_RESOLUTION);
     if (hw->PumpTimer) {
         hw->PumpHighResTimer = TRUE;
@@ -2741,8 +3397,40 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         return st;
     }
 
-    /* Defer ADSP PIL + GLink boot to first QcomAudHwStartStream so PnP StartDevice stays < 5ms and boot-safe */
-    QcomAudLogFmt("[HW] QcomAudHwCreate ready (ADSP lazy-boot deferred to first stream)\r\n");
+    /* Register shared \\Callback\\WinShengBattmgr publisher + \\Callback\\WinShengBattmgrReq resync subscriber */
+    {
+        UNICODE_STRING uPub, uReq;
+        OBJECT_ATTRIBUTES oaPub, oaReq;
+        RtlInitUnicodeString(&uPub, WINSHENG_BATTMGR_CB_NAME);
+        InitializeObjectAttributes(&oaPub, &uPub, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&hw->BattmgrPubCb, &oaPub, TRUE, TRUE);
+
+        RtlInitUnicodeString(&uReq, WINSHENG_BATTMGR_REQ_CB_NAME);
+        InitializeObjectAttributes(&oaReq, &uReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&hw->BattmgrReqCb, &oaReq, TRUE, TRUE)) && hw->BattmgrReqCb) {
+            hw->BattmgrReqReg = ExRegisterCallback(hw->BattmgrReqCb, QcomAudBattmgrReqCb, hw);
+        }
+        (void)PoRegisterPowerSettingCallback(NULL, &kQcomAudGuidConsoleDisplayState,
+                                             QcomAudDispPowerCb, hw, &hw->DispPowerReg);
+    }
+
+    /* Launch background ADSP + PMIC_RTR_ADSP_APPS Battmgr + MiPPS worker thread (boots ADSP 3s post-PnP) */
+    {
+        HANDLE hBm = NULL;
+        NTSTATUS bst = PsCreateSystemThread(&hBm, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                            QcomAudBattmgrThreadProc, hw);
+        if (NT_SUCCESS(bst)) {
+            if (!NT_SUCCESS(ObReferenceObjectByHandle(hBm, THREAD_ALL_ACCESS, *PsThreadType, KernelMode,
+                                                      (PVOID *)&hw->BattmgrThreadObj, NULL))) {
+                hw->BattmgrThreadObj = NULL;
+            }
+            ZwClose(hBm);
+        } else {
+            QcomAudLogFmt("[HW] BattmgrThread create failed st=0x%08x\r\n", bst);
+        }
+    }
+
+    QcomAudLogFmt("[HW] QcomAudHwCreate ready (ADSP+Battmgr+MiPPS bg-boot in 3s)\r\n");
     QcomAudLogFlush();
     *OutHw = hw;
     return STATUS_SUCCESS;
@@ -2753,6 +3441,32 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     QcomAudLogFmt("[HW] QcomAudHwDestroy begin\r\n");
 
     QcomAudHwStopStream(Hw, TRUE);
+
+    if (Hw->DispPowerReg) {
+        (void)PoUnregisterPowerSettingCallback(Hw->DispPowerReg);
+        Hw->DispPowerReg = NULL;
+    }
+    if (Hw->BattmgrReqReg) {
+        ExUnregisterCallback(Hw->BattmgrReqReg);
+        Hw->BattmgrReqReg = NULL;
+    }
+    if (Hw->BattmgrThreadObj) {
+        InterlockedExchange(&Hw->BattmgrTerminate, 1);
+        KeSetEvent(&Hw->BattmgrStopEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&Hw->PmicRxEvent, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(Hw->BattmgrThreadObj, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Hw->BattmgrThreadObj);
+        Hw->BattmgrThreadObj = NULL;
+    }
+    if (Hw->BattmgrReqCb) {
+        ObDereferenceObject(Hw->BattmgrReqCb);
+        Hw->BattmgrReqCb = NULL;
+    }
+    if (Hw->BattmgrPubCb) {
+        ObDereferenceObject(Hw->BattmgrPubCb);
+        Hw->BattmgrPubCb = NULL;
+    }
 
     if (Hw->PumpThreadObj) {
         InterlockedExchange(&Hw->PumpTerminate, 1);
