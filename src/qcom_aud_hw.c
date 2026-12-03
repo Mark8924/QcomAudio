@@ -28,6 +28,7 @@ typedef INT32   int32_t;
 #include "qcom_lpass_proto.h"
 #include "cirrus_fw.h"
 #include "qcom_battmgr_mipps.h"
+#include "qcom_qrtr_servloc.h"
 
 extern VOID  QcomSmcCall(ULONGLONG Regs[8]);
 extern ULONG QcomMmioRd32(const volatile VOID *Addr);
@@ -509,6 +510,10 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 #define MAX_PMIC_REMOTE_INTENTS  32U
 #define PMIC_RX_Q_CAP            16U
 #define PMIC_RX_PKT_MAX          256U
+#define MAX_IPCRTR_LOCAL_INTENTS  8U
+#define MAX_IPCRTR_REMOTE_INTENTS 16U
+#define IPCRTR_RX_Q_CAP          16U
+#define IPCRTR_RX_PKT_MAX        1200U
 
 /* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
 static const GUID kQcomAudGuidConsoleDisplayState = {
@@ -519,6 +524,7 @@ static const GUID kQcomAudGuidConsoleDisplayState = {
 typedef struct _GLINK_CTX {
     PKMUTEX           lock;
     PKEVENT           pmic_rx_ev;
+    PKEVENT           batt_wake_ev;
     BOOLEAN           active;
 
     volatile uint8_t  *smem;
@@ -548,7 +554,8 @@ typedef struct _GLINK_CTX {
     uint32_t liid_off[MAX_GLINK_INTENTS];
     uint32_t liid_cnt;
 
-    /* Logical channel 2: PMIC_RTR_ADSP_APPS (mainline qcom-battmgr + MiPPS) */
+    /* Logical channel 2: PMIC_RTR_ADSP_APPS (mainline qcom-battmgr + MiPPS, passive-open) */
+    BOOLEAN  pmic_open_sent;
     BOOLEAN  pmic_opened_local;
     BOOLEAN  pmic_opened_remote;
     BOOLEAN  pmic_close_acked;
@@ -568,6 +575,28 @@ typedef struct _GLINK_CTX {
     uint32_t pmic_rx_len[PMIC_RX_Q_CAP];
     uint32_t pmic_rx_head;
     uint32_t pmic_rx_tail;
+
+    /* Logical channel 3: IPCRTR (QRTR v1 + QMI Service Locator 0x40 / pd-mapper for ADSP PDs) */
+    BOOLEAN  ipcrtr_open_sent;
+    BOOLEAN  ipcrtr_opened_local;
+    BOOLEAN  ipcrtr_opened_remote;
+    BOOLEAN  ipcrtr_close_acked;
+    uint16_t ipcrtr_lcid;
+    uint16_t ipcrtr_rcid;
+
+    uint32_t ipcrtr_riid_id[MAX_IPCRTR_REMOTE_INTENTS];
+    uint32_t ipcrtr_riid_sz[MAX_IPCRTR_REMOTE_INTENTS];
+    BOOLEAN  ipcrtr_riid_used[MAX_IPCRTR_REMOTE_INTENTS];
+    uint32_t ipcrtr_riid_cnt;
+
+    uint8_t  ipcrtr_liid_buf[MAX_IPCRTR_LOCAL_INTENTS][IPCRTR_RX_PKT_MAX];
+    uint32_t ipcrtr_liid_off[MAX_IPCRTR_LOCAL_INTENTS];
+    uint32_t ipcrtr_liid_cnt;
+
+    uint8_t  ipcrtr_rx_q[IPCRTR_RX_Q_CAP][IPCRTR_RX_PKT_MAX];
+    uint32_t ipcrtr_rx_len[IPCRTR_RX_Q_CAP];
+    uint32_t ipcrtr_rx_head;
+    uint32_t ipcrtr_rx_tail;
 
     BOOLEAN  awaiting_rsp;
     uint32_t expected_token;
@@ -684,6 +713,8 @@ struct _QCOM_AUD_HW {
     BOOLEAN             HasBattSnap;
     uint8_t             DrbgState[32];
     uint64_t            DrbgCounter;
+    QAUD_QRTR           Qrtr;
+    uint8_t             QrtrScratch[IPCRTR_RX_PKT_MAX];
 };
 
 /* ============================================================================
@@ -1352,6 +1383,20 @@ static uint32_t GlinkAdvertiseIntents(GLINK_CTX *g, uint32_t cnt) {
     return added;
 }
 
+static BOOLEAN GlinkSendOpenLocked(GLINK_CTX *g, uint16_t lcid, const char *name) {
+    uint8_t pkt[48];
+    uint32_t nlen = (uint32_t)strlen(name) + 1U;
+    uint32_t tot  = (8U + nlen + 7U) & ~7U;
+    if (nlen > 36U || tot > sizeof(pkt)) return FALSE;
+    RtlZeroMemory(pkt, tot);
+    uint16_t cmd = GLINK_CMD_OPEN;
+    RtlCopyMemory(pkt + 0, &cmd, 2);
+    RtlCopyMemory(pkt + 2, &lcid, 2);
+    RtlCopyMemory(pkt + 4, &nlen, 4);
+    RtlCopyMemory(pkt + 8, name, nlen);
+    return GlinkTxWriteRaw(g, pkt, tot, NULL, 0U);
+}
+
 static uint32_t GlinkAdvertisePmicIntents(GLINK_CTX *g, uint32_t cnt) {
     uint32_t added = 0U;
     for (uint32_t i = 0; i < cnt && g->pmic_liid_cnt < MAX_PMIC_LOCAL_INTENTS; i++) {
@@ -1375,6 +1420,29 @@ static uint32_t GlinkAdvertisePmicIntents(GLINK_CTX *g, uint32_t cnt) {
     return added;
 }
 
+static uint32_t GlinkAdvertiseIpcrtrIntents(GLINK_CTX *g, uint32_t cnt) {
+    uint32_t added = 0U;
+    for (uint32_t i = 0; i < cnt && g->ipcrtr_liid_cnt < MAX_IPCRTR_LOCAL_INTENTS; i++) {
+        uint32_t idx = g->ipcrtr_liid_cnt++;
+        g->ipcrtr_liid_off[idx] = 0U;
+        uint8_t pkt[16];
+        uint16_t cmd = GLINK_CMD_INTENT;
+        uint32_t c1 = 1U, sz = IPCRTR_RX_PKT_MAX, id = idx + 1U;
+        RtlCopyMemory(pkt + 0,  &cmd, 2);
+        RtlCopyMemory(pkt + 2,  &g->ipcrtr_lcid, 2);
+        RtlCopyMemory(pkt + 4,  &c1, 4);
+        RtlCopyMemory(pkt + 8,  &sz, 4);
+        RtlCopyMemory(pkt + 12, &id, 4);
+        if (GlinkTxWriteRaw(g, pkt, 16U, NULL, 0U)) {
+            added++;
+        } else {
+            g->ipcrtr_liid_cnt--;
+            break;
+        }
+    }
+    return added;
+}
+
 static VOID OnPmicPacketLocked(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
     if (!buf || len == 0U || len > PMIC_RX_PKT_MAX) return;
     uint32_t nextTail = (g->pmic_rx_tail + 1U) % PMIC_RX_Q_CAP;
@@ -1386,6 +1454,20 @@ static VOID OnPmicPacketLocked(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
     g->pmic_rx_tail = nextTail;
     if (g->pmic_rx_ev) {
         KeSetEvent(g->pmic_rx_ev, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static VOID OnIpcrtrPacketLocked(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
+    if (!buf || len == 0U || len > IPCRTR_RX_PKT_MAX) return;
+    uint32_t nextTail = (g->ipcrtr_rx_tail + 1U) % IPCRTR_RX_Q_CAP;
+    if (nextTail == g->ipcrtr_rx_head) {
+        g->ipcrtr_rx_head = (g->ipcrtr_rx_head + 1U) % IPCRTR_RX_Q_CAP;
+    }
+    RtlCopyMemory(g->ipcrtr_rx_q[g->ipcrtr_rx_tail], buf, len);
+    g->ipcrtr_rx_len[g->ipcrtr_rx_tail] = len;
+    g->ipcrtr_rx_tail = nextTail;
+    if (g->batt_wake_ev) {
+        KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
     }
 }
 
@@ -1469,12 +1551,15 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             GlinkRxAdv(g, 8U);
             g->ver_acked = TRUE;
         } else if (cmd == GLINK_CMD_OPEN) {
-            if (avail < 8U + p2) break;
-            char cname[64]; uint32_t cn = (p2 < 63U) ? p2 : 63U;
+            uint32_t nlen = p2 & 0xFFFFU;
+            if (nlen == 0U || nlen > g->rx_len) { GlinkRxAdv(g, 8U); break; }
+            if (avail < 8U + nlen) break;
+            char cname[64]; uint32_t cn = (nlen < 63U) ? nlen : 63U;
             if (cn > 0U) GlinkRxPeek(g, cname, 8U, cn);
             cname[cn] = 0;
-            GlinkRxAdv(g, 8U + p2);
+            GlinkRxAdv(g, 8U + nlen);
             GlinkSendMsg8(g, GLINK_CMD_OPEN_ACK, p1, 0U);
+            QcomAudLogFmt("[GLINK] remote OPEN rcid=%u name='%s'\r\n", p1, cname);
             if (strcmp(cname, "adsp_apps") == 0) {
                 g->rcid = p1;
                 g->ch_opened_remote = TRUE;
@@ -1484,9 +1569,28 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             } else if (strcmp(cname, "PMIC_RTR_ADSP_APPS") == 0) {
                 g->pmic_rcid = p1;
                 g->pmic_opened_remote = TRUE;
+                if (g->ver_acked && !g->pmic_open_sent) {
+                    if (GlinkSendOpenLocked(g, g->pmic_lcid, "PMIC_RTR_ADSP_APPS")) {
+                        g->pmic_open_sent = TRUE;
+                    }
+                }
                 if (g->pmic_opened_local && g->pmic_liid_cnt == 0U) {
                     (void)GlinkAdvertisePmicIntents(g, 16U);
                 }
+                if (g->pmic_rx_ev)   KeSetEvent(g->pmic_rx_ev, IO_NO_INCREMENT, FALSE);
+                if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
+            } else if (strcmp(cname, "IPCRTR") == 0) {
+                g->ipcrtr_rcid = p1;
+                g->ipcrtr_opened_remote = TRUE;
+                if (g->ver_acked && !g->ipcrtr_open_sent) {
+                    if (GlinkSendOpenLocked(g, g->ipcrtr_lcid, "IPCRTR")) {
+                        g->ipcrtr_open_sent = TRUE;
+                    }
+                }
+                if (g->ipcrtr_opened_local && g->ipcrtr_liid_cnt == 0U) {
+                    (void)GlinkAdvertiseIpcrtrIntents(g, 8U);
+                }
+                if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
             }
         } else if (cmd == GLINK_CMD_OPEN_ACK) {
             GlinkRxAdv(g, 8U);
@@ -1500,6 +1604,13 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                 if (g->pmic_opened_remote && g->pmic_liid_cnt == 0U) {
                     (void)GlinkAdvertisePmicIntents(g, 16U);
                 }
+                if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
+            } else if (p1 == g->ipcrtr_lcid) {
+                g->ipcrtr_opened_local = TRUE;
+                if (g->ipcrtr_opened_remote && g->ipcrtr_liid_cnt == 0U) {
+                    (void)GlinkAdvertiseIpcrtrIntents(g, 8U);
+                }
+                if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
             }
         } else if (cmd == GLINK_CMD_INTENT) {
             if (avail < 8U + p2 * 8U) break;
@@ -1512,6 +1623,9 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                 } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
                     GlinkStoreRemoteIntent(g->pmic_riid_id, g->pmic_riid_sz, g->pmic_riid_used, &g->pmic_riid_cnt,
                                            MAX_PMIC_REMOTE_INTENTS, iid, isz);
+                } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
+                    GlinkStoreRemoteIntent(g->ipcrtr_riid_id, g->ipcrtr_riid_sz, g->ipcrtr_riid_used, &g->ipcrtr_riid_cnt,
+                                           MAX_IPCRTR_REMOTE_INTENTS, iid, isz);
                 }
             }
             GlinkRxAdv(g, 8U + p2 * 8U);
@@ -1523,6 +1637,9 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
                 uint32_t added = GlinkAdvertisePmicIntents(g, 1U);
                 GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->pmic_lcid, (added > 0U) ? 1U : 0U);
+            } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
+                uint32_t added = GlinkAdvertiseIpcrtrIntents(g, 1U);
+                GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->ipcrtr_lcid, (added > 0U) ? 1U : 0U);
             }
         } else if (cmd == GLINK_CMD_RX_DONE_W_REUSE) {
             GlinkRxAdv(g, 8U);
@@ -1533,6 +1650,10 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
                 for (uint32_t i = 0; i < g->pmic_riid_cnt; i++) {
                     if (g->pmic_riid_id[i] == p2) g->pmic_riid_used[i] = FALSE;
+                }
+            } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
+                for (uint32_t i = 0; i < g->ipcrtr_riid_cnt; i++) {
+                    if (g->ipcrtr_riid_id[i] == p2) g->ipcrtr_riid_used[i] = FALSE;
                 }
             }
         } else if (cmd == GLINK_CMD_RX_DONE) {
@@ -1551,6 +1672,13 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                         g->pmic_riid_used[i] = TRUE;
                     }
                 }
+            } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
+                for (uint32_t i = 0; i < g->ipcrtr_riid_cnt; i++) {
+                    if (g->ipcrtr_riid_id[i] == p2) {
+                        g->ipcrtr_riid_sz[i] = 0U;
+                        g->ipcrtr_riid_used[i] = TRUE;
+                    }
+                }
             }
         } else if (cmd == GLINK_CMD_RX_INTENT_REQ_ACK || cmd == GLINK_CMD_SIGNALS) {
             GlinkRxAdv(g, 8U);
@@ -1560,12 +1688,28 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
         } else if (cmd == GLINK_CMD_CLOSE) {
             GlinkRxAdv(g, 8U);
             GlinkSendMsg8(g, GLINK_CMD_CLOSE_ACK, p1, 0U);
-            if (g->ch_opened_remote && p1 == g->rcid) g->ch_opened_remote = FALSE;
-            else if (g->pmic_opened_remote && p1 == g->pmic_rcid) g->pmic_opened_remote = FALSE;
+            if (g->ch_opened_remote && p1 == g->rcid) {
+                g->ch_opened_remote = FALSE;
+            } else if (g->pmic_opened_remote && p1 == g->pmic_rcid) {
+                if (g->pmic_opened_local) GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->pmic_lcid, 0U);
+                g->pmic_opened_remote = FALSE;
+                g->pmic_opened_local  = FALSE;
+                g->pmic_open_sent     = FALSE;
+                g->pmic_liid_cnt      = 0U;
+                g->pmic_riid_cnt      = 0U;
+            } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
+                if (g->ipcrtr_opened_local) GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->ipcrtr_lcid, 0U);
+                g->ipcrtr_opened_remote = FALSE;
+                g->ipcrtr_opened_local  = FALSE;
+                g->ipcrtr_open_sent     = FALSE;
+                g->ipcrtr_liid_cnt      = 0U;
+                g->ipcrtr_riid_cnt      = 0U;
+            }
         } else if (cmd == GLINK_CMD_CLOSE_ACK) {
             GlinkRxAdv(g, 8U);
             if (p1 == g->lcid) { g->close_acked = TRUE; g->ch_opened_local = FALSE; }
             else if (p1 == g->pmic_lcid) { g->pmic_close_acked = TRUE; g->pmic_opened_local = FALSE; }
+            else if (p1 == g->ipcrtr_lcid) { g->ipcrtr_close_acked = TRUE; g->ipcrtr_opened_local = FALSE; }
         } else if (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) {
             if (avail < 16U) break;
             uint8_t h16[16]; GlinkRxPeek(g, h16, 0U, 16U);
@@ -1608,6 +1752,24 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                         GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->pmic_lcid, liid);
                     }
                 }
+            } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
+                uint32_t idx = (liid >= 1U && liid <= g->ipcrtr_liid_cnt) ? (liid - 1U) : 0xFFFFFFFFU;
+                if (idx != 0xFFFFFFFFU && csz <= sizeof(g->ipcrtr_liid_buf[idx]) - g->ipcrtr_liid_off[idx]) {
+                    GlinkRxPeek(g, g->ipcrtr_liid_buf[idx] + g->ipcrtr_liid_off[idx], 16U, csz);
+                    g->ipcrtr_liid_off[idx] += csz;
+                    GlinkRxAdv(g, 16U + csz);
+                    if (lsz == 0U) {
+                        OnIpcrtrPacketLocked(g, g->ipcrtr_liid_buf[idx], g->ipcrtr_liid_off[idx]);
+                        g->ipcrtr_liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->ipcrtr_lcid, liid);
+                    }
+                } else {
+                    GlinkRxAdv(g, 16U + csz);
+                    if (idx != 0xFFFFFFFFU && lsz == 0U) {
+                        g->ipcrtr_liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->ipcrtr_lcid, liid);
+                    }
+                }
             } else {
                 GlinkRxAdv(g, 16U + csz);
             }
@@ -1623,13 +1785,15 @@ static VOID GlinkPollOnce(GLINK_CTX *g) {
     GlinkLockRelease(g);
 }
 
-static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv) {
+static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv, PKEVENT battWakeEv) {
     if (lock) KeWaitForSingleObject(lock, Executive, KernelMode, FALSE, NULL);
     RtlZeroMemory(g, sizeof(*g));
-    g->lock       = lock;
-    g->pmic_rx_ev = pmicRxEv;
-    g->lcid       = 1U;
-    g->pmic_lcid  = 2U;
+    g->lock         = lock;
+    g->pmic_rx_ev   = pmicRxEv;
+    g->batt_wake_ev = battWakeEv;
+    g->lcid         = 1U;
+    g->pmic_lcid    = 2U;
+    g->ipcrtr_lcid  = 3U;
     g->smem = MapIo(PA_SMEM_BASE, SZ_SMEM);
     g->ipcc = MapIo(PA_IPCC_BASE, SZ_IPCC);
     if (!g->smem || !g->ipcc) {
@@ -1660,59 +1824,48 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv) {
     for (ULONG w = 0; w < 100U && !g->ver_acked; w++) { GlinkPollOnce(g); SleepMs(5U); }
     if (!g->ver_acked) return FALSE;
 
-    /* Open channel 1: "adsp_apps" (AudioReach GPRv2 / PRM) */
-    {
-        uint8_t opkt[24]; RtlZeroMemory(opkt, sizeof(opkt));
-        uint16_t cmd = GLINK_CMD_OPEN; uint32_t nlen = 10U;
-        RtlCopyMemory(opkt + 0, &cmd, 2);
-        RtlCopyMemory(opkt + 2, &g->lcid, 2);
-        RtlCopyMemory(opkt + 4, &nlen, 4);
-        RtlCopyMemory(opkt + 8, "adsp_apps", 10);
-        GlinkLockAcquire(g);
-        (void)GlinkTxWriteRaw(g, opkt, 24U, NULL, 0U);
-        GlinkLockRelease(g);
+    /* Actively open channel 1 ("adsp_apps") for AudioReach GPRv2 / PRM.
+     * Channels 2 ("PMIC_RTR_ADSP_APPS") and 3 ("IPCRTR") use mainline passive-open:
+     * respond with local OPEN only AFTER ADSP announces the remote channel, and NEVER
+     * send GLINK_CMD_SIGNALS on them (sending SIGNALS on a half-open channel stalls ADSP). */
+    GlinkLockAcquire(g);
+    (void)GlinkSendOpenLocked(g, g->lcid, "adsp_apps");
+    if (g->ipcrtr_opened_remote && !g->ipcrtr_open_sent) {
+        if (GlinkSendOpenLocked(g, g->ipcrtr_lcid, "IPCRTR")) g->ipcrtr_open_sent = TRUE;
     }
-
-    /* Open channel 2: "PMIC_RTR_ADSP_APPS" (mainline qcom-battmgr + Xiaomi MiPPS) */
-    {
-        uint8_t ppkt[32]; RtlZeroMemory(ppkt, sizeof(ppkt));
-        uint16_t cmd = GLINK_CMD_OPEN; uint32_t nlen = 19U;
-        RtlCopyMemory(ppkt + 0, &cmd, 2);
-        RtlCopyMemory(ppkt + 2, &g->pmic_lcid, 2);
-        RtlCopyMemory(ppkt + 4, &nlen, 4);
-        RtlCopyMemory(ppkt + 8, "PMIC_RTR_ADSP_APPS", 19);
-        GlinkLockAcquire(g);
-        (void)GlinkTxWriteRaw(g, ppkt, 32U, NULL, 0U);
-        GlinkLockRelease(g);
+    if (g->pmic_opened_remote && !g->pmic_open_sent) {
+        if (GlinkSendOpenLocked(g, g->pmic_lcid, "PMIC_RTR_ADSP_APPS")) g->pmic_open_sent = TRUE;
     }
+    GlinkLockRelease(g);
 
     for (ULONG w = 0; w < 160U; w++) {
         GlinkPollOnce(g);
-        BOOLEAN audOk  = (g->ch_opened_local && g->ch_opened_remote && g->riid_cnt >= 4U);
-        BOOLEAN pmicOk = (g->pmic_opened_local && g->pmic_opened_remote && g->pmic_riid_cnt >= 1U);
-        if (audOk && (pmicOk || w >= 120U)) break;
+        if (g->ch_opened_local && g->ch_opened_remote && g->riid_cnt >= 4U) break;
         SleepMs(5U);
     }
 
     GlinkLockAcquire(g);
-    if (g->ch_opened_local) {
+    if (g->ch_opened_local && g->ch_opened_remote) {
         GlinkSendMsg8(g, GLINK_CMD_SIGNALS, g->lcid, NATIVE_DTR_SIG | NATIVE_CTS_SIG);
-    }
-    if (g->pmic_opened_local) {
-        GlinkSendMsg8(g, GLINK_CMD_SIGNALS, g->pmic_lcid, NATIVE_DTR_SIG | NATIVE_CTS_SIG);
     }
     GlinkLockRelease(g);
 
-    QcomAudLogFmt("[GLINK] open(adsp_apps)=%d/%d rcid=%u ri=%u | open(PMIC_RTR)=%d/%d rcid=%u ri=%u li=%u\r\n",
+    QcomAudLogFmt("[GLINK] open(adsp_apps)=%d/%d rcid=%u ri=%u | open(PMIC_RTR)=%d/%d rcid=%u ri=%u | open(IPCRTR)=%d/%d rcid=%u ri=%u\r\n",
                   g->ch_opened_local ? 1 : 0, g->ch_opened_remote ? 1 : 0, g->rcid, g->riid_cnt,
-                  g->pmic_opened_local ? 1 : 0, g->pmic_opened_remote ? 1 : 0, g->pmic_rcid, g->pmic_riid_cnt, g->pmic_liid_cnt);
+                  g->pmic_opened_local ? 1 : 0, g->pmic_opened_remote ? 1 : 0, g->pmic_rcid, g->pmic_riid_cnt,
+                  g->ipcrtr_opened_local ? 1 : 0, g->ipcrtr_opened_remote ? 1 : 0, g->ipcrtr_rcid, g->ipcrtr_riid_cnt);
     return (g->ch_opened_local && g->ch_opened_remote && g->riid_cnt > 0U);
 }
 
 static VOID GlinkClose(GLINK_CTX *g) {
-    BOOLEAN doCloseAud = FALSE, doClosePmic = FALSE;
+    BOOLEAN doCloseAud = FALSE, doClosePmic = FALSE, doCloseIpc = FALSE;
     GlinkLockAcquire(g);
     if (g->active && g->smem && g->ipcc) {
+        if (g->ipcrtr_opened_local) {
+            g->ipcrtr_close_acked = FALSE;
+            GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->ipcrtr_lcid, 0U);
+            doCloseIpc = TRUE;
+        }
         if (g->pmic_opened_local) {
             g->pmic_close_acked = FALSE;
             GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->pmic_lcid, 0U);
@@ -1726,11 +1879,12 @@ static VOID GlinkClose(GLINK_CTX *g) {
     }
     GlinkLockRelease(g);
 
-    if (doCloseAud || doClosePmic) {
+    if (doCloseAud || doClosePmic || doCloseIpc) {
         for (ULONG w = 0; w < 60U; w++) {
             BOOLEAN doneAud  = (!doCloseAud  || (g->close_acked && !g->ch_opened_remote));
             BOOLEAN donePmic = (!doClosePmic || (g->pmic_close_acked && !g->pmic_opened_remote));
-            if (doneAud && donePmic) break;
+            BOOLEAN doneIpc  = (!doCloseIpc  || (g->ipcrtr_close_acked && !g->ipcrtr_opened_remote));
+            if (doneAud && donePmic && doneIpc) break;
             GlinkPollOnce(g);
             SleepMs(5U);
         }
@@ -1746,14 +1900,81 @@ static VOID GlinkClose(GLINK_CTX *g) {
 static VOID GlinkCloseFast(GLINK_CTX *g) {
     PKMUTEX lock = g->lock;
     PKEVENT rxEv = g->pmic_rx_ev;
+    PKEVENT wkEv = g->batt_wake_ev;
     if (lock) KeWaitForSingleObject(lock, Executive, KernelMode, FALSE, NULL);
     g->active = FALSE;
     UnmapIo(&g->ipcc, SZ_IPCC);
     UnmapIo(&g->smem, SZ_SMEM);
     RtlZeroMemory(g, sizeof(*g));
-    g->lock       = lock;
-    g->pmic_rx_ev = rxEv;
+    g->lock         = lock;
+    g->pmic_rx_ev   = rxEv;
+    g->batt_wake_ev = wkEv;
     if (lock) KeReleaseMutex(lock, FALSE);
+}
+
+static BOOLEAN GlinkSendIpcrtrData(GLINK_CTX *g, const void *buf, uint32_t len) {
+    for (ULONG retry = 0; retry < 3U; retry++) {
+        GlinkLockAcquire(g);
+        if (!g->active || !g->ipcrtr_opened_local || !g->ipcrtr_opened_remote) {
+            GlinkLockRelease(g);
+            return FALSE;
+        }
+        GlinkPollOnceLocked(g);
+        uint32_t sel = 0xFFFFFFFFU, bestSz = 0xFFFFFFFFU;
+        for (uint32_t i = 0; i < g->ipcrtr_riid_cnt; i++) {
+            if (!g->ipcrtr_riid_used[i] && g->ipcrtr_riid_sz[i] >= len && g->ipcrtr_riid_sz[i] < bestSz) {
+                bestSz = g->ipcrtr_riid_sz[i]; sel = i;
+            }
+        }
+        if (sel != 0xFFFFFFFFU) {
+            g->ipcrtr_riid_used[sel] = TRUE;
+            uint8_t hdr16[16];
+            uint16_t cmd = GLINK_CMD_TX_DATA;
+            uint32_t left = 0U;
+            RtlCopyMemory(hdr16 + 0,  &cmd, 2);
+            RtlCopyMemory(hdr16 + 2,  &g->ipcrtr_lcid, 2);
+            RtlCopyMemory(hdr16 + 4,  &g->ipcrtr_riid_id[sel], 4);
+            RtlCopyMemory(hdr16 + 8,  &len, 4);
+            RtlCopyMemory(hdr16 + 12, &left, 4);
+            BOOLEAN ok = GlinkTxWriteRaw(g, hdr16, 16U, buf, len);
+            if (!ok) g->ipcrtr_riid_used[sel] = FALSE;
+            GlinkLockRelease(g);
+            return ok;
+        }
+        GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ, g->ipcrtr_lcid, len);
+        GlinkLockRelease(g);
+        for (ULONG w = 0; w < 20U; w++) {
+            GlinkPollOnce(g);
+            GlinkLockAcquire(g);
+            BOOLEAN found = FALSE;
+            for (uint32_t i = 0; i < g->ipcrtr_riid_cnt; i++) {
+                if (!g->ipcrtr_riid_used[i] && g->ipcrtr_riid_sz[i] >= len) { found = TRUE; break; }
+            }
+            GlinkLockRelease(g);
+            if (found) break;
+            SleepMs(5U);
+        }
+    }
+    return FALSE;
+}
+
+static int GlinkPopIpcrtrPacket(GLINK_CTX *g, uint8_t *outBuf, uint32_t cap) {
+    GlinkLockAcquire(g);
+    if (!g->active) {
+        GlinkLockRelease(g);
+        return -1;
+    }
+    GlinkPollOnceLocked(g);
+    if (g->ipcrtr_rx_head != g->ipcrtr_rx_tail) {
+        uint32_t len = g->ipcrtr_rx_len[g->ipcrtr_rx_head];
+        if (len > cap) len = cap;
+        RtlCopyMemory(outBuf, g->ipcrtr_rx_q[g->ipcrtr_rx_head], len);
+        g->ipcrtr_rx_head = (g->ipcrtr_rx_head + 1U) % IPCRTR_RX_Q_CAP;
+        GlinkLockRelease(g);
+        return (int)len;
+    }
+    GlinkLockRelease(g);
+    return 0;
 }
 
 static BOOLEAN GlinkSendData(GLINK_CTX *g, const void *buf, uint32_t len) {
@@ -2854,7 +3075,7 @@ static BOOLEAN EnsureAdspReadyLocked(QCOM_AUD_HW *Hw) {
         QcomAudLogFlush();
         return FALSE;
     }
-    if (!GlinkInitAndOpen(&Hw->Glink, &Hw->GlinkLock, &Hw->PmicRxEvent)) {
+    if (!GlinkInitAndOpen(&Hw->Glink, &Hw->GlinkLock, &Hw->PmicRxEvent, &Hw->BattmgrWakeEvent)) {
         QcomAudLogFmt("[HW] GlinkInitAndOpen failed\r\n");
         GlinkClose(&Hw->Glink);
         QcomAudLogFlush();
@@ -2883,17 +3104,42 @@ static BOOLEAN EnsureAdspReadyLocked(QCOM_AUD_HW *Hw) {
     Hw->AdspReady = TRUE;
     InterlockedIncrement(&Hw->AdspGen);
     KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
-    QcomAudLogFmt("[HW] ADSP + GLink + SPF READY (gen=%ld pmic=%d/%d)!\r\n",
+    QcomAudLogFmt("[HW] ADSP + GLink + SPF READY (gen=%ld pmic=%d/%d ipcrtr=%d/%d)!\r\n",
                   InterlockedCompareExchange(&Hw->AdspGen, 0, 0),
                   Hw->Glink.pmic_opened_local ? 1 : 0,
-                  Hw->Glink.pmic_opened_remote ? 1 : 0);
+                  Hw->Glink.pmic_opened_remote ? 1 : 0,
+                  Hw->Glink.ipcrtr_opened_local ? 1 : 0,
+                  Hw->Glink.ipcrtr_opened_remote ? 1 : 0);
     QcomAudLogFlush();
     return TRUE;
 }
 
 /* ============================================================================
- * Shared ADSP PMIC_RTR_ADSP_APPS Battmgr + MiPPS 120W Worker & IPC Bridge
+ * Shared ADSP IPCRTR (QRTR + pd-mapper 0x40) & PMIC_RTR_ADSP_APPS Battmgr+MiPPS
  * ========================================================================== */
+static int QrtrIoSend(void *ctx, const uint8_t *pkt, uint32_t len) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    return GlinkSendIpcrtrData(&Hw->Glink, pkt, len) ? 0 : -1;
+}
+
+static VOID ServiceIpcrtr(QCOM_AUD_HW *Hw) {
+    if (!Hw || !Hw->Glink.active) return;
+    if (Hw->Glink.ipcrtr_opened_local && Hw->Glink.ipcrtr_opened_remote && Hw->Glink.ipcrtr_riid_cnt > 0U) {
+        if (!Hw->Qrtr.hello_sent) {
+            qaud_qrtr_start(&Hw->Qrtr);
+            QcomAudLogFmt("[QRTR] IPCRTR up (rcid=%u ri=%u li=%u), HELLO sent=%u\r\n",
+                          Hw->Glink.ipcrtr_rcid, Hw->Glink.ipcrtr_riid_cnt,
+                          Hw->Glink.ipcrtr_liid_cnt, Hw->Qrtr.hello_sent);
+            QcomAudLogFlush();
+        }
+    }
+    for (ULONG n = 0; n < 32U; n++) {
+        int len = GlinkPopIpcrtrPacket(&Hw->Glink, Hw->QrtrScratch, sizeof(Hw->QrtrScratch));
+        if (len <= 0) break;
+        (void)qaud_qrtr_receive(&Hw->Qrtr, Hw->QrtrScratch, (uint32_t)len);
+    }
+}
+
 static int BmIoSend(void *ctx, const uint8_t *buf, uint32_t len) {
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
     return GlinkSendPmicData(&Hw->Glink, buf, len) ? 0 : -1;
@@ -3024,7 +3270,9 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
     WINSHENG_BATTMGR_SNAPSHOT snap;
     RtlZeroMemory(&snap, sizeof(snap));
     LONG lastGen = -1;
+    LONG qrtrGen = -1;
     ULONG bootRetries = 0U;
+    ULONG pmicWaitTicks = 0U;
     ULONG pollTicks = 0U;
     uint32_t prevPct = 0xFFFFFFFFU, prevUsb = 0xFFFFFFFFU, prevSt = 0xFFFFFFFFU;
     uint32_t prevPdVer = 0xFFFFFFFFU, prevFast = 0xFFFFFFFFU, prevPmax = 0xFFFFFFFFU;
@@ -3045,18 +3293,50 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             bootRetries = 0U;
         }
 
-        /* 2. Check PMIC_RTR_ADSP_APPS channel readiness */
-        if (!Hw->Glink.pmic_opened_local || !Hw->Glink.pmic_opened_remote) {
-            GlinkPollOnce(&Hw->Glink);
-            if (!Hw->Glink.pmic_opened_local || !Hw->Glink.pmic_opened_remote) {
-                LARGE_INTEGER w; w.QuadPart = -500LL * 10000LL;
-                (void)KeWaitForSingleObject(&Hw->BattmgrStopEvent, Executive, KernelMode, FALSE, &w);
-                continue;
+        /* 1b. Service IPCRTR QRTR + pd-mapper (0x40) immediately on each ADSP generation
+         *     so root_pd / audio_pd / charger_pd / sensor_pd get SERVLOC replies right away */
+        LONG curGen = InterlockedCompareExchange(&Hw->AdspGen, 0, 0);
+        if (curGen != qrtrGen) {
+            qrtrGen = curGen;
+            pmicWaitTicks = 0U;
+            qaud_qrtr_init(&Hw->Qrtr, QrtrIoSend, BmIoLogLine, Hw);
+        }
+        GlinkPollOnce(&Hw->Glink);
+        ServiceIpcrtr(Hw);
+
+        /* 2. Wait cleanly for ADSP charger_pd to announce PMIC_RTR_ADSP_APPS (passive-open);
+         *    after 4s (80 x 50ms) try one safe active OPEN (still NEVER sending SIGNALS). */
+        if (!Hw->Glink.pmic_opened_local || !Hw->Glink.pmic_opened_remote || Hw->Glink.pmic_riid_cnt == 0U) {
+            pmicWaitTicks++;
+            if (pmicWaitTicks == 80U && !Hw->Glink.pmic_open_sent) {
+                GlinkLockAcquire(&Hw->Glink);
+                if (Hw->Glink.active && !Hw->Glink.pmic_open_sent) {
+                    if (GlinkSendOpenLocked(&Hw->Glink, Hw->Glink.pmic_lcid, "PMIC_RTR_ADSP_APPS")) {
+                        Hw->Glink.pmic_open_sent = TRUE;
+                    }
+                }
+                GlinkLockRelease(&Hw->Glink);
+                QcomAudLogFmt("[GLINK] PMIC_RTR not opened by ADSP in 4s -> sent fallback OPEN (no SIGNALS, servloc=%u/%u)\r\n",
+                              Hw->Qrtr.servloc_reqs, Hw->Qrtr.servloc_ans);
+                QcomAudLogFlush();
+            } else if ((pmicWaitTicks % 200U) == 0U) {
+                QcomAudLogFmt("[GLINK] waiting PMIC_RTR: loc=%d rem=%d ri=%u li=%u | ipcrtr=%d/%d qrtr_rx=%u servloc=%u/%u\r\n",
+                              Hw->Glink.pmic_opened_local ? 1 : 0, Hw->Glink.pmic_opened_remote ? 1 : 0,
+                              Hw->Glink.pmic_riid_cnt, Hw->Glink.pmic_liid_cnt,
+                              Hw->Glink.ipcrtr_opened_local ? 1 : 0, Hw->Glink.ipcrtr_opened_remote ? 1 : 0,
+                              Hw->Qrtr.rx_packets, Hw->Qrtr.servloc_reqs, Hw->Qrtr.servloc_ans);
+                QcomAudLogFlush();
             }
+            LARGE_INTEGER w; w.QuadPart = -50LL * 10000LL;
+            PVOID wObjs[3];
+            wObjs[0] = &Hw->BattmgrStopEvent;
+            wObjs[1] = &Hw->BattmgrWakeEvent;
+            wObjs[2] = &Hw->PmicRxEvent;
+            (void)KeWaitForMultipleObjects(3U, wObjs, WaitAny, Executive, KernelMode, FALSE, &w, NULL);
+            continue;
         }
 
         /* 3. Handle fresh ADSP boot or recovery generation */
-        LONG curGen = InterlockedCompareExchange(&Hw->AdspGen, 0, 0);
         BOOLEAN freshGen = (curGen != lastGen);
         if (freshGen) {
             lastGen = curGen;
@@ -3291,7 +3571,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.0.0 starting (AudioReach + Shared PMIC_RTR Battmgr + MiPPS) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.1.0 starting (AudioReach + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + MiPPS) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
