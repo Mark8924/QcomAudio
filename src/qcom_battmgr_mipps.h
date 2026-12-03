@@ -10,7 +10,6 @@
 #define QCOM_BATTMGR_MIPPS_H
 
 #include <stddef.h>
-#include <stdint.h>
 #include "winsheng_battmgr_ipc.h"
 
 #ifdef __cplusplus
