@@ -554,21 +554,148 @@ static int bm_ucsi_wait_cci(BM_CLIENT *cli, uint32_t mask, uint32_t timeout_ms,
             if (out_cci) *out_cci = cci;
             if ((cci & mask) != 0U) return 0;
         }
-        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 40U);
+        if (cli->ucsi_notify_pending) {
+            cli->ucsi_notify_pending = 0;
+            continue;
+        }
+        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 20U);
         if (cli->ops.now_ms) {
             uint64_t now = cli->ops.now_ms(cli->ops.ctx);
             el = (now >= t0) ? (uint32_t)(now - t0) : timeout_ms;
         } else {
-            el += 40U;
+            el += 20U;
         }
     }
     return -60;
 }
 
-static void bm_ucsi_ack(BM_CLIENT *cli, int ack_conn_change) {
-    uint64_t cmd = 0x04ULL | (1ULL << 17); /* UCSI_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE */
-    if (ack_conn_change) cmd |= (1ULL << 16); /* UCSI_ACK_CONNECTOR_CHANGE */
-    (void)bm_ucsi_write_ctrl(cli, cmd);
+uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features) {
+    uint64_t ntfy = UCSI_NTFY_ALL_BASE;
+    if (!(features & UCSI_CAP_ALT_MODE_DETAILS)) {
+        ntfy &= ~UCSI_NTFY_CAM_CHANGE;
+    }
+    if (!(features & UCSI_CAP_PDO_DETAILS)) {
+        ntfy &= ~(UCSI_NTFY_PWR_LEVEL_CHANGE | UCSI_NTFY_CAP_CHANGE);
+    }
+    if (!(features & UCSI_CAP_EXT_SUPPLY_NTFY)) {
+        ntfy &= ~UCSI_NTFY_EXT_PWR_SRC_CHANGE;
+    }
+    if (!(features & UCSI_CAP_PD_RESET)) {
+        ntfy &= ~UCSI_NTFY_PD_RESET_COMPLETE;
+    }
+    if (version <= 0x0120U) {
+        return ntfy;
+    }
+    ntfy |= UCSI_NTFY_SINK_PATH_STS_CHANGE;
+    if (features & UCSI_CAP_GET_ATTENTION_VDO) {
+        ntfy |= UCSI_NTFY_ATTENTION;
+    }
+    if (features & UCSI_CAP_FW_UPDATE_REQ) {
+        ntfy |= UCSI_NTFY_LPM_FW_UPDATE_REQ;
+    }
+    if (features & UCSI_CAP_SECURITY_REQ) {
+        ntfy |= UCSI_NTFY_SECURITY_REQ_PARTNER;
+    }
+    if (features & UCSI_CAP_SET_RETIMER_MODE) {
+        ntfy |= UCSI_NTFY_SET_RETIMER_MODE;
+    }
+    return ntfy;
+}
+
+/* Mainline ucsi_acknowledge(): write UCSI_ACK_CC_CI and wait for UCSI_CCI_ACK_COMPLETE (BIT(29)) */
+static int bm_ucsi_ack(BM_CLIENT *cli, int ack_conn_change) {
+    uint64_t cmd = UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE;
+    if (ack_conn_change) cmd |= UCSI_ACK_CONNECTOR_CHANGE;
+    int wrc = bm_ucsi_write_ctrl(cli, cmd);
+    if (wrc != 0) return wrc;
+    uint8_t ubuf[UCSI_BUF_V2_SIZE];
+    uint32_t cci = 0U;
+    return bm_ucsi_wait_cci(cli, UCSI_CCI_ACK_COMPLETE, 1000U, ubuf, &cci);
+}
+
+/* Mainline ucsi_reset_ppm(): clear any stale UCSI_CCI_RESET_COMPLETE via SET_NTFY_ENABLE(0)
+ * first, then send PPM_RESET and retry if CCI shows any other active status bit. */
+static int bm_ucsi_reset_ppm(BM_CLIENT *cli, uint32_t *out_cci) {
+    uint8_t ubuf[UCSI_BUF_V2_SIZE];
+    uint32_t blen = 0U, cci = 0U;
+    int rc = bm_ucsi_read_buf(cli, ubuf, &blen);
+    if (rc != 0) return rc;
+    cci = bm_rd_le32(ubuf + UCSI_OFF_CCI);
+    cli->ucsi_last_cci = cci;
+
+    if ((cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
+        rc = bm_ucsi_write_ctrl(cli, UCSI_CMD_SET_NTFY_ENABLE);
+        if (rc != 0) return rc;
+        (void)bm_ucsi_wait_cci(cli, UCSI_CCI_COMMAND_COMPLETE, 1000U, ubuf, &cci);
+    }
+
+    rc = bm_ucsi_write_ctrl(cli, UCSI_CMD_PPM_RESET);
+    if (rc != 0) return rc;
+
+    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
+    uint32_t el = 0U;
+    while (el < 2000U && !bm_is_stopping(cli)) {
+        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 20U);
+        rc = bm_ucsi_read_buf(cli, ubuf, &blen);
+        if (rc != 0) return rc;
+        cci = bm_rd_le32(ubuf + UCSI_OFF_CCI);
+        cli->ucsi_last_cci = cci;
+        if ((cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
+            if (out_cci) *out_cci = cci;
+            return 0;
+        }
+        if ((cci & ~UCSI_CCI_RESET_COMPLETE) != 0U) {
+            rc = bm_ucsi_write_ctrl(cli, UCSI_CMD_PPM_RESET);
+            if (rc != 0) return rc;
+        }
+        if (cli->ops.now_ms) {
+            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
+            el = (now >= t0) ? (uint32_t)(now - t0) : 2000U;
+        } else {
+            el += 20U;
+        }
+    }
+    if (out_cci) *out_cci = cci;
+    return -60;
+}
+
+/* Mainline ucsi_run_command(): send command, wait COMMAND_COMPLETE (handling BUSY->CANCEL),
+ * copy MESSAGE_IN before ACKing, then wait for ACK_COMPLETE. */
+static int bm_ucsi_run_cmd(BM_CLIENT *cli, uint64_t command, int ack_conn_change,
+                           uint8_t *out_msg_in, uint32_t msg_in_cap, uint32_t *out_cci) {
+    uint8_t ubuf[UCSI_BUF_V2_SIZE];
+    uint32_t cci = 0U;
+    int rc = bm_ucsi_write_ctrl(cli, command);
+    if (rc != 0) return rc;
+
+    rc = bm_ucsi_wait_cci(cli, UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_BUSY, 1500U, ubuf, &cci);
+    if (out_cci) *out_cci = cci;
+
+    if ((cci & UCSI_CCI_BUSY) != 0U) {
+        if (bm_ucsi_write_ctrl(cli, UCSI_CMD_CANCEL) == 0) {
+            uint32_t c2 = 0U;
+            (void)bm_ucsi_wait_cci(cli, UCSI_CCI_CANCEL_COMPLETE | UCSI_CCI_COMMAND_COMPLETE, 1000U, ubuf, &c2);
+            (void)bm_ucsi_ack(cli, 0);
+        }
+        return -16; /* EBUSY */
+    }
+    if (rc != 0) return rc;
+    if ((cci & UCSI_CCI_COMMAND_COMPLETE) == 0U) return -5;
+
+    int err = 0;
+    if ((cci & UCSI_CCI_NOT_SUPPORTED) != 0U) {
+        err = -95; /* EOPNOTSUPP */
+    } else if ((cci & UCSI_CCI_ERROR) != 0U) {
+        err = -5;  /* EIO */
+    } else if (out_msg_in && msg_in_cap > 0U) {
+        uint32_t avail = UCSI_BUF_V2_SIZE - UCSI_OFF_MESSAGE_IN;
+        uint32_t copy = (msg_in_cap < avail) ? msg_in_cap : avail;
+        memcpy(out_msg_in, ubuf + UCSI_OFF_MESSAGE_IN, copy);
+    }
+
+    int ack_rc = bm_ucsi_ack(cli, (err == 0 && ack_conn_change) ? 1 : 0);
+    if (ack_rc != 0) return ack_rc;
+    return err;
 }
 
 int bm_usbc_init(BM_CLIENT *cli) {
@@ -578,8 +705,8 @@ int bm_usbc_init(BM_CLIENT *cli) {
     uint8_t ubuf[UCSI_BUF_V2_SIZE];
     uint32_t blen = 0U;
     int rd_rc = bm_ucsi_read_buf(cli, ubuf, &blen);
-    int rst_rc = -1, ntfy_rc = -1;
-    uint32_t cci = 0U, conn1 = 0U;
+    int rst_rc = -1, ntfy1_rc = -1, cap_rc = -1, ntfy2_rc = -1;
+    uint32_t cci = 0U, conn1 = 0U, ccap1 = 0U;
 
     if (rd_rc == 0) {
         cli->ucsi_version = bm_rd_le16(ubuf + UCSI_OFF_VERSION);
@@ -588,33 +715,83 @@ int bm_usbc_init(BM_CLIENT *cli) {
     }
 
     if (cli->ucsi_version != 0U) {
-        /* 1. PPM_RESET (0x01) -> wait UCSI_CCI_RESET_COMPLETE (bit 27) */
-        if (bm_ucsi_write_ctrl(cli, 0x01ULL) == 0) {
-            rst_rc = bm_ucsi_wait_cci(cli, (1U << 27), 800U, ubuf, &cci);
+        /* Exact mainline ucsi_init() sequence (drivers/usb/typec/ucsi/ucsi.c:2088-2156):
+         *   1. ucsi_reset_ppm()
+         *   2. SET_NOTIFICATION_ENABLE(CMD_COMPLETE | ERROR) + ACK_COMPLETE
+         *   3. GET_CAPABILITY -> num_connectors & features
+         *   4. GET_CONNECTOR_CAPABILITY + GET_CONNECTOR_STATUS for each connector
+         *   5. SET_NOTIFICATION_ENABLE(supported_ntfy) + ACK_COMPLETE
+         *   6. Drain any pending connector change in final CCI */
+        rst_rc = bm_ucsi_reset_ppm(cli, &cci);
+        if (rst_rc == 0) {
+            ntfy1_rc = bm_ucsi_run_cmd(cli,
+                UCSI_CMD_SET_NTFY_ENABLE | UCSI_NTFY_CMD_COMPLETE | UCSI_NTFY_ERROR,
+                0, NULL, 0U, &cci);
         }
-        /* 2. SET_NOTIFICATION_ENABLE (0x05 | UCSI_ENABLE_NTFY_ALL 0xdbe70000) */
-        if (bm_ucsi_write_ctrl(cli, 0x05ULL | 0xdbe70000ULL) == 0) {
-            ntfy_rc = bm_ucsi_wait_cci(cli, (1U << 31) | (1U << 30), 400U, ubuf, &cci);
-            bm_ucsi_ack(cli, 0);
-        }
-        /* 3. GET_CONNECTOR_STATUS for connector 1 (0x12 | (1 << 16)) */
-        if (bm_ucsi_write_ctrl(cli, 0x12ULL | (1ULL << 16)) == 0) {
-            if (bm_ucsi_wait_cci(cli, (1U << 31) | (1U << 30), 400U, ubuf, &cci) == 0 &&
-                (cci & (1U << 31)) != 0U) {
-                conn1 = bm_rd_le32(ubuf + UCSI_OFF_MESSAGE_IN);
-                cli->ucsi_last_conn_stat = conn1;
+        if (ntfy1_rc == 0) {
+            uint8_t cap[16];
+            memset(cap, 0, sizeof(cap));
+            cap_rc = bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CAPABILITY, 0, cap, sizeof(cap), &cci);
+            if (cap_rc == 0) {
+                uint8_t ncon = cap[4] & 0x7FU;
+                uint16_t feat = bm_rd_le16(cap + 5);
+                if (ncon == 0U) ncon = 1U;
+                if (ncon > 3U) ncon = 3U;
+                cli->ucsi_num_connectors = ncon;
+                cli->ucsi_features       = feat;
+
+                for (uint8_t c = 1U; c <= ncon; c++) {
+                    uint8_t ccap_raw[4];
+                    uint8_t cstat_raw[16];
+                    memset(ccap_raw, 0, sizeof(ccap_raw));
+                    memset(cstat_raw, 0, sizeof(cstat_raw));
+                    if (bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CONNECTOR_CAP | ((uint64_t)c << 16),
+                                        0, ccap_raw, sizeof(ccap_raw), &cci) == 0 && c == 1U) {
+                        ccap1 = bm_rd_le32(ccap_raw);
+                        cli->ucsi_last_conn_cap = ccap1;
+                    }
+                    if (bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CONNECTOR_STATUS | ((uint64_t)c << 16),
+                                        1, cstat_raw, sizeof(cstat_raw), &cci) == 0 && c == 1U) {
+                        conn1 = bm_rd_le32(cstat_raw);
+                        cli->ucsi_last_conn_stat = conn1;
+                    }
+                }
+
+                uint64_t ntfy = bm_ucsi_supported_ntfy(cli->ucsi_version, cli->ucsi_features);
+                cli->ucsi_ntfy_mask = ntfy;
+                ntfy2_rc = bm_ucsi_run_cmd(cli, UCSI_CMD_SET_NTFY_ENABLE | ntfy, 0, NULL, 0U, &cci);
+                if (ntfy2_rc == 0) {
+                    cli->ucsi_ready = 1;
+                    if (bm_ucsi_read_buf(cli, ubuf, &blen) == 0) {
+                        cci = bm_rd_le32(ubuf + UCSI_OFF_CCI);
+                        cli->ucsi_last_cci = cci;
+                        uint32_t pcon = UCSI_CCI_CONNECTOR(cci);
+                        if (pcon >= 1U && pcon <= ncon) {
+                            uint8_t cstat_raw[16];
+                            memset(cstat_raw, 0, sizeof(cstat_raw));
+                            if (bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CONNECTOR_STATUS | ((uint64_t)pcon << 16),
+                                                1, cstat_raw, sizeof(cstat_raw), &cci) == 0 && pcon == 1U) {
+                                conn1 = bm_rd_le32(cstat_raw);
+                                cli->ucsi_last_conn_stat = conn1;
+                            }
+                        }
+                    }
+                }
             }
-            bm_ucsi_ack(cli, 1);
         }
-        cli->ucsi_ready = 1;
+        /* Clear any command-completion async notifications generated during init */
+        cli->ucsi_notify_pending = 0;
     }
 
     {
-        char msg[160];
+        char msg[224];
         bm_snprintf(msg, sizeof(msg) - 1U,
-                    "[USBC] init pan_en=%d ucsi_rd=%d ver=0x%04x blen=%u rst=%d ntfy=%d cci=0x%08x conn1=0x%08x\r\n",
+                    "[USBC] init pan_en=%d ucsi_rd=%d ver=0x%04x blen=%u rst=%d n1=%d cap=%d ncon=%u feat=0x%04x n2=%d ntfy=0x%llx cci=0x%08x ccap1=0x%08x conn1=0x%08x\r\n",
                     pan_rc, rd_rc, (unsigned)cli->ucsi_version, (unsigned)blen,
-                    rst_rc, ntfy_rc, (unsigned)cci, (unsigned)conn1);
+                    rst_rc, ntfy1_rc, cap_rc, (unsigned)cli->ucsi_num_connectors,
+                    (unsigned)cli->ucsi_features, ntfy2_rc,
+                    (unsigned long long)cli->ucsi_ntfy_mask,
+                    (unsigned)cci, (unsigned)ccap1, (unsigned)conn1);
         msg[sizeof(msg) - 1U] = 0;
         bm_log(cli, msg);
     }
@@ -640,25 +817,24 @@ void bm_service_usbc_pending(BM_CLIENT *cli) {
         uint32_t blen = 0U;
         if (bm_ucsi_read_buf(cli, ubuf, &blen) == 0) {
             uint32_t cci = bm_rd_le32(ubuf + UCSI_OFF_CCI);
-            uint32_t conn = (cci >> 1) & 0x7FU;
+            uint32_t conn = UCSI_CCI_CONNECTOR(cci);
             cli->ucsi_last_cci = cci;
             if (conn != 0U && conn <= 3U) {
-                uint32_t cstat = 0U, cci2 = 0U;
-                if (bm_ucsi_write_ctrl(cli, 0x12ULL | ((uint64_t)conn << 16)) == 0 &&
-                    bm_ucsi_wait_cci(cli, (1U << 31) | (1U << 30), 300U, ubuf, &cci2) == 0 &&
-                    (cci2 & (1U << 31)) != 0U) {
-                    cstat = bm_rd_le32(ubuf + UCSI_OFF_MESSAGE_IN);
-                    cli->ucsi_last_conn_stat = cstat;
-                }
-                bm_ucsi_ack(cli, 1);
-                char msg[128];
+                uint8_t cstat_raw[16];
+                uint32_t cci2 = 0U;
+                memset(cstat_raw, 0, sizeof(cstat_raw));
+                int rc = bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CONNECTOR_STATUS | ((uint64_t)conn << 16),
+                                         1, cstat_raw, sizeof(cstat_raw), &cci2);
+                uint32_t cstat = (rc == 0) ? bm_rd_le32(cstat_raw) : 0U;
+                if (rc == 0 && conn == 1U) cli->ucsi_last_conn_stat = cstat;
+                char msg[144];
                 bm_snprintf(msg, sizeof(msg) - 1U,
-                            "[UCSI] conn%u change cci=0x%08x status=0x%08x (acked)\r\n",
-                            (unsigned)conn, (unsigned)cci, (unsigned)cstat);
+                            "[UCSI] conn%u change cci=0x%08x rc=%d status=0x%08x (acked)\r\n",
+                            (unsigned)conn, (unsigned)cci, rc, (unsigned)cstat);
                 msg[sizeof(msg) - 1U] = 0;
                 bm_log(cli, msg);
-            } else if ((cci & ((1U << 31) | (1U << 30))) != 0U) {
-                bm_ucsi_ack(cli, 0);
+            } else if ((cci & (UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_ERROR)) != 0U) {
+                (void)bm_ucsi_ack(cli, 0);
             }
         }
     }
@@ -838,6 +1014,8 @@ int bm_poll_snapshot(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap, int includ
     if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_CURR_NOW, 0U, &v) == 0) cur.UsbCurrentMa = v / 1000U;
     if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_CURR_MAX, 0U, &v) == 0) cur.UsbCurrentMaxMa = v / 1000U;
     if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_INPUT_CURR_LIMIT, 0U, &v) == 0) cur.UsbInputLimitMa = v / 1000U;
+    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_MOISTURE_DET_EN, 0U, &v) == 0) cli->usb_moisture_en = v;
+    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_MOISTURE_DET_STS, 0U, &v) == 0) cli->usb_moisture_sts = v;
 
     /* 7. Xiaomi fast-charge / MiPPS / charge-pump / auth telemetry */
     if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_REAL_TYPE, 0U, &v) == 0) {

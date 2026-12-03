@@ -267,7 +267,9 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define CS35L43_BST_IPK_MAINLINE    0x40U /* 1600 + (64-16)*50 = 4000 mA (sheng.dts cirrus,bst-ipk-ma = 0xfa0) */
 
 /* ============================================================================
- * Bounded File Logger (C:\Users\Public\qcom_audio.log)
+ * Bounded UVLO-Safe Append-Only File Logger (C:\Users\Public\qcom_audio.log)
+ * Uses FILE_APPEND_DATA + FILE_OPEN_IF + FILE_WRITE_THROUGH so sudden power
+ * loss / battery UVLO never truncates or zero-fills prior log lines.
  * ========================================================================== */
 #define LOG_CAP 32768U
 static KSPIN_LOCK g_logLock;
@@ -295,7 +297,7 @@ VOID QcomAudLogFmt(const char *fmt, ...) {
         KIRQL irql;
         KeAcquireSpinLock(&g_logLock, &irql);
         if (g_logPos + (ULONG)n >= LOG_CAP - 64U) {
-            /* Keep tail half so log never fills permanently */
+            /* Keep tail half of unflushed staging buffer */
             ULONG half = LOG_CAP / 2U;
             RtlMoveMemory(g_logBuf, g_logBuf + half, g_logPos - half);
             g_logPos -= half;
@@ -314,7 +316,11 @@ VOID QcomAudLogFlush(VOID) {
     KIRQL irql;
     KeAcquireSpinLock(&g_logLock, &irql);
     len = g_logPos;
-    if (len > 0U) RtlCopyMemory(copy, g_logBuf, len);
+    if (len > 0U) {
+        RtlCopyMemory(copy, g_logBuf, len);
+        g_logPos = 0U;
+        g_logBuf[0] = 0;
+    }
     KeReleaseSpinLock(&g_logLock, irql);
 
     if (len > 0U) {
@@ -322,13 +328,27 @@ VOID QcomAudLogFlush(VOID) {
         OBJECT_ATTRIBUTES oa;
         IO_STATUS_BLOCK isb;
         HANDLE fh = NULL;
+        BOOLEAN written = FALSE;
         RtlInitUnicodeString(&u, L"\\??\\C:\\Users\\Public\\qcom_audio.log");
         InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-        if (NT_SUCCESS(ZwCreateFile(&fh, GENERIC_WRITE | SYNCHRONIZE, &oa, &isb, NULL,
+        if (NT_SUCCESS(ZwCreateFile(&fh, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &isb, NULL,
                                     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                    FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH, NULL, 0))) {
-            (void)ZwWriteFile(fh, NULL, NULL, NULL, &isb, copy, len, NULL, NULL);
+                                    FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH, NULL, 0))) {
+            if (NT_SUCCESS(ZwWriteFile(fh, NULL, NULL, NULL, &isb, copy, len, NULL, NULL))) {
+                written = TRUE;
+            }
             ZwClose(fh);
+        }
+        if (!written) {
+            /* Early boot before C: volume is ready: re-prepend lost bytes if room */
+            KeAcquireSpinLock(&g_logLock, &irql);
+            if (len + g_logPos < LOG_CAP - 1U) {
+                RtlMoveMemory(g_logBuf + len, g_logBuf, g_logPos);
+                RtlCopyMemory(g_logBuf, copy, len);
+                g_logPos += len;
+                g_logBuf[g_logPos] = 0;
+            }
+            KeReleaseSpinLock(&g_logLock, irql);
         }
     }
     ExFreePoolWithTag(copy, QCOM_AUDIO_TAG);
@@ -514,6 +534,9 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 #define MAX_IPCRTR_REMOTE_INTENTS 16U
 #define IPCRTR_RX_Q_CAP          16U
 #define IPCRTR_RX_PKT_MAX        1200U
+#define MAX_ULOG_LOCAL_INTENTS    2U
+#define MAX_ULOG_REMOTE_INTENTS   8U
+#define ULOG_RX_PKT_MAX          8256U
 
 /* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
 static const GUID kQcomAudGuidConsoleDisplayState = {
@@ -597,6 +620,27 @@ typedef struct _GLINK_CTX {
     uint32_t ipcrtr_rx_len[IPCRTR_RX_Q_CAP];
     uint32_t ipcrtr_rx_head;
     uint32_t ipcrtr_rx_tail;
+
+    /* Logical channel 4: PMIC_LOGS_ADSP_APPS (mainline pmic_pdcharger_ulog, passive-open) */
+    BOOLEAN  ulog_open_sent;
+    BOOLEAN  ulog_opened_local;
+    BOOLEAN  ulog_opened_remote;
+    BOOLEAN  ulog_close_acked;
+    uint16_t ulog_lcid;
+    uint16_t ulog_rcid;
+
+    uint32_t ulog_riid_id[MAX_ULOG_REMOTE_INTENTS];
+    uint32_t ulog_riid_sz[MAX_ULOG_REMOTE_INTENTS];
+    BOOLEAN  ulog_riid_used[MAX_ULOG_REMOTE_INTENTS];
+    uint32_t ulog_riid_cnt;
+
+    uint8_t  ulog_liid_buf[MAX_ULOG_LOCAL_INTENTS][ULOG_RX_PKT_MAX];
+    uint32_t ulog_liid_off[MAX_ULOG_LOCAL_INTENTS];
+    uint32_t ulog_liid_cnt;
+
+    uint8_t  ulog_rx_buf[ULOG_RX_PKT_MAX];
+    uint32_t ulog_rx_len;
+    BOOLEAN  ulog_rx_ready;
 
     BOOLEAN  awaiting_rsp;
     uint32_t expected_token;
@@ -1443,6 +1487,37 @@ static uint32_t GlinkAdvertiseIpcrtrIntents(GLINK_CTX *g, uint32_t cnt) {
     return added;
 }
 
+static uint32_t GlinkAdvertiseUlogIntents(GLINK_CTX *g, uint32_t cnt) {
+    uint32_t added = 0U;
+    for (uint32_t i = 0; i < cnt && g->ulog_liid_cnt < MAX_ULOG_LOCAL_INTENTS; i++) {
+        uint32_t idx = g->ulog_liid_cnt++;
+        g->ulog_liid_off[idx] = 0U;
+        uint8_t pkt[16];
+        uint16_t cmd = GLINK_CMD_INTENT;
+        uint32_t c1 = 1U, sz = ULOG_RX_PKT_MAX, id = idx + 1U;
+        RtlCopyMemory(pkt + 0,  &cmd, 2);
+        RtlCopyMemory(pkt + 2,  &g->ulog_lcid, 2);
+        RtlCopyMemory(pkt + 4,  &c1, 4);
+        RtlCopyMemory(pkt + 8,  &sz, 4);
+        RtlCopyMemory(pkt + 12, &id, 4);
+        if (GlinkTxWriteRaw(g, pkt, 16U, NULL, 0U)) {
+            added++;
+        } else {
+            g->ulog_liid_cnt--;
+            break;
+        }
+    }
+    return added;
+}
+
+static VOID OnUlogPacketLocked(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
+    if (!buf || len == 0U) return;
+    uint32_t copy = (len > ULOG_RX_PKT_MAX) ? ULOG_RX_PKT_MAX : len;
+    RtlCopyMemory(g->ulog_rx_buf, buf, copy);
+    g->ulog_rx_len   = copy;
+    g->ulog_rx_ready = TRUE;
+}
+
 static VOID OnPmicPacketLocked(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
     if (!buf || len == 0U || len > PMIC_RX_PKT_MAX) return;
     uint32_t nextTail = (g->pmic_rx_tail + 1U) % PMIC_RX_Q_CAP;
@@ -1591,6 +1666,17 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                     (void)GlinkAdvertiseIpcrtrIntents(g, 8U);
                 }
                 if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
+            } else if (strcmp(cname, "PMIC_LOGS_ADSP_APPS") == 0) {
+                g->ulog_rcid = p1;
+                g->ulog_opened_remote = TRUE;
+                if (g->ver_acked && !g->ulog_open_sent) {
+                    if (GlinkSendOpenLocked(g, g->ulog_lcid, "PMIC_LOGS_ADSP_APPS")) {
+                        g->ulog_open_sent = TRUE;
+                    }
+                }
+                if (g->ulog_opened_local && g->ulog_liid_cnt == 0U) {
+                    (void)GlinkAdvertiseUlogIntents(g, MAX_ULOG_LOCAL_INTENTS);
+                }
             }
         } else if (cmd == GLINK_CMD_OPEN_ACK) {
             GlinkRxAdv(g, 8U);
@@ -1611,6 +1697,11 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                     (void)GlinkAdvertiseIpcrtrIntents(g, 8U);
                 }
                 if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
+            } else if (p1 == g->ulog_lcid) {
+                g->ulog_opened_local = TRUE;
+                if (g->ulog_opened_remote && g->ulog_liid_cnt == 0U) {
+                    (void)GlinkAdvertiseUlogIntents(g, MAX_ULOG_LOCAL_INTENTS);
+                }
             }
         } else if (cmd == GLINK_CMD_INTENT) {
             if (avail < 8U + p2 * 8U) break;
@@ -1626,6 +1717,9 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                 } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
                     GlinkStoreRemoteIntent(g->ipcrtr_riid_id, g->ipcrtr_riid_sz, g->ipcrtr_riid_used, &g->ipcrtr_riid_cnt,
                                            MAX_IPCRTR_REMOTE_INTENTS, iid, isz);
+                } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
+                    GlinkStoreRemoteIntent(g->ulog_riid_id, g->ulog_riid_sz, g->ulog_riid_used, &g->ulog_riid_cnt,
+                                           MAX_ULOG_REMOTE_INTENTS, iid, isz);
                 }
             }
             GlinkRxAdv(g, 8U + p2 * 8U);
@@ -1640,6 +1734,9 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
                 uint32_t added = GlinkAdvertiseIpcrtrIntents(g, 1U);
                 GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->ipcrtr_lcid, (added > 0U) ? 1U : 0U);
+            } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
+                uint32_t added = GlinkAdvertiseUlogIntents(g, 1U);
+                GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->ulog_lcid, (added > 0U) ? 1U : 0U);
             }
         } else if (cmd == GLINK_CMD_RX_DONE_W_REUSE) {
             GlinkRxAdv(g, 8U);
@@ -1654,6 +1751,10 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             } else if (g->ipcrtr_opened_remote && p1 == g->ipcrtr_rcid) {
                 for (uint32_t i = 0; i < g->ipcrtr_riid_cnt; i++) {
                     if (g->ipcrtr_riid_id[i] == p2) g->ipcrtr_riid_used[i] = FALSE;
+                }
+            } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
+                for (uint32_t i = 0; i < g->ulog_riid_cnt; i++) {
+                    if (g->ulog_riid_id[i] == p2) g->ulog_riid_used[i] = FALSE;
                 }
             }
         } else if (cmd == GLINK_CMD_RX_DONE) {
@@ -1677,6 +1778,13 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                     if (g->ipcrtr_riid_id[i] == p2) {
                         g->ipcrtr_riid_sz[i] = 0U;
                         g->ipcrtr_riid_used[i] = TRUE;
+                    }
+                }
+            } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
+                for (uint32_t i = 0; i < g->ulog_riid_cnt; i++) {
+                    if (g->ulog_riid_id[i] == p2) {
+                        g->ulog_riid_sz[i] = 0U;
+                        g->ulog_riid_used[i] = TRUE;
                     }
                 }
             }
@@ -1704,12 +1812,20 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                 g->ipcrtr_open_sent     = FALSE;
                 g->ipcrtr_liid_cnt      = 0U;
                 g->ipcrtr_riid_cnt      = 0U;
+            } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
+                if (g->ulog_opened_local) GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->ulog_lcid, 0U);
+                g->ulog_opened_remote = FALSE;
+                g->ulog_opened_local  = FALSE;
+                g->ulog_open_sent     = FALSE;
+                g->ulog_liid_cnt      = 0U;
+                g->ulog_riid_cnt      = 0U;
             }
         } else if (cmd == GLINK_CMD_CLOSE_ACK) {
             GlinkRxAdv(g, 8U);
             if (p1 == g->lcid) { g->close_acked = TRUE; g->ch_opened_local = FALSE; }
             else if (p1 == g->pmic_lcid) { g->pmic_close_acked = TRUE; g->pmic_opened_local = FALSE; }
             else if (p1 == g->ipcrtr_lcid) { g->ipcrtr_close_acked = TRUE; g->ipcrtr_opened_local = FALSE; }
+            else if (p1 == g->ulog_lcid) { g->ulog_close_acked = TRUE; g->ulog_opened_local = FALSE; }
         } else if (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) {
             if (avail < 16U) break;
             uint8_t h16[16]; GlinkRxPeek(g, h16, 0U, 16U);
@@ -1770,6 +1886,24 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                         GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->ipcrtr_lcid, liid);
                     }
                 }
+            } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
+                uint32_t idx = (liid >= 1U && liid <= g->ulog_liid_cnt) ? (liid - 1U) : 0xFFFFFFFFU;
+                if (idx != 0xFFFFFFFFU && csz <= sizeof(g->ulog_liid_buf[idx]) - g->ulog_liid_off[idx]) {
+                    GlinkRxPeek(g, g->ulog_liid_buf[idx] + g->ulog_liid_off[idx], 16U, csz);
+                    g->ulog_liid_off[idx] += csz;
+                    GlinkRxAdv(g, 16U + csz);
+                    if (lsz == 0U) {
+                        OnUlogPacketLocked(g, g->ulog_liid_buf[idx], g->ulog_liid_off[idx]);
+                        g->ulog_liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->ulog_lcid, liid);
+                    }
+                } else {
+                    GlinkRxAdv(g, 16U + csz);
+                    if (idx != 0xFFFFFFFFU && lsz == 0U) {
+                        g->ulog_liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->ulog_lcid, liid);
+                    }
+                }
             } else {
                 GlinkRxAdv(g, 16U + csz);
             }
@@ -1794,6 +1928,7 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv, PK
     g->lcid         = 1U;
     g->pmic_lcid    = 2U;
     g->ipcrtr_lcid  = 3U;
+    g->ulog_lcid    = 4U;
     g->smem = MapIo(PA_SMEM_BASE, SZ_SMEM);
     g->ipcc = MapIo(PA_IPCC_BASE, SZ_IPCC);
     if (!g->smem || !g->ipcc) {
@@ -1836,6 +1971,9 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv, PK
     if (g->pmic_opened_remote && !g->pmic_open_sent) {
         if (GlinkSendOpenLocked(g, g->pmic_lcid, "PMIC_RTR_ADSP_APPS")) g->pmic_open_sent = TRUE;
     }
+    if (g->ulog_opened_remote && !g->ulog_open_sent) {
+        if (GlinkSendOpenLocked(g, g->ulog_lcid, "PMIC_LOGS_ADSP_APPS")) g->ulog_open_sent = TRUE;
+    }
     GlinkLockRelease(g);
 
     for (ULONG w = 0; w < 160U; w++) {
@@ -1858,9 +1996,14 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv, PK
 }
 
 static VOID GlinkClose(GLINK_CTX *g) {
-    BOOLEAN doCloseAud = FALSE, doClosePmic = FALSE, doCloseIpc = FALSE;
+    BOOLEAN doCloseAud = FALSE, doClosePmic = FALSE, doCloseIpc = FALSE, doCloseUlog = FALSE;
     GlinkLockAcquire(g);
     if (g->active && g->smem && g->ipcc) {
+        if (g->ulog_opened_local) {
+            g->ulog_close_acked = FALSE;
+            GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->ulog_lcid, 0U);
+            doCloseUlog = TRUE;
+        }
         if (g->ipcrtr_opened_local) {
             g->ipcrtr_close_acked = FALSE;
             GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->ipcrtr_lcid, 0U);
@@ -1879,12 +2022,13 @@ static VOID GlinkClose(GLINK_CTX *g) {
     }
     GlinkLockRelease(g);
 
-    if (doCloseAud || doClosePmic || doCloseIpc) {
+    if (doCloseAud || doClosePmic || doCloseIpc || doCloseUlog) {
         for (ULONG w = 0; w < 60U; w++) {
             BOOLEAN doneAud  = (!doCloseAud  || (g->close_acked && !g->ch_opened_remote));
             BOOLEAN donePmic = (!doClosePmic || (g->pmic_close_acked && !g->pmic_opened_remote));
             BOOLEAN doneIpc  = (!doCloseIpc  || (g->ipcrtr_close_acked && !g->ipcrtr_opened_remote));
-            if (doneAud && donePmic && doneIpc) break;
+            BOOLEAN doneUlog = (!doCloseUlog || (g->ulog_close_acked && !g->ulog_opened_remote));
+            if (doneAud && donePmic && doneIpc && doneUlog) break;
             GlinkPollOnce(g);
             SleepMs(5U);
         }
@@ -3143,6 +3287,119 @@ static VOID ServiceIpcrtr(QCOM_AUD_HW *Hw) {
     }
 }
 
+static VOID DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
+    if (!Hw || !Hw->Glink.active) return;
+    GLINK_CTX *g = &Hw->Glink;
+    if (!g->ulog_opened_local || !g->ulog_opened_remote) {
+        QcomAudLogFmt("[ADSP-ULOG] (%s) channel not open (loc=%d rem=%d ri=%u li=%u)\r\n",
+                      tag, g->ulog_opened_local ? 1 : 0, g->ulog_opened_remote ? 1 : 0,
+                      g->ulog_riid_cnt, g->ulog_liid_cnt);
+        QcomAudLogFlush();
+        return;
+    }
+
+    uint8_t req[16];
+    uint32_t owner = PMIC_GLINK_OWNER_BATTMGR;
+    uint32_t type  = PMIC_GLINK_REQ_RESP;
+    uint32_t op    = PMIC_ULOG_GET_REQ;
+    uint32_t sz    = PMIC_ULOG_MAX_SIZE;
+    RtlCopyMemory(req + 0,  &owner, 4U);
+    RtlCopyMemory(req + 4,  &type,  4U);
+    RtlCopyMemory(req + 8,  &op,    4U);
+    RtlCopyMemory(req + 12, &sz,    4U);
+
+    BOOLEAN sent = FALSE;
+    for (ULONG retry = 0; retry < 3U && !sent; retry++) {
+        GlinkLockAcquire(g);
+        if (!g->active || !g->ulog_opened_local || !g->ulog_opened_remote) {
+            GlinkLockRelease(g);
+            return;
+        }
+        g->ulog_rx_ready = FALSE;
+        g->ulog_rx_len   = 0U;
+        GlinkPollOnceLocked(g);
+        uint32_t sel = 0xFFFFFFFFU, bestSz = 0xFFFFFFFFU;
+        for (uint32_t i = 0; i < g->ulog_riid_cnt; i++) {
+            if (!g->ulog_riid_used[i] && g->ulog_riid_sz[i] >= sizeof(req) && g->ulog_riid_sz[i] < bestSz) {
+                bestSz = g->ulog_riid_sz[i]; sel = i;
+            }
+        }
+        if (sel != 0xFFFFFFFFU) {
+            g->ulog_riid_used[sel] = TRUE;
+            uint8_t hdr16[16];
+            uint16_t cmd = GLINK_CMD_TX_DATA;
+            uint32_t plen = (uint32_t)sizeof(req), left = 0U;
+            RtlCopyMemory(hdr16 + 0,  &cmd, 2);
+            RtlCopyMemory(hdr16 + 2,  &g->ulog_lcid, 2);
+            RtlCopyMemory(hdr16 + 4,  &g->ulog_riid_id[sel], 4);
+            RtlCopyMemory(hdr16 + 8,  &plen, 4);
+            RtlCopyMemory(hdr16 + 12, &left, 4);
+            sent = GlinkTxWriteRaw(g, hdr16, 16U, req, plen);
+            if (!sent) g->ulog_riid_used[sel] = FALSE;
+            GlinkLockRelease(g);
+            break;
+        }
+        GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ, g->ulog_lcid, (uint32_t)sizeof(req));
+        GlinkLockRelease(g);
+        for (ULONG w = 0; w < 20U; w++) {
+            GlinkPollOnce(g);
+            SleepMs(5U);
+        }
+    }
+    if (!sent) {
+        QcomAudLogFmt("[ADSP-ULOG] (%s) send failed (ri=%u)\r\n", tag, g->ulog_riid_cnt);
+        QcomAudLogFlush();
+        return;
+    }
+
+    uint8_t *copy = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, ULOG_RX_PKT_MAX + 1U, QCOM_AUDIO_TAG);
+    if (!copy) return;
+    uint32_t rlen = 0U;
+    for (ULONG w = 0; w < 80U; w++) {
+        GlinkLockAcquire(g);
+        GlinkPollOnceLocked(g);
+        if (g->ulog_rx_ready) {
+            rlen = g->ulog_rx_len;
+            if (rlen > ULOG_RX_PKT_MAX) rlen = ULOG_RX_PKT_MAX;
+            RtlCopyMemory(copy, g->ulog_rx_buf, rlen);
+            g->ulog_rx_ready = FALSE;
+            GlinkLockRelease(g);
+            break;
+        }
+        GlinkLockRelease(g);
+        SleepMs(10U);
+    }
+
+    if (rlen <= 12U) {
+        QcomAudLogFmt("[ADSP-ULOG] (%s) timeout/short rlen=%u\r\n", tag, rlen);
+    } else {
+        uint32_t rop = Le32(copy + 8);
+        copy[rlen] = 0U;
+        char *text = (char *)(copy + 12U);
+        uint32_t tlen = rlen - 12U;
+        uint32_t linesLogged = 0U;
+        QcomAudLogFmt("[ADSP-ULOG] === %s (op=0x%x bytes=%u) ===\r\n", tag, rop, tlen);
+        uint32_t pos = 0U;
+        while (pos < tlen && text[pos] != 0 && linesLogged < 48U) {
+            while (pos < tlen && (text[pos] == '\r' || text[pos] == '\n')) pos++;
+            if (pos >= tlen || text[pos] == 0) break;
+            uint32_t start = pos;
+            while (pos < tlen && text[pos] != 0 && text[pos] != '\r' && text[pos] != '\n') pos++;
+            uint32_t ll = pos - start;
+            if (ll > 0U) {
+                char lineBuf[240];
+                if (ll >= sizeof(lineBuf)) ll = sizeof(lineBuf) - 1U;
+                RtlCopyMemory(lineBuf, text + start, ll);
+                lineBuf[ll] = 0;
+                QcomAudLogFmt("[ADSP-ULOG] %s\r\n", lineBuf);
+                linesLogged++;
+            }
+        }
+    }
+    ExFreePoolWithTag(copy, QCOM_AUDIO_TAG);
+    QcomAudLogFlush();
+}
+
 static int BmIoSend(void *ctx, const uint8_t *buf, uint32_t len) {
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
     return GlinkSendPmicData(&Hw->Glink, buf, len) ? 0 : -1;
@@ -3277,6 +3534,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
     ULONG bootRetries = 0U;
     ULONG pmicWaitTicks = 0U;
     ULONG pollTicks = 0U;
+    ULONG ulogDumps = 0U;
     uint32_t prevPct = 0xFFFFFFFFU, prevUsb = 0xFFFFFFFFU, prevSt = 0xFFFFFFFFU;
     uint32_t prevPdVer = 0xFFFFFFFFU, prevFast = 0xFFFFFFFFU, prevPmax = 0xFFFFFFFFU;
 
@@ -3343,13 +3601,25 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
         BOOLEAN freshGen = (curGen != lastGen);
         if (freshGen) {
             lastGen = curGen;
+            ulogDumps = 0U;
             bm_client_init(&cli, &ops);
             int enRc = bm_enable_notifications(&cli);
-            QcomAudLogFmt("[BATTMGR] gen=%ld enable_notif rc=%d (pmic_rcid=%u ri=%u)\r\n",
-                          curGen, enRc, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt);
+            QcomAudLogFmt("[BATTMGR] gen=%ld enable_notif rc=%d (pmic_rcid=%u ri=%u ulog=%d/%d)\r\n",
+                          curGen, enRc, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt,
+                          Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0);
             QcomAudLogFlush();
 
-            /* Mainline pmic_glink_altmode (PAN_EN) + ucsi_glink (PPM_RESET + NTFY_ENABLE) */
+            /* Read-only snapshot BEFORE UCSI/PAN init so we can observe exact pre- vs post-UCSI state */
+            if (bm_poll_snapshot(&cli, &snap, 0) == 0) {
+                QcomAudLogFmt("[BATTMGR] PRE-USBC soc=%u%% mv=%u ma=%d st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u moist=%u/%u\r\n",
+                              snap.Percent, snap.VoltageMv, snap.CurrentMa, snap.BattStatus,
+                              snap.UsbOnline, snap.RealType, snap.PowerMaxW,
+                              snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
+                              cli.usb_moisture_en, cli.usb_moisture_sts);
+                QcomAudLogFlush();
+            }
+
+            /* Mainline pmic_glink_altmode (PAN_EN) + ucsi.c exact init state machine */
             (void)bm_usbc_init(&cli);
 
             /* Immediate first telemetry poll so Windows leaves boot UNKNOWN state right away */
@@ -3357,16 +3627,23 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 PublishBattSnapshot(Hw, &snap);
                 prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
                 prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
-                QcomAudLogFmt("[BATTMGR] INIT soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u\r\n",
+                QcomAudLogFmt("[BATTMGR] INIT soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u\r\n",
                               snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
                               snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
                               (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
                               snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
                               snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
-                              snap.UsbType, snap.UsbAdapType, snap.Pdo2, snap.AdapterSvid,
+                              snap.UsbType, snap.UsbAdapType, cli.usb_moisture_en, cli.usb_moisture_sts,
+                              snap.Pdo2, snap.AdapterSvid,
                               cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
                               snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode);
                 QcomAudLogFlush();
+            }
+
+            /* Capture initial ADSP charger_pd ULOG (PMIC_LOGS_ADSP_APPS) */
+            if (ulogDumps < 4U) {
+                DumpAdspChargerUlog(Hw, "INIT");
+                ulogDumps++;
             }
 
             /* Authenticate both dual fuel gauges (FG1 + FG2) right after ADSP boot */
@@ -3459,6 +3736,10 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 cli.last_mipps_rtype           = 0U;
                 cli.last_mipps_svid            = 0U;
                 cli.last_mipps_pdo2            = 0U;
+                if (ulogDumps < 4U) {
+                    DumpAdspChargerUlog(Hw, "USB_DROP");
+                    ulogDumps++;
+                }
             }
 
             BOOLEAN changed = (snap.Percent != prevPct || snap.UsbOnline != prevUsb ||
@@ -3467,13 +3748,14 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             if (changed || (pollTicks % 12U) == 0U) {
                 prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
                 prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
-                QcomAudLogFmt("[BATTMGR] soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u\r\n",
+                QcomAudLogFmt("[BATTMGR] soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u\r\n",
                               snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
                               snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
                               (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
                               snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
                               snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
-                              snap.UsbType, snap.UsbAdapType, snap.Pdo2, snap.AdapterSvid,
+                              snap.UsbType, snap.UsbAdapType, cli.usb_moisture_en, cli.usb_moisture_sts,
+                              snap.Pdo2, snap.AdapterSvid,
                               cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
                               snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode);
                 QcomAudLogFlush();
@@ -3603,7 +3885,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.2.0 starting (AudioReach + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + UCSI/PAN + MiPPS) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.3.0 starting (AudioReach + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + Mainline UCSI/PAN + ULOG + MiPPS) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);

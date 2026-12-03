@@ -45,6 +45,61 @@ extern "C" {
 #define UCSI_OFF_CONTROL                8U
 #define UCSI_OFF_MESSAGE_IN             16U
 
+/* Mainline UCSI commands, CCI flags, ACK bits & Notification Enable mask (drivers/usb/typec/ucsi/ucsi.h) */
+#define UCSI_CMD_PPM_RESET              0x01ULL
+#define UCSI_CMD_CANCEL                 0x02ULL
+#define UCSI_CMD_ACK_CC_CI              0x04ULL
+#define UCSI_CMD_SET_NTFY_ENABLE        0x05ULL
+#define UCSI_CMD_GET_CAPABILITY         0x06ULL
+#define UCSI_CMD_GET_CONNECTOR_CAP      0x07ULL
+#define UCSI_CMD_GET_CONNECTOR_STATUS   0x12ULL
+#define UCSI_CMD_GET_ERROR_STATUS       0x13ULL
+
+#define UCSI_CCI_CONNECTOR(c)           (((c) >> 1) & 0x7FU)
+#define UCSI_CCI_LENGTH(c)              (((c) >> 8) & 0xFFU)
+#define UCSI_CCI_NOT_SUPPORTED          (1U << 25)
+#define UCSI_CCI_CANCEL_COMPLETE        (1U << 26)
+#define UCSI_CCI_RESET_COMPLETE         (1U << 27)
+#define UCSI_CCI_BUSY                   (1U << 28)
+#define UCSI_CCI_ACK_COMPLETE           (1U << 29)
+#define UCSI_CCI_ERROR                  (1U << 30)
+#define UCSI_CCI_COMMAND_COMPLETE       (1U << 31)
+
+#define UCSI_ACK_CONNECTOR_CHANGE       (1ULL << 16)
+#define UCSI_ACK_COMMAND_COMPLETE       (1ULL << 17)
+
+#define UCSI_NTFY_CMD_COMPLETE          (1ULL << 16)
+#define UCSI_NTFY_EXT_PWR_SRC_CHANGE    (1ULL << 17)
+#define UCSI_NTFY_PWR_OPMODE_CHANGE     (1ULL << 18)
+#define UCSI_NTFY_ATTENTION             (1ULL << 19)
+#define UCSI_NTFY_LPM_FW_UPDATE_REQ     (1ULL << 20)
+#define UCSI_NTFY_CAP_CHANGE            (1ULL << 21)
+#define UCSI_NTFY_PWR_LEVEL_CHANGE      (1ULL << 22)
+#define UCSI_NTFY_PD_RESET_COMPLETE     (1ULL << 23)
+#define UCSI_NTFY_CAM_CHANGE            (1ULL << 24)
+#define UCSI_NTFY_BAT_STATUS_CHANGE     (1ULL << 25)
+#define UCSI_NTFY_SECURITY_REQ_PARTNER  (1ULL << 26)
+#define UCSI_NTFY_PARTNER_CHANGE        (1ULL << 27)
+#define UCSI_NTFY_PWR_DIR_CHANGE        (1ULL << 28)
+#define UCSI_NTFY_SET_RETIMER_MODE      (1ULL << 29)
+#define UCSI_NTFY_CONNECTOR_CHANGE      (1ULL << 30)
+#define UCSI_NTFY_ERROR                 (1ULL << 31)
+#define UCSI_NTFY_SINK_PATH_STS_CHANGE  (1ULL << 32)
+#define UCSI_NTFY_ALL_BASE              0xdbe70000ULL
+
+#define UCSI_CAP_ALT_MODE_DETAILS       (1U << 2)
+#define UCSI_CAP_PDO_DETAILS            (1U << 4)
+#define UCSI_CAP_EXT_SUPPLY_NTFY        (1U << 6)
+#define UCSI_CAP_PD_RESET               (1U << 7)
+#define UCSI_CAP_GET_ATTENTION_VDO      (1U << 9)
+#define UCSI_CAP_FW_UPDATE_REQ          (1U << 10)
+#define UCSI_CAP_SECURITY_REQ           (1U << 12)
+#define UCSI_CAP_SET_RETIMER_MODE       (1U << 13)
+
+/* Mainline PMIC_LOGS_ADSP_APPS charger_pd ULOG (drivers/soc/qcom/pmic_pdcharger_ulog.c) */
+#define PMIC_ULOG_GET_REQ               0x18U
+#define PMIC_ULOG_MAX_SIZE              8192U
+
 /* Mainline Altmode PAN over PMIC GLINK (owner = PMIC_GLINK_OWNER_USBC_PAN 32780) */
 #define USBC_SC8180X_NOTIFY_IND         0x13U
 #define USBC_CMD_WRITE_REQ              0x15U
@@ -86,6 +141,8 @@ extern "C" {
 #define BM_USB_INPUT_CURR_LIMIT         5U
 #define BM_USB_TYPE                     6U
 #define BM_USB_ADAP_TYPE                7U
+#define BM_USB_MOISTURE_DET_EN          8U
+#define BM_USB_MOISTURE_DET_STS         9U
 
 /* Xiaomi vendor properties (BATTMGR_XM_PROPERTY_GET/SET 0x50/0x51) */
 #define XM_BATT_VERIFY_DIGEST           0x01U
@@ -164,17 +221,25 @@ typedef struct _BM_CLIENT {
     uint32_t  last_mipps_pdo2;
     /* Mainline UCSI + Altmode PAN state on PMIC_RTR_ADSP_APPS */
     uint16_t  ucsi_version;
+    uint16_t  ucsi_features;
+    uint8_t   ucsi_num_connectors;
+    uint64_t  ucsi_ntfy_mask;
     uint32_t  ucsi_last_cci;
     uint32_t  ucsi_last_conn_stat;
+    uint32_t  ucsi_last_conn_cap;
     int       ucsi_ready;
     int       ucsi_notify_pending;
     int       pan_ack_pending;
     uint32_t  pan_ack_port;
-    /* Diagnostic charge-pump (BQ2597x / SC8551) telemetry */
+    /* Diagnostic charge-pump (BQ2597x / SC8551) & USB moisture/LPD telemetry */
     uint32_t  bq_vbus_mv;
     uint32_t  bq_ibus_ma;
     uint32_t  bq_sibus_ma;
+    uint32_t  usb_moisture_en;
+    uint32_t  usb_moisture_sts;
 } BM_CLIENT;
+
+uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features);
 
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops);
 
