@@ -28,6 +28,15 @@ static void bm_wr_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+static void bm_wr_le64(uint8_t *p, uint64_t v) {
+    bm_wr_le32(p + 0, (uint32_t)(v & 0xFFFFFFFFULL));
+    bm_wr_le32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFULL));
+}
+
+static uint16_t bm_rd_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
 static uint32_t bm_rd_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
@@ -259,22 +268,80 @@ uint32_t bm_compute_dual_fg_percent(uint32_t fg1_rm, uint32_t fg1_fcc,
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops) {
     memset(cli, 0, sizeof(*cli));
     if (ops) cli->ops = *ops;
-    cli->sdp_limit_port = -1;
 }
 
 static int bm_is_stopping(BM_CLIENT *cli) {
     return (cli->ops.is_stopping && cli->ops.is_stopping(cli->ops.ctx)) ? 1 : 0;
 }
 
-static void bm_write_hdr(uint8_t out[12], uint32_t opcode) {
-    bm_wr_le32(out + 0, PMIC_GLINK_OWNER_BATTMGR);
-    bm_wr_le32(out + 4, PMIC_GLINK_REQ_RESP);
+static void bm_write_hdr_ex(uint8_t out[12], uint32_t owner, uint32_t type, uint32_t opcode) {
+    bm_wr_le32(out + 0, owner);
+    bm_wr_le32(out + 4, type);
     bm_wr_le32(out + 8, opcode);
 }
 
+static void bm_write_hdr(uint8_t out[12], uint32_t opcode) {
+    bm_write_hdr_ex(out, PMIC_GLINK_OWNER_BATTMGR, PMIC_GLINK_REQ_RESP, opcode);
+}
+
+void bm_handle_async_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len) {
+    if (!cli || !pkt || len < 12U) return;
+    uint32_t owner  = bm_rd_le32(pkt + 0);
+    uint32_t opcode = bm_rd_le32(pkt + 8);
+
+    if (owner == PMIC_GLINK_OWNER_BATTMGR) {
+        if (opcode == BATTMGR_NOTIFICATION) {
+            cli->notif_count++;
+            cli->notif_pending = 1;
+        }
+        return;
+    }
+
+    if (owner == PMIC_GLINK_OWNER_USBC_PAN) {
+        uint32_t op_low = opcode & 0xFFU;
+        if (op_low == USBC_NOTIFY_IND || op_low == USBC_SC8180X_NOTIFY_IND) {
+            uint32_t port = (len >= 13U) ? (uint32_t)pkt[12] : 0U;
+            uint32_t ori  = (len >= 14U) ? (uint32_t)pkt[13] : 0U;
+            uint32_t mux  = (len >= 15U) ? (uint32_t)pkt[14] : 0U;
+            uint32_t svid = (opcode >> 16) & 0xFFFFU;
+            if (op_low == USBC_SC8180X_NOTIFY_IND && len >= 16U) {
+                uint32_t n = bm_rd_le32(pkt + 12);
+                port = n & 0xFFU;
+                ori  = (n >> 8) & 0xFFU;
+                mux  = (n >> 16) & 0xFFU;
+            }
+            cli->pan_ack_port    = port;
+            cli->pan_ack_pending = 1;
+            char msg[128];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[USBC-PAN] ind op=0x%02x port=%u ori=%u mux=%u svid=0x%04x len=%u\r\n",
+                        (unsigned)op_low, (unsigned)port, (unsigned)ori, (unsigned)mux,
+                        (unsigned)svid, (unsigned)len);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+        }
+        return;
+    }
+
+    if (owner == PMIC_GLINK_OWNER_USBC) {
+        if (opcode == UC_UCSI_USBC_NOTIFY_IND) {
+            uint32_t notif = (len >= 16U) ? bm_rd_le32(pkt + 12) : 0U;
+            uint32_t rcv   = (len >= 20U) ? bm_rd_le32(pkt + 16) : 0U;
+            cli->ucsi_notify_pending = 1;
+            char msg[112];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[UCSI-IND] notif=0x%08x recv=%u len=%u\r\n",
+                        (unsigned)notif, (unsigned)rcv, (unsigned)len);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+        }
+        return;
+    }
+}
+
 /* Send one PMIC_GLINK request and wait up to timeout_ms for its matching response.
- * Any asynchronous BATTMGR_NOTIFICATION (0x07) packets arriving mid-flight are
- * captured in cli->notif_pending without breaking the in-flight request! */
+ * Any asynchronous BATTMGR / USBC / UCSI indications arriving mid-flight are
+ * dispatched to bm_handle_async_packet without breaking the in-flight request. */
 static int bm_transact(BM_CLIENT *cli,
                        const uint8_t *req, uint32_t req_len,
                        uint32_t expect_opcode, int match_prop, uint32_t expect_prop,
@@ -290,7 +357,7 @@ static int bm_transact(BM_CLIENT *cli,
 
     uint64_t start_ms = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
     uint32_t elapsed = 0U;
-    uint8_t  rx[256];
+    uint8_t  rx[640];
 
     while (elapsed < timeout_ms && !bm_is_stopping(cli)) {
         uint32_t rem = timeout_ms - elapsed;
@@ -301,46 +368,45 @@ static int bm_transact(BM_CLIENT *cli,
             uint32_t owner  = bm_rd_le32(rx + 0);
             uint32_t type   = bm_rd_le32(rx + 4);
             uint32_t opcode = bm_rd_le32(rx + 8);
-            if (owner == PMIC_GLINK_OWNER_BATTMGR) {
-                if (opcode == BATTMGR_NOTIFICATION) {
-                    cli->notif_count++;
-                    cli->notif_pending = 1;
-                } else if (type == PMIC_GLINK_REQ_RESP && opcode == expect_opcode) {
-                    uint32_t plen = (uint32_t)n - 12U;
-                    if (!match_prop) {
-                        if (out_val) *out_val = (plen >= 4U) ? bm_rd_le32(rx + 12) : 0U;
-                        if (out_data_len) *out_data_len = 0U;
-                        return 0;
-                    }
-                    if (plen >= 4U) {
-                        uint32_t prop = bm_rd_le32(rx + 12);
-                        if (prop == expect_prop) {
-                            /* Match mainline 0011-xiaomi-battmgr.patch:840-863 exactly:
-                             *   plen == 12 -> scalar intval {property, value, result}
-                             *   plen > 4   -> variable-length Xiaomi data {property, data[]} */
-                            if (plen == 12U) {
-                                uint32_t val = bm_rd_le32(rx + 16);
-                                uint32_t res = bm_rd_le32(rx + 20);
-                                if (res != 0U) return -(int)res;
-                                if (out_val) *out_val = val;
-                                if (out_data_len) *out_data_len = 0U;
-                                return 0;
-                            }
-                            if ((opcode == BATTMGR_XM_PROPERTY_GET || opcode == BATTMGR_XM_PROPERTY_SET) && plen > 4U) {
-                                uint32_t dlen = plen - 4U;
-                                if (dlen > 32U) dlen = 32U;
-                                if (out_val && dlen >= 4U) *out_val = bm_rd_le32(rx + 16);
-                                if (out_data && out_data_cap > 0U) {
-                                    uint32_t copy = (dlen < out_data_cap) ? dlen : out_data_cap;
-                                    memcpy(out_data, rx + 16, copy);
-                                }
-                                if (out_data_len) *out_data_len = dlen;
-                                return 0;
-                            }
-                            return -5;
+            int type_ok = (type == PMIC_GLINK_REQ_RESP) ||
+                          (expect_opcode == BATTMGR_REQUEST_NOTIFICATION && type == PMIC_GLINK_NOTIFY);
+            if (owner == PMIC_GLINK_OWNER_BATTMGR && opcode == expect_opcode && type_ok) {
+                uint32_t plen = (uint32_t)n - 12U;
+                if (!match_prop) {
+                    if (out_val) *out_val = (plen >= 4U) ? bm_rd_le32(rx + 12) : 0U;
+                    if (out_data_len) *out_data_len = 0U;
+                    return 0;
+                }
+                if (plen >= 4U) {
+                    uint32_t prop = bm_rd_le32(rx + 12);
+                    if (prop == expect_prop) {
+                        /* Match mainline 0011-xiaomi-battmgr.patch:840-863 exactly:
+                         *   plen == 12 -> scalar intval {property, value, result}
+                         *   plen > 4   -> variable-length Xiaomi data {property, data[]} */
+                        if (plen == 12U) {
+                            uint32_t val = bm_rd_le32(rx + 16);
+                            uint32_t res = bm_rd_le32(rx + 20);
+                            if (res != 0U) return -(int)res;
+                            if (out_val) *out_val = val;
+                            if (out_data_len) *out_data_len = 0U;
+                            return 0;
                         }
+                        if ((opcode == BATTMGR_XM_PROPERTY_GET || opcode == BATTMGR_XM_PROPERTY_SET) && plen > 4U) {
+                            uint32_t dlen = plen - 4U;
+                            if (dlen > 32U) dlen = 32U;
+                            if (out_val && dlen >= 4U) *out_val = bm_rd_le32(rx + 16);
+                            if (out_data && out_data_cap > 0U) {
+                                uint32_t copy = (dlen < out_data_cap) ? dlen : out_data_cap;
+                                memcpy(out_data, rx + 16, copy);
+                            }
+                            if (out_data_len) *out_data_len = dlen;
+                            return 0;
+                        }
+                        return -5;
                     }
                 }
+            } else {
+                bm_handle_async_packet(cli, rx, (uint32_t)n);
             }
         }
         if (cli->ops.now_ms) {
@@ -354,13 +420,248 @@ static int bm_transact(BM_CLIENT *cli,
 }
 
 int bm_enable_notifications(BM_CLIENT *cli) {
+    /* Exact mainline qcom_battmgr_enable_worker (qcom_battmgr.c:2295):
+     *   hdr.type = PMIC_GLINK_NOTIFY (2), zeroed payload. */
     uint8_t req[28];
-    bm_write_hdr(req, BATTMGR_REQUEST_NOTIFICATION);
-    bm_wr_le32(req + 12, 0U);   /* battery_id */
-    bm_wr_le32(req + 16, 0U);   /* power_state */
-    bm_wr_le32(req + 20, 1U);   /* low_capacity */
-    bm_wr_le32(req + 24, 100U); /* high_capacity */
+    memset(req, 0, sizeof(req));
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_BATTMGR, PMIC_GLINK_NOTIFY, BATTMGR_REQUEST_NOTIFICATION);
     return bm_transact(cli, req, sizeof(req), BATTMGR_REQUEST_NOTIFICATION, 0, 0U, 1000U, NULL, NULL, 0U, NULL);
+}
+
+/* ============================================================================
+ * Mainline pmic_glink_altmode (OWNER 32780) + ucsi_glink (OWNER 32779)
+ * Keeps ADSP charger_pd Type-C / PD / UCSI state machine alive & unblocked.
+ * ========================================================================== */
+static int bm_usbc_pan_write(BM_CLIENT *cli, uint32_t cmd, uint32_t arg) {
+    if (!cli || !cli->ops.send_pkt || !cli->ops.recv_pkt) return -1;
+    uint8_t req[24];
+    memset(req, 0, sizeof(req));
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC_PAN, PMIC_GLINK_REQ_RESP, USBC_CMD_WRITE_REQ);
+    bm_wr_le32(req + 12, cmd);
+    bm_wr_le32(req + 16, arg);
+    bm_wr_le32(req + 20, 0U);
+    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
+
+    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
+    uint32_t el = 0U;
+    uint8_t rx[640];
+    while (el < 500U && !bm_is_stopping(cli)) {
+        int n = cli->ops.recv_pkt(cli->ops.ctx, rx, sizeof(rx), 100U);
+        if (n < 0) return -4;
+        if (n >= 12) {
+            uint32_t owner  = bm_rd_le32(rx + 0);
+            uint32_t opcode = bm_rd_le32(rx + 8);
+            if (owner == PMIC_GLINK_OWNER_USBC_PAN && (opcode & 0xFFU) == USBC_CMD_WRITE_REQ) {
+                return 0;
+            }
+            bm_handle_async_packet(cli, rx, (uint32_t)n);
+        }
+        if (cli->ops.now_ms) {
+            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
+            el = (now >= t0) ? (uint32_t)(now - t0) : 500U;
+        } else {
+            el += 100U;
+        }
+    }
+    return -60;
+}
+
+static int bm_ucsi_read_buf(BM_CLIENT *cli, uint8_t out_buf[UCSI_BUF_V2_SIZE], uint32_t *out_blen) {
+    if (!cli || !cli->ops.send_pkt || !cli->ops.recv_pkt) return -1;
+    uint8_t req[12];
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC, PMIC_GLINK_REQ_RESP, UC_UCSI_READ_BUF_REQ);
+    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
+
+    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
+    uint32_t el = 0U;
+    uint8_t rx[640];
+    while (el < 600U && !bm_is_stopping(cli)) {
+        int n = cli->ops.recv_pkt(cli->ops.ctx, rx, sizeof(rx), 100U);
+        if (n < 0) return -4;
+        if (n >= 12) {
+            uint32_t owner  = bm_rd_le32(rx + 0);
+            uint32_t opcode = bm_rd_le32(rx + 8);
+            if (owner == PMIC_GLINK_OWNER_USBC && opcode == UC_UCSI_READ_BUF_REQ) {
+                if ((uint32_t)n < 12U + 16U + 4U) return -5;
+                uint32_t blen = (cli->ucsi_version >= 0x0200U) ? UCSI_BUF_V2_SIZE
+                              : (cli->ucsi_version != 0U)      ? UCSI_BUF_V1_SIZE
+                              : (((uint32_t)n > 12U + UCSI_BUF_V2_SIZE) ? UCSI_BUF_V2_SIZE : UCSI_BUF_V1_SIZE);
+                if (blen > (uint32_t)n - 16U) blen = (uint32_t)n - 16U;
+                uint32_t ret_code = bm_rd_le32(rx + 12U + blen);
+                if (ret_code != 0U) return -(int)ret_code;
+                memset(out_buf, 0, UCSI_BUF_V2_SIZE);
+                memcpy(out_buf, rx + 12U, blen);
+                if (out_blen) *out_blen = blen;
+                return 0;
+            }
+            bm_handle_async_packet(cli, rx, (uint32_t)n);
+        }
+        if (cli->ops.now_ms) {
+            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
+            el = (now >= t0) ? (uint32_t)(now - t0) : 600U;
+        } else {
+            el += 100U;
+        }
+    }
+    return -60;
+}
+
+static int bm_ucsi_write_ctrl(BM_CLIENT *cli, uint64_t command) {
+    if (!cli || !cli->ops.send_pkt || !cli->ops.recv_pkt || cli->ucsi_version == 0U) return -1;
+    uint32_t blen = (cli->ucsi_version >= 0x0200U) ? UCSI_BUF_V2_SIZE : UCSI_BUF_V1_SIZE;
+    uint32_t req_len = 12U + blen + 4U;
+    uint8_t req[12U + UCSI_BUF_V2_SIZE + 4U];
+    memset(req, 0, req_len);
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC, PMIC_GLINK_REQ_RESP, UC_UCSI_WRITE_BUF_REQ);
+    bm_wr_le64(req + 12U + UCSI_OFF_CONTROL, command);
+    if (cli->ops.send_pkt(cli->ops.ctx, req, req_len) != 0) return -3;
+
+    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
+    uint32_t el = 0U;
+    uint8_t rx[640];
+    while (el < 600U && !bm_is_stopping(cli)) {
+        int n = cli->ops.recv_pkt(cli->ops.ctx, rx, sizeof(rx), 100U);
+        if (n < 0) return -4;
+        if (n >= 12) {
+            uint32_t owner  = bm_rd_le32(rx + 0);
+            uint32_t opcode = bm_rd_le32(rx + 8);
+            if (owner == PMIC_GLINK_OWNER_USBC && opcode == UC_UCSI_WRITE_BUF_REQ) {
+                uint32_t rc = (n >= 16) ? bm_rd_le32(rx + 12) : 0U;
+                return (rc == 0U) ? 0 : -(int)rc;
+            }
+            bm_handle_async_packet(cli, rx, (uint32_t)n);
+        }
+        if (cli->ops.now_ms) {
+            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
+            el = (now >= t0) ? (uint32_t)(now - t0) : 600U;
+        } else {
+            el += 100U;
+        }
+    }
+    return -60;
+}
+
+static int bm_ucsi_wait_cci(BM_CLIENT *cli, uint32_t mask, uint32_t timeout_ms,
+                            uint8_t out_buf[UCSI_BUF_V2_SIZE], uint32_t *out_cci) {
+    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
+    uint32_t el = 0U;
+    uint32_t cci = 0U;
+    while (el < timeout_ms && !bm_is_stopping(cli)) {
+        uint32_t blen = 0U;
+        if (bm_ucsi_read_buf(cli, out_buf, &blen) == 0) {
+            cci = bm_rd_le32(out_buf + UCSI_OFF_CCI);
+            cli->ucsi_last_cci = cci;
+            if (out_cci) *out_cci = cci;
+            if ((cci & mask) != 0U) return 0;
+        }
+        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 40U);
+        if (cli->ops.now_ms) {
+            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
+            el = (now >= t0) ? (uint32_t)(now - t0) : timeout_ms;
+        } else {
+            el += 40U;
+        }
+    }
+    return -60;
+}
+
+static void bm_ucsi_ack(BM_CLIENT *cli, int ack_conn_change) {
+    uint64_t cmd = 0x04ULL | (1ULL << 17); /* UCSI_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE */
+    if (ack_conn_change) cmd |= (1ULL << 16); /* UCSI_ACK_CONNECTOR_CHANGE */
+    (void)bm_ucsi_write_ctrl(cli, cmd);
+}
+
+int bm_usbc_init(BM_CLIENT *cli) {
+    if (!cli) return -1;
+    int pan_rc = bm_usbc_pan_write(cli, ALTMODE_PAN_EN, 0U);
+
+    uint8_t ubuf[UCSI_BUF_V2_SIZE];
+    uint32_t blen = 0U;
+    int rd_rc = bm_ucsi_read_buf(cli, ubuf, &blen);
+    int rst_rc = -1, ntfy_rc = -1;
+    uint32_t cci = 0U, conn1 = 0U;
+
+    if (rd_rc == 0) {
+        cli->ucsi_version = bm_rd_le16(ubuf + UCSI_OFF_VERSION);
+        cci = bm_rd_le32(ubuf + UCSI_OFF_CCI);
+        cli->ucsi_last_cci = cci;
+    }
+
+    if (cli->ucsi_version != 0U) {
+        /* 1. PPM_RESET (0x01) -> wait UCSI_CCI_RESET_COMPLETE (bit 27) */
+        if (bm_ucsi_write_ctrl(cli, 0x01ULL) == 0) {
+            rst_rc = bm_ucsi_wait_cci(cli, (1U << 27), 800U, ubuf, &cci);
+        }
+        /* 2. SET_NOTIFICATION_ENABLE (0x05 | UCSI_ENABLE_NTFY_ALL 0xdbe70000) */
+        if (bm_ucsi_write_ctrl(cli, 0x05ULL | 0xdbe70000ULL) == 0) {
+            ntfy_rc = bm_ucsi_wait_cci(cli, (1U << 31) | (1U << 30), 400U, ubuf, &cci);
+            bm_ucsi_ack(cli, 0);
+        }
+        /* 3. GET_CONNECTOR_STATUS for connector 1 (0x12 | (1 << 16)) */
+        if (bm_ucsi_write_ctrl(cli, 0x12ULL | (1ULL << 16)) == 0) {
+            if (bm_ucsi_wait_cci(cli, (1U << 31) | (1U << 30), 400U, ubuf, &cci) == 0 &&
+                (cci & (1U << 31)) != 0U) {
+                conn1 = bm_rd_le32(ubuf + UCSI_OFF_MESSAGE_IN);
+                cli->ucsi_last_conn_stat = conn1;
+            }
+            bm_ucsi_ack(cli, 1);
+        }
+        cli->ucsi_ready = 1;
+    }
+
+    {
+        char msg[160];
+        bm_snprintf(msg, sizeof(msg) - 1U,
+                    "[USBC] init pan_en=%d ucsi_rd=%d ver=0x%04x blen=%u rst=%d ntfy=%d cci=0x%08x conn1=0x%08x\r\n",
+                    pan_rc, rd_rc, (unsigned)cli->ucsi_version, (unsigned)blen,
+                    rst_rc, ntfy_rc, (unsigned)cci, (unsigned)conn1);
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+    }
+    return (pan_rc == 0 || cli->ucsi_ready) ? 0 : -1;
+}
+
+void bm_service_usbc_pending(BM_CLIENT *cli) {
+    if (!cli) return;
+
+    if (cli->pan_ack_pending) {
+        uint32_t port = cli->pan_ack_port;
+        cli->pan_ack_pending = 0;
+        int rc = bm_usbc_pan_write(cli, ALTMODE_PAN_ACK, port);
+        char msg[96];
+        bm_snprintf(msg, sizeof(msg) - 1U, "[USBC-PAN] sent PAN_ACK port=%u rc=%d\r\n", (unsigned)port, rc);
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+    }
+
+    if (cli->ucsi_notify_pending && cli->ucsi_version != 0U) {
+        cli->ucsi_notify_pending = 0;
+        uint8_t ubuf[UCSI_BUF_V2_SIZE];
+        uint32_t blen = 0U;
+        if (bm_ucsi_read_buf(cli, ubuf, &blen) == 0) {
+            uint32_t cci = bm_rd_le32(ubuf + UCSI_OFF_CCI);
+            uint32_t conn = (cci >> 1) & 0x7FU;
+            cli->ucsi_last_cci = cci;
+            if (conn != 0U && conn <= 3U) {
+                uint32_t cstat = 0U, cci2 = 0U;
+                if (bm_ucsi_write_ctrl(cli, 0x12ULL | ((uint64_t)conn << 16)) == 0 &&
+                    bm_ucsi_wait_cci(cli, (1U << 31) | (1U << 30), 300U, ubuf, &cci2) == 0 &&
+                    (cci2 & (1U << 31)) != 0U) {
+                    cstat = bm_rd_le32(ubuf + UCSI_OFF_MESSAGE_IN);
+                    cli->ucsi_last_conn_stat = cstat;
+                }
+                bm_ucsi_ack(cli, 1);
+                char msg[128];
+                bm_snprintf(msg, sizeof(msg) - 1U,
+                            "[UCSI] conn%u change cci=0x%08x status=0x%08x (acked)\r\n",
+                            (unsigned)conn, (unsigned)cci, (unsigned)cstat);
+                msg[sizeof(msg) - 1U] = 0;
+                bm_log(cli, msg);
+            } else if ((cci & ((1U << 31) | (1U << 30))) != 0U) {
+                bm_ucsi_ack(cli, 0);
+            }
+        }
+    }
 }
 
 int bm_req_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t property, uint32_t value, uint32_t *out_val) {
@@ -524,7 +825,8 @@ int bm_poll_snapshot(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap, int includ
         }
     }
 
-    /* 6. USB supply properties */
+    /* 6. USB supply properties (mainline a250ac62: NEVER force BM_USB_INPUT_CURR_LIMIT
+     *    over battmgr; let ADSP charger_pd + UCSI manage Type-C / PD / MiPPS ICL cleanly) */
     if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_ONLINE, 0U, &v) == 0) {
         cur.UsbOnline = (v != 0U) ? 1U : 0U;
         cur.ValidMask |= WINSHENG_BM_VALID_USB;
@@ -537,25 +839,7 @@ int bm_poll_snapshot(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap, int includ
     if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_CURR_MAX, 0U, &v) == 0) cur.UsbCurrentMaxMa = v / 1000U;
     if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_INPUT_CURR_LIMIT, 0U, &v) == 0) cur.UsbInputLimitMa = v / 1000U;
 
-    /* Match mainline/ShengBattmgr SDP/CDP host USB input current limit elevation (900mA SDP / 1500mA CDP) */
-    if (cur.UsbOnline) {
-        int port = (cur.UsbAdapType > 0U) ? (int)cur.UsbAdapType : (int)cur.UsbType;
-        if (port != cli->sdp_limit_port) {
-            cli->sdp_limit_port = port;
-            cli->sdp_limit_tries = 0U;
-        }
-        uint32_t want_ua = (port == (int)WINSHENG_USB_TYPE_SDP) ? 900000U
-                         : (port == (int)WINSHENG_USB_TYPE_CDP) ? 1500000U : 0U;
-        if (want_ua > 0U && cli->sdp_limit_tries < 3U && (cur.UsbInputLimitMa * 1000U + 100000U) < want_ua) {
-            cli->sdp_limit_tries++;
-            (void)bm_req_prop(cli, BATTMGR_USB_PROPERTY_SET, BM_USB_INPUT_CURR_LIMIT, want_ua, NULL);
-        }
-    } else {
-        cli->sdp_limit_port = -1;
-        cli->sdp_limit_tries = 0U;
-    }
-
-    /* 7. Xiaomi fast-charge / MiPPS / auth telemetry */
+    /* 7. Xiaomi fast-charge / MiPPS / charge-pump / auth telemetry */
     if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_REAL_TYPE, 0U, &v) == 0) {
         cur.RealType = v;
         cur.ValidMask |= WINSHENG_BM_VALID_XM_FASTCHG;
@@ -570,6 +854,9 @@ int bm_poll_snapshot(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap, int includ
     if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_ADAPTER_SVID, 0U, &v) == 0) cur.AdapterSvid = v;
     if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_PDO2, 0U, &v) == 0) cur.Pdo2 = v;
     if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_APDO_MAX, 0U, &v) == 0) cur.ApdoMax = v;
+    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_BQ2597X_BUS_VOLTAGE, 0U, &v) == 0) cli->bq_vbus_mv = v;
+    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_BQ2597X_BUS_CURRENT, 0U, &v) == 0) cli->bq_ibus_ma = v;
+    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_BQ2597X_SLAVE_BUS_CURR, 0U, &v) == 0) cli->bq_sibus_ma = v;
 
     if (!got_any) return -1;
 

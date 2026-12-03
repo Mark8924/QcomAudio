@@ -16,8 +16,11 @@
 extern "C" {
 #endif
 
-/* PMIC GLink header & opcodes (mainline drivers/power/supply/qcom_battmgr.c) */
+/* PMIC GLink header & opcodes (mainline drivers/power/supply/qcom_battmgr.c +
+ * drivers/soc/qcom/pmic_glink_altmode.c + drivers/usb/typec/ucsi/ucsi_glink.c) */
 #define PMIC_GLINK_OWNER_BATTMGR        32778U
+#define PMIC_GLINK_OWNER_USBC           32779U
+#define PMIC_GLINK_OWNER_USBC_PAN       32780U
 #define PMIC_GLINK_REQ_RESP             1U
 #define PMIC_GLINK_NOTIFY               2U
 
@@ -29,6 +32,25 @@ extern "C" {
 #define BATTMGR_USB_PROPERTY_SET        0x33U
 #define BATTMGR_XM_PROPERTY_GET         0x50U
 #define BATTMGR_XM_PROPERTY_SET         0x51U
+
+/* Mainline UCSI over PMIC GLINK (owner = PMIC_GLINK_OWNER_USBC 32779) */
+#define UC_UCSI_READ_BUF_REQ            0x11U
+#define UC_UCSI_WRITE_BUF_REQ           0x12U
+#define UC_UCSI_USBC_NOTIFY_IND         0x13U
+
+#define UCSI_BUF_V1_SIZE                48U
+#define UCSI_BUF_V2_SIZE                528U
+#define UCSI_OFF_VERSION                0U
+#define UCSI_OFF_CCI                    4U
+#define UCSI_OFF_CONTROL                8U
+#define UCSI_OFF_MESSAGE_IN             16U
+
+/* Mainline Altmode PAN over PMIC GLINK (owner = PMIC_GLINK_OWNER_USBC_PAN 32780) */
+#define USBC_SC8180X_NOTIFY_IND         0x13U
+#define USBC_CMD_WRITE_REQ              0x15U
+#define USBC_NOTIFY_IND                 0x16U
+#define ALTMODE_PAN_EN                  0x10U
+#define ALTMODE_PAN_ACK                 0x11U
 
 /* Xiaomi SM8550 (sheng) battery property wire IDs (+1 after BATT_CHG_CTRL_LIM_MAX=11
  * because Xiaomi inserted BATT_CONSTANT_CURRENT at wire ID 12). */
@@ -83,6 +105,9 @@ extern "C" {
 #define XM_BATT_PD_VERIFED              0x18U
 #define XM_BATT_PDO2                    0x19U
 #define XM_BATT_UVDM_STATE              0x1aU
+#define XM_BATT_BQ2597X_BUS_CURRENT     0x1dU
+#define XM_BATT_BQ2597X_SLAVE_BUS_CURR  0x1eU
+#define XM_BATT_BQ2597X_BUS_VOLTAGE     0x20U
 #define XM_BATT_FASTCHGMODE             0x2bU
 #define XM_BATT_QUICK_CHARGE_TYPE       0x31U
 #define XM_BATT_APDO_MAX                0x32U
@@ -130,17 +155,34 @@ typedef struct _BM_CLIENT {
     uint32_t  seq;
     uint32_t  notif_count;
     int       notif_pending;
-    int       sdp_limit_port;
-    uint32_t  sdp_limit_tries;
     int       fg_auth_done;
     int       mipps_attempted_for_attach;
+    uint32_t  mipps_retries_for_attach;
     uint32_t  last_usb_online;
+    uint32_t  last_mipps_rtype;
+    uint32_t  last_mipps_svid;
+    uint32_t  last_mipps_pdo2;
+    /* Mainline UCSI + Altmode PAN state on PMIC_RTR_ADSP_APPS */
+    uint16_t  ucsi_version;
+    uint32_t  ucsi_last_cci;
+    uint32_t  ucsi_last_conn_stat;
+    int       ucsi_ready;
+    int       ucsi_notify_pending;
+    int       pan_ack_pending;
+    uint32_t  pan_ack_port;
+    /* Diagnostic charge-pump (BQ2597x / SC8551) telemetry */
+    uint32_t  bq_vbus_mv;
+    uint32_t  bq_ibus_ma;
+    uint32_t  bq_sibus_ma;
 } BM_CLIENT;
 
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops);
 
 /* Core serialized PMIC GLINK operations */
 int bm_enable_notifications(BM_CLIENT *cli);
+int bm_usbc_init(BM_CLIENT *cli);
+void bm_handle_async_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len);
+void bm_service_usbc_pending(BM_CLIENT *cli);
 int bm_req_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t property, uint32_t value, uint32_t *out_val);
 int bm_req_xm_vdm(BM_CLIENT *cli, uint32_t opcode, uint32_t property,
                   const uint8_t in_be16[16], uint8_t out_be16[16]);

@@ -509,7 +509,7 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 #define MAX_PMIC_LOCAL_INTENTS   16U
 #define MAX_PMIC_REMOTE_INTENTS  32U
 #define PMIC_RX_Q_CAP            16U
-#define PMIC_RX_PKT_MAX          256U
+#define PMIC_RX_PKT_MAX          640U
 #define MAX_IPCRTR_LOCAL_INTENTS  8U
 #define MAX_IPCRTR_REMOTE_INTENTS 16U
 #define IPCRTR_RX_Q_CAP          16U
@@ -567,7 +567,7 @@ typedef struct _GLINK_CTX {
     BOOLEAN  pmic_riid_used[MAX_PMIC_REMOTE_INTENTS];
     uint32_t pmic_riid_cnt;
 
-    uint8_t  pmic_liid_buf[MAX_PMIC_LOCAL_INTENTS][512];
+    uint8_t  pmic_liid_buf[MAX_PMIC_LOCAL_INTENTS][PMIC_RX_PKT_MAX];
     uint32_t pmic_liid_off[MAX_PMIC_LOCAL_INTENTS];
     uint32_t pmic_liid_cnt;
 
@@ -1404,7 +1404,7 @@ static uint32_t GlinkAdvertisePmicIntents(GLINK_CTX *g, uint32_t cnt) {
         g->pmic_liid_off[idx] = 0U;
         uint8_t pkt[16];
         uint16_t cmd = GLINK_CMD_INTENT;
-        uint32_t c1 = 1U, sz = 512U, id = idx + 1U;
+        uint32_t c1 = 1U, sz = PMIC_RX_PKT_MAX, id = idx + 1U;
         RtlCopyMemory(pkt + 0,  &cmd, 2);
         RtlCopyMemory(pkt + 2,  &g->pmic_lcid, 2);
         RtlCopyMemory(pkt + 4,  &c1, 4);
@@ -2089,6 +2089,9 @@ static int GlinkRecvPmicData(GLINK_CTX *g, uint8_t *outBuf, uint32_t cap, uint32
             GlinkLockRelease(g);
             return (int)len;
         }
+        /* Clear NotificationEvent under GlinkLock once RX ring is empty so
+         * Step 7's KeWaitForMultipleObjects sleeps cleanly instead of spinning. */
+        if (g->pmic_rx_ev) KeClearEvent(g->pmic_rx_ev);
         GlinkLockRelease(g);
 
         LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
@@ -3346,16 +3349,22 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                           curGen, enRc, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt);
             QcomAudLogFlush();
 
+            /* Mainline pmic_glink_altmode (PAN_EN) + ucsi_glink (PPM_RESET + NTFY_ENABLE) */
+            (void)bm_usbc_init(&cli);
+
             /* Immediate first telemetry poll so Windows leaves boot UNKNOWN state right away */
             if (bm_poll_snapshot(&cli, &snap, 1) == 0) {
                 PublishBattSnapshot(Hw, &snap);
                 prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
                 prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
-                QcomAudLogFmt("[BATTMGR] INIT soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW auth=%u/%u pdv=%u fast=%u\r\n",
+                QcomAudLogFmt("[BATTMGR] INIT soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u\r\n",
                               snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
                               snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
                               (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
                               snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
+                              snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
+                              snap.UsbType, snap.UsbAdapType, snap.Pdo2, snap.AdapterSvid,
+                              cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
                               snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode);
                 QcomAudLogFlush();
             }
@@ -3373,13 +3382,18 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 int pdAuth = 0; uint32_t pmax = 0U;
                 (void)bm_run_mipps_auth(&cli, -1, &pdAuth, &pmax);
                 cli.mipps_attempted_for_attach = 1;
-                cli.last_usb_online = 1U;
+                cli.mipps_retries_for_attach   = 1U;
+                cli.last_usb_online            = 1U;
+                cli.last_mipps_rtype           = snap.RealType;
+                cli.last_mipps_svid            = snap.AdapterSvid;
+                cli.last_mipps_pdo2            = snap.Pdo2;
                 if (bm_poll_snapshot(&cli, &snap, 1) == 0) {
                     PublishBattSnapshot(Hw, &snap);
                 }
             } else {
                 cli.last_usb_online = snap.UsbOnline;
                 cli.mipps_attempted_for_attach = 0;
+                cli.mipps_retries_for_attach   = 0U;
             }
         }
 
@@ -3397,30 +3411,41 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             }
         }
 
-        /* 5. Drain any queued ADSP async notifications */
+        /* 5. Drain any queued ADSP async notifications (BATTMGR + USBC_PAN + UCSI) */
         {
             uint8_t tmp[PMIC_RX_PKT_MAX];
-            while (GlinkRecvPmicData(&Hw->Glink, tmp, sizeof(tmp), 0U, &Hw->BattmgrStopEvent) > 0) {
-                if (Le32(tmp + 0) == PMIC_GLINK_OWNER_BATTMGR && Le32(tmp + 8) == BATTMGR_NOTIFICATION) {
-                    cli.notif_count++;
-                    cli.notif_pending = 1;
-                }
+            int rxLen;
+            while ((rxLen = GlinkRecvPmicData(&Hw->Glink, tmp, sizeof(tmp), 0U, &Hw->BattmgrStopEvent)) > 0) {
+                bm_handle_async_packet(&cli, tmp, (uint32_t)rxLen);
             }
+            bm_service_usbc_pending(&cli);
         }
 
         /* 6. Periodic or notification-driven poll */
         int includeSlow = ((pollTicks % 12U) == 0U) ? 1 : 0;
         cli.notif_pending = 0;
         if (bm_poll_snapshot(&cli, &snap, includeSlow) == 0) {
+            bm_service_usbc_pending(&cli);
             PublishBattSnapshot(Hw, &snap);
             pollTicks++;
 
-            /* Trigger MiPPS 120W auth on USB plug-in (0 -> 1) */
-            if (snap.UsbOnline && (!cli.last_usb_online || !cli.mipps_attempted_for_attach)) {
-                cli.last_usb_online = 1U;
+            /* Trigger MiPPS 120W auth on USB plug-in (0 -> 1) OR when late PD negotiation
+             * upgrades pdo2 / svid / real_type to Xiaomi PD/PPS after initial attach. */
+            BOOLEAN latePdUpgrade = (snap.UsbOnline && !snap.PdVerified && cli.mipps_retries_for_attach < 3U &&
+                                     ((snap.Pdo2 != 0U && cli.last_mipps_pdo2 == 0U) ||
+                                      (snap.AdapterSvid == XM_MIPPS_SVID && cli.last_mipps_svid != XM_MIPPS_SVID) ||
+                                      (snap.RealType >= 6U && cli.last_mipps_rtype < 6U)));
+            if (snap.UsbOnline && (!cli.last_usb_online || !cli.mipps_attempted_for_attach || latePdUpgrade)) {
+                cli.last_usb_online            = 1U;
                 cli.mipps_attempted_for_attach = 1;
-                QcomAudLogFmt("[MIPPS] USB attached (rtype=%u pdo2=0x%08x svid=0x%04x) -> starting MiPPS auth\r\n",
-                              snap.RealType, snap.Pdo2, snap.AdapterSvid);
+                cli.mipps_retries_for_attach++;
+                cli.last_mipps_rtype           = snap.RealType;
+                cli.last_mipps_svid            = snap.AdapterSvid;
+                cli.last_mipps_pdo2            = snap.Pdo2;
+                QcomAudLogFmt("[MIPPS] USB %s (try=%u rtype=%u pdo2=0x%08x svid=0x%04x uv=%u ui=%u ulim=%u) -> starting MiPPS auth\r\n",
+                              latePdUpgrade ? "PD-upgrade" : "attached",
+                              cli.mipps_retries_for_attach, snap.RealType, snap.Pdo2, snap.AdapterSvid,
+                              snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa);
                 QcomAudLogFlush();
                 int pdAuth = 0; uint32_t pmax = 0U;
                 (void)bm_run_mipps_auth(&cli, -1, &pdAuth, &pmax);
@@ -3428,8 +3453,12 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                     PublishBattSnapshot(Hw, &snap);
                 }
             } else if (!snap.UsbOnline && cli.last_usb_online) {
-                cli.last_usb_online = 0U;
+                cli.last_usb_online            = 0U;
                 cli.mipps_attempted_for_attach = 0;
+                cli.mipps_retries_for_attach   = 0U;
+                cli.last_mipps_rtype           = 0U;
+                cli.last_mipps_svid            = 0U;
+                cli.last_mipps_pdo2            = 0U;
             }
 
             BOOLEAN changed = (snap.Percent != prevPct || snap.UsbOnline != prevUsb ||
@@ -3438,11 +3467,14 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             if (changed || (pollTicks % 12U) == 0U) {
                 prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
                 prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
-                QcomAudLogFmt("[BATTMGR] soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW auth=%u/%u pdv=%u fast=%u\r\n",
+                QcomAudLogFmt("[BATTMGR] soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u\r\n",
                               snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
                               snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
                               (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
                               snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
+                              snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
+                              snap.UsbType, snap.UsbAdapType, snap.Pdo2, snap.AdapterSvid,
+                              cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
                               snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode);
                 QcomAudLogFlush();
             }
@@ -3571,7 +3603,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.1.0 starting (AudioReach + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + MiPPS) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.2.0 starting (AudioReach + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + UCSI/PAN + MiPPS) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
