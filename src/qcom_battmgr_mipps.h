@@ -165,6 +165,7 @@ extern "C" {
 #define XM_BATT_BQ2597X_BUS_CURRENT     0x1dU
 #define XM_BATT_BQ2597X_SLAVE_BUS_CURR  0x1eU
 #define XM_BATT_BQ2597X_BUS_VOLTAGE     0x20U
+#define XM_BATT_INPUT_SUSPEND           0x2aU
 #define XM_BATT_FASTCHGMODE             0x2bU
 #define XM_BATT_QUICK_CHARGE_TYPE       0x31U
 #define XM_BATT_APDO_MAX                0x32U
@@ -223,6 +224,8 @@ typedef struct _BM_CLIENT {
     uint16_t  ucsi_version;
     uint16_t  ucsi_features;
     uint8_t   ucsi_num_connectors;
+    uint32_t  ucsi_buf_len;
+    uint8_t   ucsi_buf[UCSI_BUF_V2_SIZE];
     uint64_t  ucsi_ntfy_mask;
     uint32_t  ucsi_last_cci;
     uint32_t  ucsi_last_conn_stat;
@@ -231,12 +234,13 @@ typedef struct _BM_CLIENT {
     int       ucsi_notify_pending;
     int       pan_ack_pending;
     uint32_t  pan_ack_port;
-    /* Diagnostic charge-pump (BQ2597x / SC8551) & USB moisture/LPD telemetry */
+    /* Diagnostic charge-pump (BQ2597x / SC8551), USB moisture/LPD & input-suspend telemetry */
     uint32_t  bq_vbus_mv;
     uint32_t  bq_ibus_ma;
     uint32_t  bq_sibus_ma;
     uint32_t  usb_moisture_en;
     uint32_t  usb_moisture_sts;
+    uint32_t  input_suspend;
 } BM_CLIENT;
 
 uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features);
