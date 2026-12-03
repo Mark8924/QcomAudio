@@ -1274,10 +1274,13 @@ static BOOLEAN BootAdspFresh(VOID) {
         (void)RpmhWriteTcs0(rsc, ldob1 + 0x8U, 7U);
         (void)RpmhWriteTcs0(rsc, ldob1 + 0x4U, 1U);
     }
-    /* USB-C / Type-C / eUSB2-repeater PM8550 rails from sheng.dtb (needed before ADSP charger_pd LPD/Type-C init):
+    /* USB-C / Type-C / USB PHY / eUSB2-repeater PM8550 rails from sheng.dtb (needed before ADSP charger_pd init):
      * - bobb1 (3296mV, PMIC5_BOB_MODE_AUTO=6): fsa4480@42 SBU1/SBU2 mux vcc-supply
      * - ldob5 (3104mV, NPM=7): pm8550b-eusb2-repeater vdd3-supply
-     * - ldob15 (1800mV, NPM=7): pm8550b-eusb2-repeater vdd18-supply */
+     * - ldob15 (1800mV, NPM=7): pm8550b-eusb2-repeater vdd18-supply
+     * - ldoe1 (880mV, NPM=7): USB QMP/eUSB2 PHY vdda-phy
+     * - ldoe3 (1200mV, NPM=7): USB QMP/eUSB2 PHY vdda-pll
+     * - ldof3 (912mV, NPM=7): USB eUSB2 PHY vdda-qref */
     uint32_t bobb1 = CmdDbLookup(db, "bobb1");
     if (bobb1 != 0U) {
         (void)RpmhWriteTcs0(rsc, bobb1 + 0x0U, 3296U);
@@ -1296,6 +1299,24 @@ static BOOLEAN BootAdspFresh(VOID) {
         (void)RpmhWriteTcs0(rsc, ldob15 + 0x8U, 7U);
         (void)RpmhWriteTcs0(rsc, ldob15 + 0x4U, 1U);
     }
+    uint32_t ldoe1 = CmdDbLookup(db, "ldoe1");
+    if (ldoe1 != 0U) {
+        (void)RpmhWriteTcs0(rsc, ldoe1 + 0x0U, 880U);
+        (void)RpmhWriteTcs0(rsc, ldoe1 + 0x8U, 7U);
+        (void)RpmhWriteTcs0(rsc, ldoe1 + 0x4U, 1U);
+    }
+    uint32_t ldoe3 = CmdDbLookup(db, "ldoe3");
+    if (ldoe3 != 0U) {
+        (void)RpmhWriteTcs0(rsc, ldoe3 + 0x0U, 1200U);
+        (void)RpmhWriteTcs0(rsc, ldoe3 + 0x8U, 7U);
+        (void)RpmhWriteTcs0(rsc, ldoe3 + 0x4U, 1U);
+    }
+    uint32_t ldof3 = CmdDbLookup(db, "ldof3");
+    if (ldof3 != 0U) {
+        (void)RpmhWriteTcs0(rsc, ldof3 + 0x0U, 912U);
+        (void)RpmhWriteTcs0(rsc, ldof3 + 0x8U, 7U);
+        (void)RpmhWriteTcs0(rsc, ldof3 + 0x4U, 1U);
+    }
     UnmapIo(&rsc, SZ_RSC_DRV2);
     UnmapIo((volatile uint8_t **)&db, SZ_CMD_DB);
 
@@ -1304,8 +1325,8 @@ static BOOLEAN BootAdspFresh(VOID) {
         QcomAudLogFlush();
         return FALSE;
     }
-    QcomAudLogFmt("[PIL] RPMh (ldob1=0x%x bobb1=0x%x ldob5=0x%x ldob15=0x%x) + AOSS QMP adsp=on OK\r\n",
-                  ldob1, bobb1, ldob5, ldob15);
+    QcomAudLogFmt("[PIL] RPMh (ldob1=0x%x bobb1=0x%x ldob5=0x%x ldob15=0x%x ldoe1=0x%x ldoe3=0x%x ldof3=0x%x) + AOSS QMP adsp=on OK\r\n",
+                  ldob1, bobb1, ldob5, ldob15, ldoe1, ldoe3, ldof3);
     QcomAudLogFlush();
 
     PVOID dtbMetaVa = NULL; SIZE_T dtbMetaSz = 0;
@@ -3339,8 +3360,7 @@ static VOID ServiceIpcrtr(QCOM_AUD_HW *Hw) {
 
 /* ============================================================================
  * Strictly READ-ONLY PM8550B SPMI Observer Diagnostic Dump (ZERO SPMI WRITES)
- * Matches SM8550 SPMI Arbiter v7 layout (ShengKeys.c & UniXNU WifiProbe.cpp
- * sheng_charger_pmic_sample). Never maps PA_SPMI_CHNLS (0x0C500000).
+ * Uses SM8550 SPMI Arbiter v7 observer mapping; never maps PA_SPMI_CHNLS (0x0C500000).
  * ========================================================================== */
 static int SpmiObsFindApid(const volatile uint8_t *core, const volatile uint8_t *cnfg,
                            uint32_t apids, uint32_t ppid) {
@@ -3855,94 +3875,23 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
         }
 
         /* 3. Handle fresh ADSP boot or recovery generation */
-        BOOLEAN freshGen = (curGen != lastGen);
-        if (freshGen) {
+        if (curGen != lastGen) {
             lastGen = curGen;
             ulogDumps = 0U;
             initUlogDone = FALSE;
             initUlogAttempts = 0U;
             initUlogLastTick = 0U;
             pmicObsDumps = 0U;
+            pollTicks = 0U;
+            prevPct = 0xFFFFFFFFU; prevUsb = 0xFFFFFFFFU; prevSt = 0xFFFFFFFFU;
+            prevPdVer = 0xFFFFFFFFU; prevFast = 0xFFFFFFFFU; prevPmax = 0xFFFFFFFFU;
+            RtlZeroMemory(&snap, sizeof(snap));
             bm_client_init(&cli, &ops);
-            int enRc = bm_enable_notifications(&cli);
-            QcomAudLogFmt("[BATTMGR] gen=%ld enable_notif rc=%d (pmic_rcid=%u ri=%u ulog=%d/%d)\r\n",
-                          curGen, enRc, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt,
+            bm_reactor_start(&cli, BmIoNowMs(Hw));
+            QcomAudLogFmt("[BATTMGR] gen=%ld reactor started (pmic_rcid=%u ri=%u ulog=%d/%d)\r\n",
+                          curGen, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt,
                           Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0);
             QcomAudLogFlush();
-
-            /* Read-only snapshot BEFORE UCSI/PAN init so we can observe exact pre- vs post-UCSI state */
-            if (bm_poll_snapshot(&cli, &snap, 0) == 0) {
-                QcomAudLogFmt("[BATTMGR] PRE-USBC soc=%u%% mv=%u ma=%d st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u moist=%u/%u susp=%u\r\n",
-                              snap.Percent, snap.VoltageMv, snap.CurrentMa, snap.BattStatus,
-                              snap.UsbOnline, snap.RealType, snap.PowerMaxW,
-                              snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
-                              cli.usb_moisture_en, cli.usb_moisture_sts, cli.input_suspend);
-                QcomAudLogFlush();
-            }
-
-            /* Mainline pmic_glink_altmode (PAN_EN) + ucsi.c exact init state machine */
-            (void)bm_usbc_init(&cli);
-
-            /* Immediate first telemetry poll so Windows leaves boot UNKNOWN state right away */
-            if (bm_poll_snapshot(&cli, &snap, 1) == 0) {
-                PublishBattSnapshot(Hw, &snap);
-                prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
-                prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
-                QcomAudLogFmt("[BATTMGR] INIT soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u\r\n",
-                              snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
-                              snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
-                              (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
-                              snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
-                              snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
-                              snap.UsbType, snap.UsbAdapType, cli.usb_moisture_en, cli.usb_moisture_sts,
-                              cli.input_suspend, snap.Pdo2, snap.AdapterSvid,
-                              cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
-                              snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode);
-                QcomAudLogFlush();
-                if (snap.UsbOnline == 0U && pmicObsDumps < 4U) {
-                    DumpPm8550bChargerSpmi("INIT_USB0");
-                    pmicObsDumps++;
-                }
-            }
-
-            /* Capture initial ADSP charger_pd ULOG (INIT op=0x23 + runtime op=0x18); if usb==0, enable verbose PDPhy/TypeC/LPD ULOG */
-            if (!initUlogDone && ulogDumps < 4U) {
-                initUlogAttempts++;
-                if (DumpAdspChargerUlog(Hw, "INIT") > 0U) {
-                    initUlogDone = TRUE;
-                    ulogDumps++;
-                    if (snap.UsbOnline == 0U) {
-                        SetAdspChargerUlogProps(Hw, 0xFFFFFFFFFFFFFFFFULL, 5U);
-                    }
-                }
-            }
-
-            /* Authenticate both dual fuel gauges (FG1 + FG2) right after ADSP boot */
-            if (!InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) {
-                int a0 = 0, a1 = 0;
-                (void)bm_verify_fuel_gauges(&cli, &a0, &a1);
-                QcomAudLogFmt("[BATTMGR] startup FG auth: fg1=%d fg2=%d\r\n", a0, a1);
-                QcomAudLogFlush();
-            }
-
-            /* If already plugged into a charger at boot, run MiPPS 120W auth immediately */
-            if (snap.UsbOnline && !InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) {
-                int pdAuth = 0; uint32_t pmax = 0U;
-                (void)bm_run_mipps_auth(&cli, -1, &pdAuth, &pmax);
-                cli.mipps_attempted_for_attach = 1;
-                cli.mipps_retries_for_attach   = 1U;
-                cli.last_usb_online            = 1U;
-                cli.last_mipps_rtype           = snap.RealType;
-                cli.last_mipps_svid            = snap.AdapterSvid;
-                cli.last_mipps_pdo2            = snap.Pdo2;
-                if (bm_poll_snapshot(&cli, &snap, 1) == 0) {
-                    PublishBattSnapshot(Hw, &snap);
-                }
-            } else {
-                cli.last_usb_online = snap.UsbOnline;
-                cli.mipps_attempted_for_attach = 0;
-                cli.mipps_retries_for_attach   = 0U;
-            }
         }
 
         /* 4. Handle QcomPower resync ping (boot-order independent) */
@@ -3957,119 +3906,116 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             if (has && Hw->BattmgrPubCb) {
                 ExNotifyCallback(Hw->BattmgrPubCb, &cached, NULL);
             }
+            bm_reactor_request_refresh(&cli, 0);
         }
 
-        /* 5. Drain any queued ADSP async notifications (BATTMGR + USBC_PAN + UCSI) */
-        {
+        /* 5. Drain all immediately available PMIC GLink packets & advance non-blocking reactor */
+        uint32_t waitMs = 5000U;
+        for (ULONG burst = 0U; burst < 64U; burst++) {
             uint8_t tmp[PMIC_RX_PKT_MAX];
+            uint64_t nowMs = BmIoNowMs(Hw);
+            int rxCount = 0;
             int rxLen;
             while ((rxLen = GlinkRecvPmicData(&Hw->Glink, tmp, sizeof(tmp), 0U, &Hw->BattmgrStopEvent)) > 0) {
-                bm_handle_async_packet(&cli, tmp, (uint32_t)rxLen);
+                bm_reactor_on_packet(&cli, tmp, (uint32_t)rxLen, nowMs);
+                rxCount++;
             }
-            bm_service_usbc_pending(&cli);
-        }
 
-        /* 6. Periodic or notification-driven poll */
-        int includeSlow = ((pollTicks % 12U) == 0U) ? 1 : 0;
-        cli.notif_pending = 0;
-        if (bm_poll_snapshot(&cli, &snap, includeSlow) == 0) {
-            bm_service_usbc_pending(&cli);
-            PublishBattSnapshot(Hw, &snap);
-            pollTicks++;
+            int dispOff = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0) ? 1 : 0;
+            int snapUpdated = 0;
+            waitMs = bm_reactor_tick(&cli, &snap, nowMs, dispOff, &snapUpdated);
 
-            /* Trigger MiPPS 120W auth on USB plug-in (0 -> 1) OR when late PD negotiation
-             * upgrades pdo2 / svid / real_type to Xiaomi PD/PPS after initial attach. */
-            BOOLEAN latePdUpgrade = (snap.UsbOnline && !snap.PdVerified && cli.mipps_retries_for_attach < 3U &&
-                                     ((snap.Pdo2 != 0U && cli.last_mipps_pdo2 == 0U) ||
-                                      (snap.AdapterSvid == XM_MIPPS_SVID && cli.last_mipps_svid != XM_MIPPS_SVID) ||
-                                      (snap.RealType >= 6U && cli.last_mipps_rtype < 6U)));
-            if (snap.UsbOnline && (!cli.last_usb_online || !cli.mipps_attempted_for_attach || latePdUpgrade)) {
-                cli.last_usb_online            = 1U;
-                cli.mipps_attempted_for_attach = 1;
-                cli.mipps_retries_for_attach++;
-                cli.last_mipps_rtype           = snap.RealType;
-                cli.last_mipps_svid            = snap.AdapterSvid;
-                cli.last_mipps_pdo2            = snap.Pdo2;
-                QcomAudLogFmt("[MIPPS] USB %s (try=%u rtype=%u pdo2=0x%08x svid=0x%04x uv=%u ui=%u ulim=%u) -> starting MiPPS auth\r\n",
-                              latePdUpgrade ? "PD-upgrade" : "attached",
-                              cli.mipps_retries_for_attach, snap.RealType, snap.Pdo2, snap.AdapterSvid,
-                              snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa);
-                QcomAudLogFlush();
-                int pdAuth = 0; uint32_t pmax = 0U;
-                (void)bm_run_mipps_auth(&cli, -1, &pdAuth, &pmax);
-                if (bm_poll_snapshot(&cli, &snap, 1) == 0) {
-                    PublishBattSnapshot(Hw, &snap);
-                }
-            } else if (!snap.UsbOnline && cli.last_usb_online) {
-                cli.last_usb_online            = 0U;
-                cli.mipps_attempted_for_attach = 0;
-                cli.mipps_retries_for_attach   = 0U;
-                cli.last_mipps_rtype           = 0U;
-                cli.last_mipps_svid            = 0U;
-                cli.last_mipps_pdo2            = 0U;
-                if (pmicObsDumps < 4U) {
-                    DumpPm8550bChargerSpmi("USB_DROP");
+            if (snapUpdated) {
+                PublishBattSnapshot(Hw, &snap);
+                pollTicks++;
+                BOOLEAN isFirst = (pollTicks == 1U);
+                if (isFirst && snap.UsbOnline == 0U && pmicObsDumps < 4U) {
+                    DumpPm8550bChargerSpmi("INIT_USB0");
                     pmicObsDumps++;
                 }
-                if (ulogDumps < 4U) {
-                    if (DumpAdspChargerUlog(Hw, "USB_DROP") > 0U) {
+                if (prevUsb == 1U && snap.UsbOnline == 0U) {
+                    if (pmicObsDumps < 4U) {
+                        DumpPm8550bChargerSpmi("USB_DROP");
+                        pmicObsDumps++;
+                    }
+                    if (ulogDumps < 4U && DumpAdspChargerUlog(Hw, "USB_DROP") > 0U) {
+                        ulogDumps++;
+                    }
+                }
+                BOOLEAN changed = (isFirst || snap.Percent != prevPct || snap.UsbOnline != prevUsb ||
+                                   snap.BattStatus != prevSt || snap.PdVerified != prevPdVer ||
+                                   snap.FastchgMode != prevFast || snap.PowerMaxW != prevPmax);
+                if (changed || (pollTicks % 12U) == 0U) {
+                    prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
+                    prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
+                    QcomAudLogFmt("[BATTMGR] %ssoc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
+                                  isFirst ? "INIT " : "",
+                                  snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
+                                  snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
+                                  (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
+                                  snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
+                                  snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
+                                  snap.UsbType, snap.UsbAdapType, cli.usb_moisture_en, cli.usb_moisture_sts,
+                                  cli.input_suspend, snap.Pdo2, snap.AdapterSvid,
+                                  cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
+                                  snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode,
+                                  (unsigned)cli.ucsi_connected, (unsigned)cli.ucsi_power_op_mode,
+                                  (unsigned)cli.ucsi_partner_type);
+                    QcomAudLogFlush();
+                }
+
+                /* Capture initial ADSP charger_pd ULOG once PMIC_LOGS_ADSP_APPS opens */
+                if (!initUlogDone && ulogDumps < 4U && initUlogAttempts < 12U) {
+                    if (Hw->Glink.ulog_opened_local && Hw->Glink.ulog_opened_remote) {
+                        if (initUlogLastTick == 0U || (pollTicks - initUlogLastTick) >= 2U) {
+                            initUlogLastTick = pollTicks;
+                            initUlogAttempts++;
+                            if (DumpAdspChargerUlog(Hw, isFirst ? "INIT" : "INIT_RETRY") > 0U) {
+                                initUlogDone = TRUE;
+                                ulogDumps++;
+                                if (snap.UsbOnline == 0U) {
+                                    SetAdspChargerUlogProps(Hw, 0xFFFFFFFFFFFFFFFFULL, 5U);
+                                }
+                            }
+                        }
+                    } else if (pollTicks == 6U) {
+                        QcomAudLogFmt("[ADSP-ULOG] (INIT) still waiting for PMIC_LOGS_ADSP_APPS (loc=%d rem=%d ri=%u)\r\n",
+                                      Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0,
+                                      Hw->Glink.ulog_riid_cnt);
+                        QcomAudLogFlush();
+                    }
+                } else if (initUlogDone && snap.UsbOnline == 0U && pollTicks == 6U && ulogDumps < 4U) {
+                    if (DumpAdspChargerUlogOp(Hw, "LATER_USB0", PMIC_ULOG_GET_REQ, 160U) > 0U) {
                         ulogDumps++;
                     }
                 }
             }
 
-            /* Retry initial ADSP charger_pd ULOG capture once PMIC_LOGS_ADSP_APPS opens */
-            if (!initUlogDone && ulogDumps < 4U && initUlogAttempts < 12U) {
-                if (Hw->Glink.ulog_opened_local && Hw->Glink.ulog_opened_remote) {
-                    if (initUlogLastTick == 0U || (pollTicks - initUlogLastTick) >= 2U) {
-                        initUlogLastTick = pollTicks;
-                        initUlogAttempts++;
-                        if (DumpAdspChargerUlog(Hw, "INIT_RETRY") > 0U) {
-                            initUlogDone = TRUE;
-                            ulogDumps++;
-                            if (snap.UsbOnline == 0U) {
-                                SetAdspChargerUlogProps(Hw, 0xFFFFFFFFFFFFFFFFULL, 5U);
-                            }
-                        }
-                    }
-                } else if (pollTicks == 6U) {
-                    QcomAudLogFmt("[ADSP-ULOG] (INIT) still waiting for PMIC_LOGS_ADSP_APPS (loc=%d rem=%d ri=%u)\r\n",
-                                  Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0,
-                                  Hw->Glink.ulog_riid_cnt);
-                    QcomAudLogFlush();
-                }
-            } else if (initUlogDone && snap.UsbOnline == 0U && pollTicks == 6U && ulogDumps < 4U) {
-                if (DumpAdspChargerUlogOp(Hw, "LATER_USB0", PMIC_ULOG_GET_REQ, 160U) > 0U) {
-                    ulogDumps++;
-                }
+            GlinkPollOnce(&Hw->Glink);
+            ServiceIpcrtr(Hw);
+            if (rxCount == 0 && waitMs > 0U) {
+                break;
             }
-
-            BOOLEAN changed = (snap.Percent != prevPct || snap.UsbOnline != prevUsb ||
-                               snap.BattStatus != prevSt || snap.PdVerified != prevPdVer ||
-                               snap.FastchgMode != prevFast || snap.PowerMaxW != prevPmax);
-            if (changed || (pollTicks % 12U) == 0U) {
-                prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
-                prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
-                QcomAudLogFmt("[BATTMGR] soc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u\r\n",
-                              snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
-                              snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
-                              (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
-                              snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
-                              snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
-                              snap.UsbType, snap.UsbAdapType, cli.usb_moisture_en, cli.usb_moisture_sts,
-                              cli.input_suspend, snap.Pdo2, snap.AdapterSvid,
-                              cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
-                              snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode);
-                QcomAudLogFlush();
-            }
+            if (InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) break;
         }
 
         if (InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) break;
 
-        /* 7. Sleep 5s while screen is ON, 30s while screen is OFF (wakes immediately on ADSP notif / QcomPower req) */
-        LONGLONG periodMs = InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) ? 30000LL : 5000LL;
+        /* 6. Cap SMEM GLink poll sleep so in-flight responses and async [UCSI-IND]
+         *    are serviced promptly even when audio playback is idle (no GLink IRQ). */
+        uint32_t maxPollMs;
+        if (cli.bm_inflight || cli.ucsi_inflight_op || cli.pan_inflight) {
+            maxPollMs = 5U;
+        } else if (cli.ucsi_step != UCSI_STEP_READY || cli.auth_state != AUTH_ST_IDLE) {
+            maxPollMs = 20U;
+        } else {
+            maxPollMs = InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) ? 250U : 100U;
+        }
+        if (waitMs > maxPollMs) waitMs = maxPollMs;
+        if (waitMs < 1U) waitMs = 1U;
+
         LARGE_INTEGER waitTo;
-        waitTo.QuadPart = -periodMs * 10000LL;
+        waitTo.QuadPart = -(LONGLONG)waitMs * 10000LL;
         PVOID waitObjs[3];
         waitObjs[0] = &Hw->BattmgrStopEvent;
         waitObjs[1] = &Hw->BattmgrWakeEvent;
@@ -4187,7 +4133,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.5.0 starting (AudioReach + RPMh bobb1/ldob5/ldob15 + IPCRTR/PD-Mapper + PMIC_RTR Battmgr + UCSI 6.5.4 + SPMI-OBS + ULOG INIT/RUN + MiPPS) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.6.0 starting (AudioReach + RPMh USB PHY rails + IPCRTR/PD-Mapper + Non-Blocking UCSI 6.5.4/SET_UOR + Battmgr + MiPPS 120W Reactor) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);

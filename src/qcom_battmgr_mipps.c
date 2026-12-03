@@ -1,7 +1,9 @@
 /*
- * qcom_battmgr_mipps.c - Mainline Linux XIAOMI_BATTMGR_SM8550 (qcom_battmgr.c +
- * 0011-xiaomi-battmgr.patch) + Xiaomi MiPPS 120W & Dual Fuel Gauge HMAC-SHA256
- * Authentication Engine for Xiaomi Pad 6S Pro (sheng, SM8550).
+ * qcom_battmgr_mipps.c - Non-blocking SM8550 PMIC GLink Reactor:
+ *   - UCSI 1.2/2.0 PPM (owner 32779, strict UCSI 6.5.4 ACK_CC_CI, SET_UOR Host role)
+ *   - Battmgr telemetry & dual fuel-gauge HMAC-SHA256 authentication (owner 32778)
+ *   - Xiaomi MiPPS 120W UVDM charger authentication (PDO2 -> SET_UOR -> 200ms -> SVID -> VDM)
+ *   - Host-side SDP/CDP input current limit policy & unsolicited Altmode PAN ACK
  */
 #include "qcom_battmgr_mipps.h"
 #include <stdio.h>
@@ -12,6 +14,31 @@
 #else
 #define bm_snprintf snprintf
 #endif
+
+/* Reactor timing budgets (milliseconds) */
+#define BM_REQ_TIMEOUT_MS           2000ULL
+#define BM_UCSI_REQ_TIMEOUT_MS      1000ULL
+#define BM_UCSI_POLL_INTERVAL_MS    20ULL
+#define BM_UCSI_MAX_POLLS           250U
+#define BM_PAN_REQ_TIMEOUT_MS       1000ULL
+#define BM_NOTIF_DEBOUNCE_MS        50ULL
+#define BM_REFRESH_ACTIVE_MS        5000ULL
+#define BM_REFRESH_SCREENOFF_MS     30000ULL
+#define BM_SLOW_REFRESH_MS          60000ULL
+#define BM_DIAG_THROTTLE_MS         30000ULL
+#define BM_FG_SETTLE_MS             1400ULL
+#define BM_FG_POST_SETTLE_MS        500ULL
+#define BM_FG_RETRY_MS              200ULL
+#define BM_PDO2_SVID_RETRY_MS       500ULL
+#define BM_HOST_ROLE_TIMEOUT_MS     3000ULL
+#define BM_HOST_ROLE_SETTLE_MS      200ULL
+#define BM_VDM_POLL_INTERVAL_MS     20ULL
+#define BM_VDM_STATE_TIMEOUT_MS     2000ULL
+#define BM_ADAPTER_ID_RETRY_MS      100ULL
+#define BM_MIPPS_RETRY_MS           1000ULL
+#define BM_SDP_LIMIT_UA             900000U
+#define BM_CDP_LIMIT_UA             1500000U
+#define BM_ICL_MAX_ATTEMPTS         3U
 
 /* ============================================================================
  * Little-Endian / Big-Endian Wire Helpers
@@ -53,6 +80,23 @@ static void bm_log(BM_CLIENT *cli, const char *s) {
     if (cli && cli->ops.log_line) {
         cli->ops.log_line(cli->ops.ctx, s);
     }
+}
+
+static void bm_write_hdr_ex(uint8_t out[12], uint32_t owner, uint32_t type, uint32_t opcode) {
+    bm_wr_le32(out + 0, owner);
+    bm_wr_le32(out + 4, type);
+    bm_wr_le32(out + 8, opcode);
+}
+
+static void bm_write_hdr(uint8_t out[12], uint32_t opcode) {
+    bm_write_hdr_ex(out, PMIC_GLINK_OWNER_BATTMGR, PMIC_GLINK_REQ_RESP, opcode);
+}
+
+static uint32_t bm_min_wait(uint32_t cur_wait, uint64_t now_ms, uint64_t target_ms) {
+    if (target_ms <= now_ms) return 0U;
+    uint64_t diff = target_ms - now_ms;
+    if (diff > (uint64_t)cur_wait) return cur_wait;
+    return (uint32_t)diff;
 }
 
 /* ============================================================================
@@ -184,7 +228,7 @@ void bm_hmac_sha256(const uint8_t *key, size_t key_len,
 }
 
 /* ============================================================================
- * Mainline xiaomi-mipps-auth Constants (SEEDS[10], KEYS[10], FG_KEYS[2])
+ * Xiaomi MiPPS & Dual Fuel Gauge Authentication Constants
  * ========================================================================== */
 static const uint8_t kMippsSeeds[10][16] = {
     { 0xd6,0xe9,0x77,0x05,0x06,0xc7,0xf5,0xf4,0xdf,0x7a,0x40,0x00,0x8c,0x74,0x67,0xb8 },
@@ -230,7 +274,7 @@ static const uint8_t kFgKeys[2][32] = {
 };
 
 /* ============================================================================
- * Mainline Packing / Unpacking / Dual-FG Capacity Helpers
+ * Public Helpers (VDM Packing, Dual-FG Capacity, UCSI Notification Mask)
  * ========================================================================== */
 void bm_vdm_pack_be16_to_wire(const uint8_t be16[16], uint8_t wire16[16]) {
     for (uint32_t i = 0; i < 4U; i++) {
@@ -260,332 +304,6 @@ uint32_t bm_compute_dual_fg_percent(uint32_t fg1_rm, uint32_t fg1_fcc,
     }
     pct = (fallback_cap_x100 + 50U) / 100U;
     return (pct > 100U) ? 100U : pct;
-}
-
-/* ============================================================================
- * Client Init & Serialized Wire Request/Response Engine
- * ========================================================================== */
-void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops) {
-    memset(cli, 0, sizeof(*cli));
-    if (ops) cli->ops = *ops;
-}
-
-static int bm_is_stopping(BM_CLIENT *cli) {
-    return (cli->ops.is_stopping && cli->ops.is_stopping(cli->ops.ctx)) ? 1 : 0;
-}
-
-static void bm_write_hdr_ex(uint8_t out[12], uint32_t owner, uint32_t type, uint32_t opcode) {
-    bm_wr_le32(out + 0, owner);
-    bm_wr_le32(out + 4, type);
-    bm_wr_le32(out + 8, opcode);
-}
-
-static void bm_write_hdr(uint8_t out[12], uint32_t opcode) {
-    bm_write_hdr_ex(out, PMIC_GLINK_OWNER_BATTMGR, PMIC_GLINK_REQ_RESP, opcode);
-}
-
-void bm_handle_async_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len) {
-    if (!cli || !pkt || len < 12U) return;
-    uint32_t owner  = bm_rd_le32(pkt + 0);
-    uint32_t opcode = bm_rd_le32(pkt + 8);
-
-    if (owner == PMIC_GLINK_OWNER_BATTMGR) {
-        if (opcode == BATTMGR_NOTIFICATION) {
-            cli->notif_count++;
-            cli->notif_pending = 1;
-        }
-        return;
-    }
-
-    if (owner == PMIC_GLINK_OWNER_USBC_PAN) {
-        uint32_t op_low = opcode & 0xFFU;
-        if (op_low == USBC_NOTIFY_IND || op_low == USBC_SC8180X_NOTIFY_IND) {
-            uint32_t port = (len >= 13U) ? (uint32_t)pkt[12] : 0U;
-            uint32_t ori  = (len >= 14U) ? (uint32_t)pkt[13] : 0U;
-            uint32_t mux  = (len >= 15U) ? (uint32_t)pkt[14] : 0U;
-            uint32_t svid = (opcode >> 16) & 0xFFFFU;
-            if (op_low == USBC_SC8180X_NOTIFY_IND && len >= 16U) {
-                uint32_t n = bm_rd_le32(pkt + 12);
-                port = n & 0xFFU;
-                ori  = (n >> 8) & 0xFFU;
-                mux  = (n >> 16) & 0xFFU;
-            }
-            cli->pan_ack_port    = port;
-            cli->pan_ack_pending = 1;
-            char msg[128];
-            bm_snprintf(msg, sizeof(msg) - 1U,
-                        "[USBC-PAN] ind op=0x%02x port=%u ori=%u mux=%u svid=0x%04x len=%u\r\n",
-                        (unsigned)op_low, (unsigned)port, (unsigned)ori, (unsigned)mux,
-                        (unsigned)svid, (unsigned)len);
-            msg[sizeof(msg) - 1U] = 0;
-            bm_log(cli, msg);
-        }
-        return;
-    }
-
-    if (owner == PMIC_GLINK_OWNER_USBC) {
-        if (opcode == UC_UCSI_USBC_NOTIFY_IND) {
-            uint32_t notif = (len >= 16U) ? bm_rd_le32(pkt + 12) : 0U;
-            uint32_t rcv   = (len >= 20U) ? bm_rd_le32(pkt + 16) : 0U;
-            cli->ucsi_notify_pending = 1;
-            char msg[112];
-            bm_snprintf(msg, sizeof(msg) - 1U,
-                        "[UCSI-IND] notif=0x%08x recv=%u len=%u\r\n",
-                        (unsigned)notif, (unsigned)rcv, (unsigned)len);
-            msg[sizeof(msg) - 1U] = 0;
-            bm_log(cli, msg);
-        }
-        return;
-    }
-}
-
-/* Send one PMIC_GLINK request and wait up to timeout_ms for its matching response.
- * Any asynchronous BATTMGR / USBC / UCSI indications arriving mid-flight are
- * dispatched to bm_handle_async_packet without breaking the in-flight request. */
-static int bm_transact(BM_CLIENT *cli,
-                       const uint8_t *req, uint32_t req_len,
-                       uint32_t expect_opcode, int match_prop, uint32_t expect_prop,
-                       uint32_t timeout_ms,
-                       uint32_t *out_val,
-                       uint8_t *out_data, uint32_t out_data_cap, uint32_t *out_data_len) {
-    if (!cli || !cli->ops.send_pkt || !cli->ops.recv_pkt) return -1;
-    if (bm_is_stopping(cli)) return -2;
-
-    if (cli->ops.send_pkt(cli->ops.ctx, req, req_len) != 0) {
-        return -3;
-    }
-
-    uint64_t start_ms = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-    uint32_t elapsed = 0U;
-    uint8_t  rx[640];
-
-    while (elapsed < timeout_ms && !bm_is_stopping(cli)) {
-        uint32_t rem = timeout_ms - elapsed;
-        if (rem > 250U) rem = 250U;
-        int n = cli->ops.recv_pkt(cli->ops.ctx, rx, sizeof(rx), rem);
-        if (n < 0) return -4;
-        if (n >= 12) {
-            uint32_t owner  = bm_rd_le32(rx + 0);
-            uint32_t type   = bm_rd_le32(rx + 4);
-            uint32_t opcode = bm_rd_le32(rx + 8);
-            int type_ok = (type == PMIC_GLINK_REQ_RESP) ||
-                          (expect_opcode == BATTMGR_REQUEST_NOTIFICATION && type == PMIC_GLINK_NOTIFY);
-            if (owner == PMIC_GLINK_OWNER_BATTMGR && opcode == expect_opcode && type_ok) {
-                uint32_t plen = (uint32_t)n - 12U;
-                if (!match_prop) {
-                    if (out_val) *out_val = (plen >= 4U) ? bm_rd_le32(rx + 12) : 0U;
-                    if (out_data_len) *out_data_len = 0U;
-                    return 0;
-                }
-                if (plen >= 4U) {
-                    uint32_t prop = bm_rd_le32(rx + 12);
-                    if (prop == expect_prop) {
-                        /* Match mainline 0011-xiaomi-battmgr.patch:840-863 exactly:
-                         *   plen == 12 -> scalar intval {property, value, result}
-                         *   plen > 4   -> variable-length Xiaomi data {property, data[]} */
-                        if (plen == 12U) {
-                            uint32_t val = bm_rd_le32(rx + 16);
-                            uint32_t res = bm_rd_le32(rx + 20);
-                            if (res != 0U) return -(int)res;
-                            if (out_val) *out_val = val;
-                            if (out_data_len) *out_data_len = 0U;
-                            return 0;
-                        }
-                        if ((opcode == BATTMGR_XM_PROPERTY_GET || opcode == BATTMGR_XM_PROPERTY_SET) && plen > 4U) {
-                            uint32_t dlen = plen - 4U;
-                            if (dlen > 32U) dlen = 32U;
-                            if (out_val && dlen >= 4U) *out_val = bm_rd_le32(rx + 16);
-                            if (out_data && out_data_cap > 0U) {
-                                uint32_t copy = (dlen < out_data_cap) ? dlen : out_data_cap;
-                                memcpy(out_data, rx + 16, copy);
-                            }
-                            if (out_data_len) *out_data_len = dlen;
-                            return 0;
-                        }
-                        return -5;
-                    }
-                }
-            } else {
-                bm_handle_async_packet(cli, rx, (uint32_t)n);
-            }
-        }
-        if (cli->ops.now_ms) {
-            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-            elapsed = (now >= start_ms) ? (uint32_t)(now - start_ms) : timeout_ms;
-        } else {
-            elapsed += rem;
-        }
-    }
-    return -60; /* timeout */
-}
-
-int bm_enable_notifications(BM_CLIENT *cli) {
-    /* Exact mainline qcom_battmgr_enable_worker (qcom_battmgr.c:2295):
-     *   hdr.type = PMIC_GLINK_NOTIFY (2), zeroed payload. */
-    uint8_t req[28];
-    memset(req, 0, sizeof(req));
-    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_BATTMGR, PMIC_GLINK_NOTIFY, BATTMGR_REQUEST_NOTIFICATION);
-    return bm_transact(cli, req, sizeof(req), BATTMGR_REQUEST_NOTIFICATION, 0, 0U, 1000U, NULL, NULL, 0U, NULL);
-}
-
-/* ============================================================================
- * Mainline pmic_glink_altmode (OWNER 32780) + ucsi_glink (OWNER 32779)
- * Keeps ADSP charger_pd Type-C / PD / UCSI state machine alive & unblocked.
- * ========================================================================== */
-static int bm_usbc_pan_write(BM_CLIENT *cli, uint32_t cmd, uint32_t arg) {
-    if (!cli || !cli->ops.send_pkt || !cli->ops.recv_pkt) return -1;
-    uint8_t req[24];
-    memset(req, 0, sizeof(req));
-    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC_PAN, PMIC_GLINK_REQ_RESP, USBC_CMD_WRITE_REQ);
-    bm_wr_le32(req + 12, cmd);
-    bm_wr_le32(req + 16, arg);
-    bm_wr_le32(req + 20, 0U);
-    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
-
-    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-    uint32_t el = 0U;
-    uint8_t rx[640];
-    while (el < 500U && !bm_is_stopping(cli)) {
-        int n = cli->ops.recv_pkt(cli->ops.ctx, rx, sizeof(rx), 100U);
-        if (n < 0) return -4;
-        if (n >= 12) {
-            uint32_t owner  = bm_rd_le32(rx + 0);
-            uint32_t opcode = bm_rd_le32(rx + 8);
-            if (owner == PMIC_GLINK_OWNER_USBC_PAN && (opcode & 0xFFU) == USBC_CMD_WRITE_REQ) {
-                return 0;
-            }
-            bm_handle_async_packet(cli, rx, (uint32_t)n);
-        }
-        if (cli->ops.now_ms) {
-            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-            el = (now >= t0) ? (uint32_t)(now - t0) : 500U;
-        } else {
-            el += 100U;
-        }
-    }
-    return -60;
-}
-
-static uint32_t bm_ucsi_effective_blen(const BM_CLIENT *cli) {
-    if (!cli || cli->ucsi_buf_len < UCSI_BUF_V1_SIZE ||
-        cli->ucsi_buf_len > (uint32_t)sizeof(cli->ucsi_buf)) {
-        return UCSI_BUF_V1_SIZE;
-    }
-    return cli->ucsi_buf_len;
-}
-
-static int bm_ucsi_read_buf(BM_CLIENT *cli, uint8_t *out_buf, uint32_t *out_blen) {
-    if (!cli || !cli->ops.send_pkt || !cli->ops.recv_pkt) return -1;
-    uint8_t req[12];
-    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC, PMIC_GLINK_REQ_RESP, UC_UCSI_READ_BUF_REQ);
-    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
-
-    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-    uint32_t el = 0U;
-    uint8_t rx[640];
-    while (el < 600U && !bm_is_stopping(cli)) {
-        int n = cli->ops.recv_pkt(cli->ops.ctx, rx, sizeof(rx), 100U);
-        if (n < 0) return -4;
-        if (n >= 12) {
-            uint32_t owner  = bm_rd_le32(rx + 0);
-            uint32_t opcode = bm_rd_le32(rx + 8);
-            if (owner == PMIC_GLINK_OWNER_USBC && opcode == UC_UCSI_READ_BUF_REQ) {
-                if ((uint32_t)n < 12U + UCSI_BUF_V1_SIZE + 4U) return -5;
-                uint32_t raw_blen = (uint32_t)n - 16U;
-                uint32_t ret_code = bm_rd_le32(rx + (uint32_t)n - 4U);
-                if (ret_code != 0U) return -(int)ret_code;
-                uint32_t clamped = raw_blen;
-                if (clamped < UCSI_BUF_V1_SIZE) clamped = UCSI_BUF_V1_SIZE;
-                if (clamped > (uint32_t)sizeof(cli->ucsi_buf)) {
-                    clamped = (uint32_t)sizeof(cli->ucsi_buf);
-                }
-                if (cli->ucsi_buf_len == 0U) {
-                    cli->ucsi_buf_len = clamped;
-                }
-                uint32_t blen = bm_ucsi_effective_blen(cli);
-                if (blen > clamped) blen = clamped;
-                memset(cli->ucsi_buf, 0, sizeof(cli->ucsi_buf));
-                memcpy(cli->ucsi_buf, rx + 12U, blen);
-                if (out_buf) {
-                    memset(out_buf, 0, UCSI_BUF_V2_SIZE);
-                    memcpy(out_buf, cli->ucsi_buf, blen);
-                }
-                if (out_blen) *out_blen = blen;
-                return 0;
-            }
-            bm_handle_async_packet(cli, rx, (uint32_t)n);
-        }
-        if (cli->ops.now_ms) {
-            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-            el = (now >= t0) ? (uint32_t)(now - t0) : 600U;
-        } else {
-            el += 100U;
-        }
-    }
-    return -60;
-}
-
-static int bm_ucsi_write_ctrl(BM_CLIENT *cli, uint64_t command) {
-    if (!cli || !cli->ops.send_pkt || !cli->ops.recv_pkt || cli->ucsi_version == 0U) return -1;
-    uint32_t blen = bm_ucsi_effective_blen(cli);
-    uint32_t req_len = 12U + blen + 4U;
-    uint8_t req[12U + UCSI_BUF_V2_SIZE + 4U];
-    memset(req, 0, req_len);
-    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC, PMIC_GLINK_REQ_RESP, UC_UCSI_WRITE_BUF_REQ);
-    bm_wr_le64(req + 12U + UCSI_OFF_CONTROL, command);
-    if (cli->ops.send_pkt(cli->ops.ctx, req, req_len) != 0) return -3;
-
-    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-    uint32_t el = 0U;
-    uint8_t rx[640];
-    while (el < 600U && !bm_is_stopping(cli)) {
-        int n = cli->ops.recv_pkt(cli->ops.ctx, rx, sizeof(rx), 100U);
-        if (n < 0) return -4;
-        if (n >= 12) {
-            uint32_t owner  = bm_rd_le32(rx + 0);
-            uint32_t opcode = bm_rd_le32(rx + 8);
-            if (owner == PMIC_GLINK_OWNER_USBC && opcode == UC_UCSI_WRITE_BUF_REQ) {
-                uint32_t rc = (n >= 16) ? bm_rd_le32(rx + 12) : 0U;
-                return (rc == 0U) ? 0 : -(int)rc;
-            }
-            bm_handle_async_packet(cli, rx, (uint32_t)n);
-        }
-        if (cli->ops.now_ms) {
-            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-            el = (now >= t0) ? (uint32_t)(now - t0) : 600U;
-        } else {
-            el += 100U;
-        }
-    }
-    return -60;
-}
-
-static int bm_ucsi_wait_cci(BM_CLIENT *cli, uint32_t mask, uint32_t timeout_ms,
-                            uint32_t *out_cci) {
-    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-    uint32_t el = 0U;
-    uint32_t cci = 0U;
-    while (el < timeout_ms && !bm_is_stopping(cli)) {
-        uint32_t blen = 0U;
-        if (bm_ucsi_read_buf(cli, NULL, &blen) == 0) {
-            cci = bm_rd_le32(cli->ucsi_buf + UCSI_OFF_CCI);
-            cli->ucsi_last_cci = cci;
-            if (out_cci) *out_cci = cci;
-            if ((cci & mask) != 0U) return 0;
-        }
-        if (cli->ucsi_notify_pending) {
-            cli->ucsi_notify_pending = 0;
-            continue;
-        }
-        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 20U);
-        if (cli->ops.now_ms) {
-            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-            el = (now >= t0) ? (uint32_t)(now - t0) : timeout_ms;
-        } else {
-            el += 20U;
-        }
-    }
-    return -60;
 }
 
 uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features) {
@@ -621,295 +339,762 @@ uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features) {
     return ntfy;
 }
 
-/* Mainline ucsi_acknowledge(): write UCSI_ACK_CC_CI with a single ACK bit
- * (either UCSI_ACK_COMMAND_COMPLETE or UCSI_ACK_CONNECTOR_CHANGE -- NEVER both
- * combined, and NEVER UCSI_ACK_CONNECTOR_CHANGE when CCI[7:1] == 0 per UCSI 6.5.4),
- * then wait for UCSI_CCI_ACK_COMPLETE (BIT(29)). */
-static int bm_ucsi_ack_bits(BM_CLIENT *cli, uint64_t ack_bits) {
-    uint64_t cmd = UCSI_CMD_ACK_CC_CI | ack_bits;
-    int wrc = bm_ucsi_write_ctrl(cli, cmd);
-    if (wrc != 0) return wrc;
-    uint32_t cci = 0U;
-    return bm_ucsi_wait_cci(cli, UCSI_CCI_ACK_COMPLETE, 1000U, &cci);
+/* ============================================================================
+ * Client Initialization & Control Helpers
+ * ========================================================================== */
+void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops) {
+    memset(cli, 0, sizeof(*cli));
+    if (ops) cli->ops = *ops;
+    cli->fixed_seed_index = -1;
+    cli->work_snap.Magic   = WINSHENG_BATTMGR_MAGIC;
+    cli->work_snap.Version = WINSHENG_BATTMGR_VERSION;
 }
 
-/* Mainline ucsi_reset_ppm(): clear any stale UCSI_CCI_RESET_COMPLETE via SET_NTFY_ENABLE(0)
- * first, then send PPM_RESET and retry if CCI shows any other active status bit. */
-static int bm_ucsi_reset_ppm(BM_CLIENT *cli, uint32_t *out_cci) {
-    uint32_t blen = 0U, cci = 0U;
-    int rc = bm_ucsi_read_buf(cli, NULL, &blen);
-    if (rc != 0) return rc;
-    cci = bm_rd_le32(cli->ucsi_buf + UCSI_OFF_CCI);
-    cli->ucsi_last_cci = cci;
-
-    if ((cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
-        rc = bm_ucsi_write_ctrl(cli, UCSI_CMD_SET_NTFY_ENABLE);
-        if (rc != 0) return rc;
-        (void)bm_ucsi_wait_cci(cli, UCSI_CCI_COMMAND_COMPLETE, 1000U, &cci);
-    }
-
-    rc = bm_ucsi_write_ctrl(cli, UCSI_CMD_PPM_RESET);
-    if (rc != 0) return rc;
-
-    uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-    uint32_t el = 0U;
-    while (el < 2000U && !bm_is_stopping(cli)) {
-        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 20U);
-        rc = bm_ucsi_read_buf(cli, NULL, &blen);
-        if (rc != 0) return rc;
-        cci = bm_rd_le32(cli->ucsi_buf + UCSI_OFF_CCI);
-        cli->ucsi_last_cci = cci;
-        if ((cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
-            if (out_cci) *out_cci = cci;
-            return 0;
-        }
-        if ((cci & ~UCSI_CCI_RESET_COMPLETE) != 0U) {
-            rc = bm_ucsi_write_ctrl(cli, UCSI_CMD_PPM_RESET);
-            if (rc != 0) return rc;
-        }
-        if (cli->ops.now_ms) {
-            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-            el = (now >= t0) ? (uint32_t)(now - t0) : 2000U;
-        } else {
-            el += 20U;
-        }
-    }
-    if (out_cci) *out_cci = cci;
-    return -60;
-}
-
-/* Mainline ucsi_run_command(): send command, wait COMMAND_COMPLETE (handling BUSY->CANCEL),
- * copy MESSAGE_IN before ACKing COMMAND_COMPLETE only (bit 17), then wait for ACK_COMPLETE. */
-static int bm_ucsi_run_cmd(BM_CLIENT *cli, uint64_t command,
-                           uint8_t *out_msg_in, uint32_t msg_in_cap, uint32_t *out_cci) {
-    uint32_t cci = 0U;
-    int rc = bm_ucsi_write_ctrl(cli, command);
-    if (rc != 0) return rc;
-
-    rc = bm_ucsi_wait_cci(cli, UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_BUSY, 1500U, &cci);
-    if (out_cci) *out_cci = cci;
-
-    if ((cci & UCSI_CCI_BUSY) != 0U) {
-        if (bm_ucsi_write_ctrl(cli, UCSI_CMD_CANCEL) == 0) {
-            uint32_t c2 = 0U;
-            (void)bm_ucsi_wait_cci(cli, UCSI_CCI_CANCEL_COMPLETE | UCSI_CCI_COMMAND_COMPLETE, 1000U, &c2);
-            (void)bm_ucsi_ack_bits(cli, UCSI_ACK_COMMAND_COMPLETE);
-        }
-        return -16; /* EBUSY */
-    }
-    if (rc != 0) return rc;
-    if ((cci & UCSI_CCI_COMMAND_COMPLETE) == 0U) return -5;
-
-    int err = 0;
-    if ((cci & UCSI_CCI_NOT_SUPPORTED) != 0U) {
-        err = -95; /* EOPNOTSUPP */
-    } else if ((cci & UCSI_CCI_ERROR) != 0U) {
-        err = -5;  /* EIO */
-    } else if (out_msg_in && msg_in_cap > 0U) {
-        uint32_t avail = bm_ucsi_effective_blen(cli) - UCSI_OFF_MESSAGE_IN;
-        uint32_t copy = (msg_in_cap < avail) ? msg_in_cap : avail;
-        memcpy(out_msg_in, cli->ucsi_buf + UCSI_OFF_MESSAGE_IN, copy);
-    }
-
-    int ack_rc = bm_ucsi_ack_bits(cli, UCSI_ACK_COMMAND_COMPLETE);
-    if (ack_rc != 0) return ack_rc;
-    return err;
-}
-
-/* Mainline ucsi_handle_connector_change() / UCSI 6.5.4:
- *   1. Run GET_CONNECTOR_STATUS(port) and ACK COMMAND_COMPLETE (bit 17 only).
- *   2. Send a SEPARATE ACK_CC_CI with CONNECTOR_CHANGE (bit 16 only, NOT bit 17)
- *      and wait for UCSI_CCI_ACK_COMPLETE. */
-static int bm_ucsi_handle_conn_change(BM_CLIENT *cli, uint32_t port,
-                                      uint8_t *out_cstat, uint32_t cstat_cap, uint32_t *out_cci) {
-    int rc = bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CONNECTOR_STATUS | ((uint64_t)port << 16),
-                             out_cstat, cstat_cap, out_cci);
-    if (rc == 0 || rc == -5 || rc == -95) {
-        int ci_rc = bm_ucsi_ack_bits(cli, UCSI_ACK_CONNECTOR_CHANGE);
-        if (rc == 0 && ci_rc != 0) return ci_rc;
-    }
-    return rc;
-}
-
-int bm_usbc_init(BM_CLIENT *cli) {
-    if (!cli) return -1;
-    int pan_rc = bm_usbc_pan_write(cli, ALTMODE_PAN_EN, 0U);
-
-    uint32_t blen = 0U;
-    int rd_rc = bm_ucsi_read_buf(cli, NULL, &blen);
-    int rst_rc = -1, ntfy1_rc = -1, cap_rc = -1, ntfy2_rc = -1;
-    uint32_t cci = 0U, conn1 = 0U, ccap1 = 0U;
-
-    if (rd_rc == 0) {
-        cli->ucsi_version = bm_rd_le16(cli->ucsi_buf + UCSI_OFF_VERSION);
-        cci = bm_rd_le32(cli->ucsi_buf + UCSI_OFF_CCI);
-        cli->ucsi_last_cci = cci;
-    }
-
-    if (cli->ucsi_version != 0U) {
-        /* Exact mainline ucsi_init() sequence (drivers/usb/typec/ucsi/ucsi.c:2088-2156):
-         *   1. ucsi_reset_ppm()
-         *   2. SET_NOTIFICATION_ENABLE(CMD_COMPLETE | ERROR) + ACK_CC
-         *   3. GET_CAPABILITY -> num_connectors & features + ACK_CC
-         *   4. GET_CONNECTOR_CAPABILITY + GET_CONNECTOR_STATUS for each connector (ACK_CC only, NO ACK_CI)
-         *   5. SET_NOTIFICATION_ENABLE(supported_ntfy) + ACK_CC
-         *   6. Drain any pending connector change in final CCI (GET_CONNECTOR_STATUS + ACK_CC, then separate ACK_CI) */
-        rst_rc = bm_ucsi_reset_ppm(cli, &cci);
-        if (rst_rc == 0) {
-            ntfy1_rc = bm_ucsi_run_cmd(cli,
-                UCSI_CMD_SET_NTFY_ENABLE | UCSI_NTFY_CMD_COMPLETE | UCSI_NTFY_ERROR,
-                NULL, 0U, &cci);
-        }
-        if (ntfy1_rc == 0) {
-            uint8_t cap[16];
-            memset(cap, 0, sizeof(cap));
-            cap_rc = bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CAPABILITY, cap, sizeof(cap), &cci);
-            if (cap_rc == 0) {
-                uint8_t ncon = cap[4] & 0x7FU;
-                uint16_t feat = bm_rd_le16(cap + 5);
-                if (ncon == 0U) ncon = 1U;
-                if (ncon > 3U) ncon = 3U;
-                cli->ucsi_num_connectors = ncon;
-                cli->ucsi_features       = feat;
-
-                for (uint8_t c = 1U; c <= ncon; c++) {
-                    uint8_t ccap_raw[4];
-                    uint8_t cstat_raw[16];
-                    memset(ccap_raw, 0, sizeof(ccap_raw));
-                    memset(cstat_raw, 0, sizeof(cstat_raw));
-                    if (bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CONNECTOR_CAP | ((uint64_t)c << 16),
-                                        ccap_raw, sizeof(ccap_raw), &cci) == 0 && c == 1U) {
-                        ccap1 = bm_rd_le32(ccap_raw);
-                        cli->ucsi_last_conn_cap = ccap1;
-                    }
-                    if (bm_ucsi_run_cmd(cli, UCSI_CMD_GET_CONNECTOR_STATUS | ((uint64_t)c << 16),
-                                        cstat_raw, sizeof(cstat_raw), &cci) == 0 && c == 1U) {
-                        conn1 = bm_rd_le32(cstat_raw);
-                        cli->ucsi_last_conn_stat = conn1;
-                    }
-                }
-
-                uint64_t ntfy = bm_ucsi_supported_ntfy(cli->ucsi_version, cli->ucsi_features);
-                cli->ucsi_ntfy_mask = ntfy;
-                ntfy2_rc = bm_ucsi_run_cmd(cli, UCSI_CMD_SET_NTFY_ENABLE | ntfy, NULL, 0U, &cci);
-                if (ntfy2_rc == 0) {
-                    cli->ucsi_ready = 1;
-                    if (bm_ucsi_read_buf(cli, NULL, &blen) == 0) {
-                        cci = bm_rd_le32(cli->ucsi_buf + UCSI_OFF_CCI);
-                        cli->ucsi_last_cci = cci;
-                        if ((cci & UCSI_CCI_BUSY) == 0U) {
-                            uint32_t pcon = UCSI_CCI_CONNECTOR(cci);
-                            if (pcon >= 1U && pcon <= ncon) {
-                                uint8_t cstat_raw[16];
-                                memset(cstat_raw, 0, sizeof(cstat_raw));
-                                if (bm_ucsi_handle_conn_change(cli, pcon, cstat_raw, sizeof(cstat_raw), &cci) == 0 &&
-                                    pcon == 1U) {
-                                    conn1 = bm_rd_le32(cstat_raw);
-                                    cli->ucsi_last_conn_stat = conn1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        /* Clear any command-completion async notifications generated during init */
-        cli->ucsi_notify_pending = 0;
-    }
-
-    {
-        char msg[224];
-        bm_snprintf(msg, sizeof(msg) - 1U,
-                    "[USBC] init pan_en=%d ucsi_rd=%d ver=0x%04x blen=%u rst=%d n1=%d cap=%d ncon=%u feat=0x%04x n2=%d ntfy=0x%llx cci=0x%08x ccap1=0x%08x conn1=0x%08x\r\n",
-                    pan_rc, rd_rc, (unsigned)cli->ucsi_version, (unsigned)bm_ucsi_effective_blen(cli),
-                    rst_rc, ntfy1_rc, cap_rc, (unsigned)cli->ucsi_num_connectors,
-                    (unsigned)cli->ucsi_features, ntfy2_rc,
-                    (unsigned long long)cli->ucsi_ntfy_mask,
-                    (unsigned)cci, (unsigned)ccap1, (unsigned)conn1);
-        msg[sizeof(msg) - 1U] = 0;
-        bm_log(cli, msg);
-    }
-    return (pan_rc == 0 || cli->ucsi_ready) ? 0 : -1;
-}
-
-void bm_service_usbc_pending(BM_CLIENT *cli) {
+void bm_reactor_set_fixed_seed(BM_CLIENT *cli, int fixed_seed_index) {
     if (!cli) return;
+    cli->fixed_seed_index = fixed_seed_index;
+}
 
-    if (cli->pan_ack_pending) {
-        uint32_t port = cli->pan_ack_port;
-        cli->pan_ack_pending = 0;
-        int rc = bm_usbc_pan_write(cli, ALTMODE_PAN_ACK, port);
+void bm_reactor_request_refresh(BM_CLIENT *cli, int include_slow) {
+    if (!cli) return;
+    cli->refresh_requested = 1;
+    if (include_slow) {
+        cli->refresh_include_slow = 1;
+        cli->refresh_include_diag = 1;
+    }
+}
+
+void bm_reactor_set_keyboard_plugin(BM_CLIENT *cli, int attached) {
+    if (!cli) return;
+    cli->kbd_attached = attached ? 1 : 0;
+    cli->kbd_pending  = 1;
+}
+
+static void bm_cancel_adapter_auth(BM_CLIENT *cli, const char *reason) {
+    if (!cli) return;
+    if (cli->auth_state >= AUTH_ST_CHECK_PD_VERIFIED) {
+        char msg[128];
+        bm_snprintf(msg, sizeof(msg) - 1U,
+                    "[MIPPS] cancelled state=%d (%s)\r\n",
+                    (int)cli->auth_state, reason ? reason : "detach");
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+        cli->auth_state = AUTH_ST_IDLE;
+    }
+    cli->auth_attempt      = 0U;
+    cli->auth_sub_tries    = 0U;
+    cli->auth_done_for_gen = 0U;
+    cli->auth_active_gen   = 0U;
+    cli->auth_next_ms      = 0ULL;
+    cli->auth_deadline_ms  = 0ULL;
+    cli->icl_attempts      = 0U;
+    cli->icl_pending_ua    = 0U;
+    cli->icl_pending_port_type = 0U;
+    cli->icl_last_port_type = 0U;
+}
+
+void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
+    if (!cli) return;
+    cli->started              = 1;
+    cli->notif_enabled        = 0;
+    cli->ucsi_step            = UCSI_STEP_FIRST_READ;
+    cli->ucsi_sub             = UCSI_SUB_NONE;
+    cli->ucsi_ready           = 0;
+    cli->ucsi_inflight_op     = 0;
+    cli->refresh_requested    = 1;
+    cli->refresh_include_slow = 1;
+    cli->refresh_include_diag = 1;
+    cli->next_refresh_ms      = now_ms;
+    cli->next_slow_ms         = now_ms;
+    cli->next_diag_ms         = now_ms;
+}
+
+/* ============================================================================
+ * Unsolicited Altmode PAN ACK (owner 32780; NEVER proactively writes PAN_EN)
+ * ========================================================================== */
+static void bm_pan_tick(BM_CLIENT *cli, uint64_t now_ms) {
+    if (cli->pan_inflight) {
+        if (now_ms >= cli->pan_inflight_deadline_ms) {
+            cli->pan_inflight = 0;
+        }
+        return;
+    }
+    if (!cli->pan_ack_pending || !cli->ops.send_pkt) return;
+
+    uint32_t port = cli->pan_ack_port;
+    cli->pan_ack_pending = 0;
+    uint8_t req[24];
+    memset(req, 0, sizeof(req));
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC_PAN, PMIC_GLINK_REQ_RESP, USBC_CMD_WRITE_REQ);
+    bm_wr_le32(req + 12, ALTMODE_PAN_ACK);
+    bm_wr_le32(req + 16, port);
+    bm_wr_le32(req + 20, 0U);
+    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) == 0) {
+        cli->pan_inflight = 1;
+        cli->pan_inflight_deadline_ms = now_ms + BM_PAN_REQ_TIMEOUT_MS;
         char msg[96];
-        bm_snprintf(msg, sizeof(msg) - 1U, "[USBC-PAN] sent PAN_ACK port=%u rc=%d\r\n", (unsigned)port, rc);
+        bm_snprintf(msg, sizeof(msg) - 1U, "[USBC-PAN] sent PAN_ACK port=%u\r\n", (unsigned)port);
         msg[sizeof(msg) - 1U] = 0;
         bm_log(cli, msg);
     }
-
-    if (cli->ucsi_notify_pending && cli->ucsi_version != 0U) {
-        cli->ucsi_notify_pending = 0;
-        uint32_t blen = 0U;
-        if (bm_ucsi_read_buf(cli, NULL, &blen) == 0) {
-            uint32_t cci = bm_rd_le32(cli->ucsi_buf + UCSI_OFF_CCI);
-            cli->ucsi_last_cci = cci;
-            if ((cci & UCSI_CCI_BUSY) != 0U) {
-                return;
-            }
-            uint32_t conn = UCSI_CCI_CONNECTOR(cci);
-            if (conn != 0U && conn <= 3U) {
-                uint8_t cstat_raw[16];
-                uint32_t cci2 = 0U;
-                memset(cstat_raw, 0, sizeof(cstat_raw));
-                int rc = bm_ucsi_handle_conn_change(cli, conn, cstat_raw, sizeof(cstat_raw), &cci2);
-                uint32_t cstat = (rc == 0) ? bm_rd_le32(cstat_raw) : 0U;
-                if (rc == 0 && conn == 1U) cli->ucsi_last_conn_stat = cstat;
-                char msg[144];
-                bm_snprintf(msg, sizeof(msg) - 1U,
-                            "[UCSI] conn%u change cci=0x%08x rc=%d status=0x%08x (acked)\r\n",
-                            (unsigned)conn, (unsigned)cci, rc, (unsigned)cstat);
-                msg[sizeof(msg) - 1U] = 0;
-                bm_log(cli, msg);
-            } else if ((cci & (UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_ERROR)) != 0U) {
-                (void)bm_ucsi_ack_bits(cli, UCSI_ACK_COMMAND_COMPLETE);
-            }
-        }
-    }
 }
 
-int bm_req_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t property, uint32_t value, uint32_t *out_val) {
-    uint8_t req[24];
-    bm_write_hdr(req, opcode);
-    bm_wr_le32(req + 12, 0U);       /* battery = 0 */
-    bm_wr_le32(req + 16, property); /* wire property ID */
-    bm_wr_le32(req + 20, value);
-    return bm_transact(cli, req, sizeof(req), opcode, 1, property, 1000U, out_val, NULL, 0U, NULL);
+/* ============================================================================
+ * Non-Blocking UCSI 1.2/2.0 PPM State Machine (owner 32779)
+ * ========================================================================== */
+static uint32_t bm_ucsi_effective_blen(const BM_CLIENT *cli) {
+    if (!cli || cli->ucsi_buf_len < UCSI_BUF_V1_SIZE ||
+        cli->ucsi_buf_len > (uint32_t)sizeof(cli->ucsi_buf)) {
+        return UCSI_BUF_V1_SIZE;
+    }
+    return cli->ucsi_buf_len;
 }
 
-int bm_req_xm_vdm(BM_CLIENT *cli, uint32_t opcode, uint32_t property,
-                  const uint8_t in_be16[16], uint8_t out_be16[16]) {
-    /* Exact struct qcom_battmgr_xiaomi_vdm_request (32 bytes, NO battery field) */
-    uint8_t req[32];
-    memset(req, 0, sizeof(req));
-    bm_write_hdr(req, opcode);
-    bm_wr_le32(req + 12, property);
-    if (in_be16) {
-        bm_vdm_pack_be16_to_wire(in_be16, req + 16);
-    }
-
-    uint8_t raw[32];
-    uint32_t dlen = 0U;
-    memset(raw, 0, sizeof(raw));
-    int rc = bm_transact(cli, req, sizeof(req), opcode, 1, property, 1500U, NULL, raw, sizeof(raw), &dlen);
-    if (rc != 0) return rc;
-    if (out_be16) {
-        if (dlen < 16U) return -6;
-        bm_vdm_unpack_wire_to_be16(raw, out_be16);
-    }
+static int bm_ucsi_send_read(BM_CLIENT *cli, uint64_t now_ms) {
+    if (!cli || !cli->ops.send_pkt) return -1;
+    uint8_t req[12];
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC, PMIC_GLINK_REQ_RESP, UC_UCSI_READ_BUF_REQ);
+    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
+    cli->ucsi_inflight_op = (int)UC_UCSI_READ_BUF_REQ;
+    cli->ucsi_inflight_deadline_ms = now_ms + BM_UCSI_REQ_TIMEOUT_MS;
     return 0;
 }
 
-int bm_req_xm_digest(BM_CLIENT *cli, uint32_t opcode, uint8_t slave,
-                     const uint8_t in_digest[32], uint8_t out_digest[32]) {
-    /* Exact struct qcom_battmgr_xiaomi_digest_request (52 bytes, NO battery field) */
+static int bm_ucsi_send_write(BM_CLIENT *cli, uint64_t command, uint64_t now_ms) {
+    if (!cli || !cli->ops.send_pkt || cli->ucsi_version == 0U) return -1;
+    uint32_t blen = bm_ucsi_effective_blen(cli);
+    uint32_t req_len = 12U + blen + 4U;
+    uint8_t req[12U + UCSI_BUF_V2_SIZE + 4U];
+    memset(req, 0, req_len);
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC, PMIC_GLINK_REQ_RESP, UC_UCSI_WRITE_BUF_REQ);
+    bm_wr_le64(req + 12U + UCSI_OFF_CONTROL, command);
+    if (cli->ops.send_pkt(cli->ops.ctx, req, req_len) != 0) return -3;
+    cli->ucsi_inflight_op = (int)UC_UCSI_WRITE_BUF_REQ;
+    cli->ucsi_inflight_deadline_ms = now_ms + BM_UCSI_REQ_TIMEOUT_MS;
+    return 0;
+}
+
+static void bm_ucsi_begin_cmd(BM_CLIENT *cli, BM_UCSI_STEP step, uint64_t cmd,
+                              uint32_t expect_cci_mask, int needs_ack_cc, uint64_t now_ms) {
+    cli->ucsi_step             = step;
+    cli->ucsi_cur_cmd          = cmd;
+    cli->ucsi_expect_cci_mask  = expect_cci_mask;
+    cli->ucsi_cur_needs_ack_cc = needs_ack_cc;
+    cli->ucsi_poll_count       = 0U;
+    cli->ucsi_cmd_had_error    = 0;
+    cli->ucsi_next_poll_ms     = now_ms;
+    if (bm_ucsi_send_write(cli, cmd, now_ms) == 0) {
+        cli->ucsi_sub = UCSI_SUB_WAIT_WRITE;
+    } else {
+        cli->ucsi_sub = UCSI_SUB_NONE;
+        if (cli->ucsi_ready) {
+            cli->ucsi_step = UCSI_STEP_READY;
+        } else {
+            cli->ucsi_step = UCSI_STEP_FAILED;
+        }
+    }
+}
+
+static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
+                                      const uint8_t msg_in[16], uint64_t now_ms) {
+    if (conn != 1U) return;
+    uint32_t cstat       = bm_rd_le32(msg_in);
+    uint16_t change_bits = (uint16_t)(cstat & 0xFFFFU);
+    uint8_t  opmode      = (uint8_t)((cstat >> 16) & 0x07U);
+    uint8_t  connected   = (uint8_t)((cstat >> 19) & 0x01U);
+    uint8_t  power_dir   = (uint8_t)((cstat >> 20) & 0x01U);
+    uint8_t  pflags      = (uint8_t)((cstat >> 21) & 0xFFU);
+    uint8_t  ptype       = (uint8_t)((cstat >> 29) & 0x07U);
+
+    uint8_t prev_conn  = cli->ucsi_connected;
+    uint8_t prev_ptype = cli->ucsi_partner_type;
+    uint8_t prev_op    = cli->ucsi_power_op_mode;
+
+    cli->ucsi_last_conn_stat = cstat;
+    cli->ucsi_connected      = connected;
+    cli->ucsi_power_op_mode  = opmode;
+    cli->ucsi_power_dir      = power_dir;
+    cli->ucsi_partner_flags  = pflags;
+    cli->ucsi_partner_type   = ptype;
+
+    int gen_bumped = 0;
+    if (connected != prev_conn || (change_bits & UCSI_CONSTAT_CHANGE_CONNECT) != 0U) {
+        cli->ucsi_conn_gen++;
+        cli->attach_gen++;
+        gen_bumped = 1;
+        cli->ucsi_data_host_requested = 0;
+        cli->ucsi_data_host_sent      = 0;
+        cli->ucsi_data_host_error     = 0;
+        cli->ucsi_host_role_ready_ms  = 0ULL;
+        if (!connected) {
+            bm_cancel_adapter_auth(cli, "ucsi-disconnect");
+        } else if (cli->auth_state >= AUTH_ST_CHECK_PD_VERIFIED &&
+                   cli->auth_active_gen != cli->attach_gen) {
+            bm_cancel_adapter_auth(cli, "ucsi-replug");
+        }
+    }
+    if (!connected) {
+        cli->ucsi_data_host_requested = 0;
+        cli->ucsi_data_host_sent      = 0;
+        cli->ucsi_data_host_error     = 0;
+        cli->ucsi_host_role_ready_ms  = 0ULL;
+    } else if (ptype == UCSI_PARTNER_UFP &&
+               (prev_ptype != UCSI_PARTNER_UFP || gen_bumped || cli->ucsi_host_role_ready_ms == 0ULL)) {
+        cli->ucsi_host_role_ready_ms = now_ms;
+    }
+
+    if (gen_bumped || opmode != prev_op) {
+        cli->refresh_requested = 1;
+        if (cli->auth_state < AUTH_ST_CHECK_PD_VERIFIED) {
+            cli->refresh_include_diag = 1;
+        }
+    }
+
+    {
+        char msg[160];
+        bm_snprintf(msg, sizeof(msg) - 1U,
+                    "[UCSI] conn%u status=0x%08x conn=%u op=%u pdir=%u ptype=%u gen=%u\r\n",
+                    (unsigned)conn, (unsigned)cstat, (unsigned)connected,
+                    (unsigned)opmode, (unsigned)power_dir, (unsigned)ptype,
+                    (unsigned)cli->attach_gen);
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+    }
+}
+
+static void bm_ucsi_parse_cmd_payload(BM_CLIENT *cli, uint64_t now_ms) {
+    if (cli->ucsi_cmd_had_error) return;
+    const uint8_t *mi = cli->ucsi_buf + UCSI_OFF_MESSAGE_IN;
+
+    if (cli->ucsi_step == UCSI_STEP_GET_CAP) {
+        uint8_t ncon = mi[4] & 0x7FU;
+        uint16_t feat = bm_rd_le16(mi + 5);
+        if (ncon == 0U) ncon = 1U;
+        if (ncon > 3U) ncon = 3U;
+        cli->ucsi_num_connectors = ncon;
+        cli->ucsi_features       = feat;
+    } else if (cli->ucsi_step == UCSI_STEP_GET_CCAP) {
+        if (cli->ucsi_init_conn_idx == 1U) {
+            cli->ucsi_last_conn_cap = bm_rd_le32(mi);
+        }
+    } else if (cli->ucsi_step == UCSI_STEP_GET_INIT_CSTAT) {
+        bm_ucsi_apply_conn_status(cli, cli->ucsi_init_conn_idx, mi, now_ms);
+    } else if (cli->ucsi_step == UCSI_STEP_CONN_STATUS) {
+        bm_ucsi_apply_conn_status(cli, cli->ucsi_active_conn, mi, now_ms);
+    }
+}
+
+static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
+    BM_UCSI_STEP done_step = cli->ucsi_step;
+    cli->ucsi_sub = UCSI_SUB_NONE;
+
+    switch (done_step) {
+    case UCSI_STEP_CLEAR_RESET:
+        bm_ucsi_begin_cmd(cli, UCSI_STEP_PPM_RESET, UCSI_CMD_PPM_RESET,
+                          UCSI_CCI_RESET_COMPLETE, 0, now_ms);
+        return;
+
+    case UCSI_STEP_PPM_RESET:
+        if (cli->ucsi_cmd_had_error) {
+            cli->ucsi_step = UCSI_STEP_FAILED;
+            return;
+        }
+        bm_ucsi_begin_cmd(cli, UCSI_STEP_ENABLE_MIN,
+                          UCSI_CMD_SET_NTFY_ENABLE | UCSI_NTFY_CMD_COMPLETE | UCSI_NTFY_ERROR,
+                          UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+        return;
+
+    case UCSI_STEP_ENABLE_MIN:
+        if (cli->ucsi_cmd_had_error) {
+            cli->ucsi_step = UCSI_STEP_FAILED;
+            return;
+        }
+        bm_ucsi_begin_cmd(cli, UCSI_STEP_GET_CAP, UCSI_CMD_GET_CAPABILITY,
+                          UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+        return;
+
+    case UCSI_STEP_GET_CAP:
+        if (cli->ucsi_cmd_had_error) {
+            cli->ucsi_step = UCSI_STEP_FAILED;
+            return;
+        }
+        cli->ucsi_init_conn_idx = 1U;
+        bm_ucsi_begin_cmd(cli, UCSI_STEP_GET_CCAP,
+                          UCSI_CMD_GET_CONNECTOR_CAP | ((uint64_t)cli->ucsi_init_conn_idx << 16),
+                          UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+        return;
+
+    case UCSI_STEP_GET_CCAP:
+        bm_ucsi_begin_cmd(cli, UCSI_STEP_GET_INIT_CSTAT,
+                          UCSI_CMD_GET_CONNECTOR_STATUS | ((uint64_t)cli->ucsi_init_conn_idx << 16),
+                          UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+        return;
+
+    case UCSI_STEP_GET_INIT_CSTAT:
+        if (cli->ucsi_init_conn_idx < cli->ucsi_num_connectors) {
+            cli->ucsi_init_conn_idx++;
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_GET_CCAP,
+                              UCSI_CMD_GET_CONNECTOR_CAP | ((uint64_t)cli->ucsi_init_conn_idx << 16),
+                              UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+            return;
+        }
+        cli->ucsi_ntfy_mask = bm_ucsi_supported_ntfy(cli->ucsi_version, cli->ucsi_features);
+        bm_ucsi_begin_cmd(cli, UCSI_STEP_ENABLE_ALL,
+                          UCSI_CMD_SET_NTFY_ENABLE | cli->ucsi_ntfy_mask,
+                          UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+        return;
+
+    case UCSI_STEP_ENABLE_ALL:
+        if (cli->ucsi_cmd_had_error) {
+            cli->ucsi_step = UCSI_STEP_FAILED;
+            return;
+        }
+        cli->ucsi_ready = 1;
+        cli->ucsi_ind_pending = 0;
+        {
+            char msg[224];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[USBC] init ready ver=0x%04x blen=%u ncon=%u feat=0x%04x ntfy=0x%llx cci=0x%08x ccap1=0x%08x conn1=0x%08x\r\n",
+                        (unsigned)cli->ucsi_version, (unsigned)bm_ucsi_effective_blen(cli),
+                        (unsigned)cli->ucsi_num_connectors, (unsigned)cli->ucsi_features,
+                        (unsigned long long)cli->ucsi_ntfy_mask,
+                        (unsigned)cli->ucsi_last_cci, (unsigned)cli->ucsi_last_conn_cap,
+                        (unsigned)cli->ucsi_last_conn_stat);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+        }
+        cli->ucsi_step = UCSI_STEP_POST_ENABLE_READ;
+        if (bm_ucsi_send_read(cli, now_ms) == 0) {
+            cli->ucsi_sub = UCSI_SUB_WAIT_READ;
+        } else {
+            cli->ucsi_step = UCSI_STEP_READY;
+        }
+        return;
+
+    case UCSI_STEP_CONN_STATUS:
+        if (cli->ucsi_pending_conn_change != 0U) {
+            /* UCSI 6.5.4: separate ACK_CC_CI with CONNECTOR_CHANGE bit (bit 16 ONLY) */
+            cli->ucsi_pending_conn_change = 0U;
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_ACK_CI,
+                              UCSI_CMD_ACK_CC_CI | UCSI_ACK_CONNECTOR_CHANGE,
+                              UCSI_CCI_ACK_COMPLETE, 0, now_ms);
+            return;
+        }
+        cli->ucsi_step = UCSI_STEP_READY;
+        return;
+
+    case UCSI_STEP_SET_UOR:
+        if (cli->ucsi_cmd_had_error) {
+            cli->ucsi_data_host_error = 1;
+            char msg[112];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[UCSI] SET_UOR(DFP) error cci=0x%08x\r\n",
+                        (unsigned)cli->ucsi_last_cci);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+            cli->ucsi_step = UCSI_STEP_READY;
+        } else {
+            bm_log(cli, "[UCSI] SET_UOR(DFP) OK -> polling connector status\r\n");
+            cli->ucsi_active_conn = 1U;
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_CONN_STATUS,
+                              UCSI_CMD_GET_CONNECTOR_STATUS | (1ULL << 16),
+                              UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+        }
+        return;
+
+    case UCSI_STEP_ACK_CI:
+    case UCSI_STEP_ACK_STALE_CC:
+    default:
+        cli->ucsi_step = UCSI_STEP_READY;
+        return;
+    }
+}
+
+static void bm_ucsi_on_read_resp(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len, uint64_t now_ms) {
+    if (len < 12U + UCSI_BUF_V1_SIZE + 4U) {
+        cli->ucsi_cmd_had_error = 1;
+        bm_ucsi_on_step_done(cli, now_ms);
+        return;
+    }
+    uint32_t raw_blen = len - 16U;
+    uint32_t ret_code = bm_rd_le32(pkt + len - 4U);
+    if (ret_code != 0U) {
+        cli->ucsi_cmd_had_error = 1;
+        bm_ucsi_on_step_done(cli, now_ms);
+        return;
+    }
+    uint32_t clamped = raw_blen;
+    if (clamped < UCSI_BUF_V1_SIZE) clamped = UCSI_BUF_V1_SIZE;
+    if (clamped > (uint32_t)sizeof(cli->ucsi_buf)) clamped = (uint32_t)sizeof(cli->ucsi_buf);
+    if (cli->ucsi_buf_len == 0U) {
+        cli->ucsi_buf_len = clamped;
+    }
+    uint32_t blen = bm_ucsi_effective_blen(cli);
+    if (blen > clamped) blen = clamped;
+    memset(cli->ucsi_buf, 0, sizeof(cli->ucsi_buf));
+    memcpy(cli->ucsi_buf, pkt + 12U, blen);
+
+    uint32_t cci = bm_rd_le32(cli->ucsi_buf + UCSI_OFF_CCI);
+    cli->ucsi_last_cci = cci;
+
+    /* 1. Initial read */
+    if (cli->ucsi_step == UCSI_STEP_FIRST_READ) {
+        cli->ucsi_sub = UCSI_SUB_NONE;
+        cli->ucsi_version = bm_rd_le16(cli->ucsi_buf + UCSI_OFF_VERSION);
+        if (cli->ucsi_version == 0U) {
+            bm_log(cli, "[USBC] init failed: version=0\r\n");
+            cli->ucsi_step = UCSI_STEP_FAILED;
+            return;
+        }
+        if ((cci & UCSI_CCI_RESET_COMPLETE) != 0U) {
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_CLEAR_RESET, UCSI_CMD_SET_NTFY_ENABLE,
+                              UCSI_CCI_COMMAND_COMPLETE, 0, now_ms);
+        } else {
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_PPM_RESET, UCSI_CMD_PPM_RESET,
+                              UCSI_CCI_RESET_COMPLETE, 0, now_ms);
+        }
+        return;
+    }
+
+    /* 2. Post-enable or async-indication read */
+    if (cli->ucsi_step == UCSI_STEP_POST_ENABLE_READ || cli->ucsi_step == UCSI_STEP_IND_READ) {
+        cli->ucsi_sub = UCSI_SUB_NONE;
+        if ((cci & UCSI_CCI_BUSY) != 0U) {
+            cli->ucsi_step = UCSI_STEP_READY;
+            return;
+        }
+        uint32_t conn = UCSI_CCI_CONNECTOR(cci);
+        if (conn >= 1U && conn <= 3U) {
+            cli->ucsi_pending_conn_change = (uint8_t)conn;
+            cli->ucsi_active_conn         = (uint8_t)conn;
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_CONN_STATUS,
+                              UCSI_CMD_GET_CONNECTOR_STATUS | ((uint64_t)conn << 16),
+                              UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+            return;
+        }
+        if (cli->ucsi_step == UCSI_STEP_IND_READ &&
+            (cci & (UCSI_CCI_COMMAND_COMPLETE | UCSI_CCI_ERROR)) != 0U) {
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_ACK_STALE_CC,
+                              UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE,
+                              UCSI_CCI_ACK_COMPLETE, 0, now_ms);
+            return;
+        }
+        cli->ucsi_step = UCSI_STEP_READY;
+        return;
+    }
+
+    /* 3. Polling CCI for active command */
+    if (cli->ucsi_sub == UCSI_SUB_POLL_CCI) {
+        if ((cci & UCSI_CCI_BUSY) != 0U && cli->ucsi_step != UCSI_STEP_PPM_RESET) {
+            /* Cancel busy command cleanly per UCSI 6.5.2 */
+            cli->ucsi_cmd_had_error = 1;
+            cli->ucsi_poll_count = 0U;
+            if (bm_ucsi_send_write(cli, UCSI_CMD_CANCEL, now_ms) == 0) {
+                cli->ucsi_sub = UCSI_SUB_WAIT_CANCEL_WRITE;
+            } else {
+                bm_ucsi_on_step_done(cli, now_ms);
+            }
+            return;
+        }
+        if ((cci & cli->ucsi_expect_cci_mask) != 0U) {
+            if ((cci & UCSI_CCI_BUSY) == 0U && cli->ucsi_ready) {
+                uint32_t pcon = UCSI_CCI_CONNECTOR(cci);
+                if (pcon >= 1U && pcon <= 3U) {
+                    cli->ucsi_pending_conn_change = (uint8_t)pcon;
+                }
+            }
+            if ((cci & (UCSI_CCI_ERROR | UCSI_CCI_NOT_SUPPORTED)) != 0U) {
+                cli->ucsi_cmd_had_error = 1;
+            }
+            /* Parse MESSAGE_IN BEFORE sending ACK_CC */
+            bm_ucsi_parse_cmd_payload(cli, now_ms);
+
+            if (cli->ucsi_cur_needs_ack_cc) {
+                cli->ucsi_poll_count = 0U;
+                if (bm_ucsi_send_write(cli, UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE, now_ms) == 0) {
+                    cli->ucsi_sub = UCSI_SUB_WAIT_ACK_WRITE;
+                } else {
+                    cli->ucsi_cmd_had_error = 1;
+                    bm_ucsi_on_step_done(cli, now_ms);
+                }
+            } else {
+                bm_ucsi_on_step_done(cli, now_ms);
+            }
+            return;
+        }
+
+        /* Special case during PPM_RESET: if other CCI bits active, re-send PPM_RESET */
+        if (cli->ucsi_step == UCSI_STEP_PPM_RESET &&
+            (cci & ~UCSI_CCI_RESET_COMPLETE) != 0U &&
+            cli->ucsi_poll_count < 10U) {
+            cli->ucsi_poll_count++;
+            if (bm_ucsi_send_write(cli, UCSI_CMD_PPM_RESET, now_ms) == 0) {
+                cli->ucsi_sub = UCSI_SUB_WAIT_WRITE;
+                return;
+            }
+        }
+
+        cli->ucsi_poll_count++;
+        if (cli->ucsi_poll_count >= BM_UCSI_MAX_POLLS) {
+            cli->ucsi_cmd_had_error = 1;
+            bm_log(cli, "[UCSI] command poll timeout\r\n");
+            bm_ucsi_on_step_done(cli, now_ms);
+        } else {
+            cli->ucsi_next_poll_ms = now_ms + BM_UCSI_POLL_INTERVAL_MS;
+        }
+        return;
+    }
+
+    /* 4. Polling CCI for ACK_COMPLETE */
+    if (cli->ucsi_sub == UCSI_SUB_POLL_ACK) {
+        if ((cci & UCSI_CCI_ACK_COMPLETE) != 0U) {
+            if ((cci & UCSI_CCI_BUSY) == 0U && cli->ucsi_ready &&
+                cli->ucsi_step != UCSI_STEP_ACK_CI) {
+                uint32_t pcon = UCSI_CCI_CONNECTOR(cci);
+                if (pcon >= 1U && pcon <= 3U && cli->ucsi_pending_conn_change == 0U) {
+                    cli->ucsi_pending_conn_change = (uint8_t)pcon;
+                }
+            }
+            bm_ucsi_on_step_done(cli, now_ms);
+            return;
+        }
+        cli->ucsi_poll_count++;
+        if (cli->ucsi_poll_count >= BM_UCSI_MAX_POLLS) {
+            cli->ucsi_cmd_had_error = 1;
+            bm_log(cli, "[UCSI] ACK poll timeout\r\n");
+            bm_ucsi_on_step_done(cli, now_ms);
+        } else {
+            cli->ucsi_next_poll_ms = now_ms + BM_UCSI_POLL_INTERVAL_MS;
+        }
+        return;
+    }
+
+    /* 5. Polling CANCEL completion */
+    if (cli->ucsi_sub == UCSI_SUB_POLL_CANCEL) {
+        if ((cci & (UCSI_CCI_CANCEL_COMPLETE | UCSI_CCI_COMMAND_COMPLETE)) != 0U) {
+            cli->ucsi_poll_count = 0U;
+            if (bm_ucsi_send_write(cli, UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE, now_ms) == 0) {
+                cli->ucsi_sub = UCSI_SUB_WAIT_CANCEL_ACK_WRITE;
+            } else {
+                bm_ucsi_on_step_done(cli, now_ms);
+            }
+            return;
+        }
+        cli->ucsi_poll_count++;
+        if (cli->ucsi_poll_count >= 50U) {
+            bm_ucsi_on_step_done(cli, now_ms);
+        } else {
+            cli->ucsi_next_poll_ms = now_ms + BM_UCSI_POLL_INTERVAL_MS;
+        }
+        return;
+    }
+
+    /* 6. Polling CANCEL ACK_COMPLETE */
+    if (cli->ucsi_sub == UCSI_SUB_POLL_CANCEL_ACK) {
+        if ((cci & UCSI_CCI_ACK_COMPLETE) != 0U || cli->ucsi_poll_count >= 50U) {
+            bm_ucsi_on_step_done(cli, now_ms);
+            return;
+        }
+        cli->ucsi_poll_count++;
+        cli->ucsi_next_poll_ms = now_ms + BM_UCSI_POLL_INTERVAL_MS;
+    }
+}
+
+static void bm_ucsi_on_write_resp(BM_CLIENT *cli, uint32_t rc, uint64_t now_ms) {
+    if (rc != 0U) {
+        cli->ucsi_cmd_had_error = 1;
+        bm_ucsi_on_step_done(cli, now_ms);
+        return;
+    }
+    if (cli->ucsi_sub == UCSI_SUB_WAIT_WRITE) {
+        cli->ucsi_sub = UCSI_SUB_POLL_CCI;
+        /* For PPM_RESET give PPM 20ms before first read; for other commands read right away */
+        cli->ucsi_next_poll_ms = (cli->ucsi_step == UCSI_STEP_PPM_RESET)
+                                 ? (now_ms + BM_UCSI_POLL_INTERVAL_MS)
+                                 : now_ms;
+    } else if (cli->ucsi_sub == UCSI_SUB_WAIT_ACK_WRITE) {
+        cli->ucsi_sub = UCSI_SUB_POLL_ACK;
+        cli->ucsi_next_poll_ms = now_ms;
+    } else if (cli->ucsi_sub == UCSI_SUB_WAIT_CANCEL_WRITE) {
+        cli->ucsi_sub = UCSI_SUB_POLL_CANCEL;
+        cli->ucsi_next_poll_ms = now_ms;
+    } else if (cli->ucsi_sub == UCSI_SUB_WAIT_CANCEL_ACK_WRITE) {
+        cli->ucsi_sub = UCSI_SUB_POLL_CANCEL_ACK;
+        cli->ucsi_next_poll_ms = now_ms;
+    }
+}
+
+static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
+    if (cli->ucsi_step == UCSI_STEP_IDLE || cli->ucsi_step == UCSI_STEP_FAILED) {
+        return;
+    }
+
+    if (cli->ucsi_inflight_op != 0) {
+        if (now_ms >= cli->ucsi_inflight_deadline_ms) {
+            bm_log(cli, "[UCSI] GLink transaction timeout\r\n");
+            cli->ucsi_inflight_op = 0;
+            cli->ucsi_cmd_had_error = 1;
+            if (cli->ucsi_ready) {
+                cli->ucsi_step = UCSI_STEP_READY;
+                cli->ucsi_sub  = UCSI_SUB_NONE;
+            } else {
+                cli->ucsi_step = UCSI_STEP_FAILED;
+                cli->ucsi_sub  = UCSI_SUB_NONE;
+            }
+        } else {
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
+            return;
+        }
+    }
+
+    if (cli->ucsi_step == UCSI_STEP_FIRST_READ && cli->ucsi_sub == UCSI_SUB_NONE) {
+        if (bm_ucsi_send_read(cli, now_ms) == 0) {
+            cli->ucsi_sub = UCSI_SUB_WAIT_READ;
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
+        } else {
+            cli->ucsi_step = UCSI_STEP_FAILED;
+        }
+        return;
+    }
+
+    if (cli->ucsi_sub == UCSI_SUB_POLL_CCI ||
+        cli->ucsi_sub == UCSI_SUB_POLL_ACK ||
+        cli->ucsi_sub == UCSI_SUB_POLL_CANCEL ||
+        cli->ucsi_sub == UCSI_SUB_POLL_CANCEL_ACK) {
+        /* If an async [UCSI-IND] arrived, poll immediately without waiting 20ms */
+        if (cli->ucsi_ind_pending) {
+            cli->ucsi_ind_pending = 0;
+            cli->ucsi_next_poll_ms = now_ms;
+        }
+        if (now_ms >= cli->ucsi_next_poll_ms) {
+            if (bm_ucsi_send_read(cli, now_ms) == 0) {
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
+            } else {
+                cli->ucsi_cmd_had_error = 1;
+                bm_ucsi_on_step_done(cli, now_ms);
+            }
+        } else {
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_next_poll_ms);
+        }
+        return;
+    }
+
+    if (cli->ucsi_step == UCSI_STEP_READY && cli->ucsi_sub == UCSI_SUB_NONE) {
+        /* Priority 1: latched connector change */
+        if (cli->ucsi_pending_conn_change != 0U) {
+            uint8_t conn = cli->ucsi_pending_conn_change;
+            cli->ucsi_active_conn = conn;
+            bm_ucsi_begin_cmd(cli, UCSI_STEP_CONN_STATUS,
+                              UCSI_CMD_GET_CONNECTOR_STATUS | ((uint64_t)conn << 16),
+                              UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+            if (cli->ucsi_inflight_op != 0) {
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
+            }
+            return;
+        }
+
+        /* Priority 2: async [UCSI-IND] notification */
+        if (cli->ucsi_ind_pending) {
+            cli->ucsi_ind_pending = 0;
+            cli->ucsi_step = UCSI_STEP_IND_READ;
+            if (bm_ucsi_send_read(cli, now_ms) == 0) {
+                cli->ucsi_sub = UCSI_SUB_WAIT_READ;
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
+            } else {
+                cli->ucsi_step = UCSI_STEP_READY;
+            }
+            return;
+        }
+
+        /* Priority 3: MiPPS requested USB Host / DFP data role swap */
+        if (cli->ucsi_data_host_requested && !cli->ucsi_data_host_sent && !cli->ucsi_data_host_error) {
+            if (cli->ucsi_connected &&
+                cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD &&
+                cli->ucsi_partner_type == UCSI_PARTNER_DFP) {
+                cli->ucsi_data_host_sent = 1;
+                bm_log(cli, "[UCSI] sending SET_UOR(DFP/Host) for MiPPS SVID discovery\r\n");
+                bm_ucsi_begin_cmd(cli, UCSI_STEP_SET_UOR,
+                                  UCSI_CMD_SET_UOR_DFP(1U),
+                                  UCSI_CCI_COMMAND_COMPLETE, 1, now_ms);
+                if (cli->ucsi_inflight_op != 0) {
+                    *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
+                }
+            } else if (cli->ucsi_connected && cli->ucsi_partner_type == UCSI_PARTNER_UFP) {
+                cli->ucsi_data_host_sent = 1;
+                if (cli->ucsi_host_role_ready_ms == 0ULL) {
+                    cli->ucsi_host_role_ready_ms = now_ms;
+                }
+            } else {
+                cli->ucsi_data_host_requested = 0;
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * Single-In-Flight BATTMGR (owner 32778) Wire Senders
+ * ========================================================================== */
+static int bm_send_enable_notif(BM_CLIENT *cli, uint64_t now_ms) {
+    if (!cli || !cli->ops.send_pkt) return -1;
+    uint8_t req[28];
+    memset(req, 0, sizeof(req));
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_BATTMGR, PMIC_GLINK_NOTIFY, BATTMGR_REQUEST_NOTIFICATION);
+    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
+    cli->bm_inflight             = 1;
+    cli->bm_inflight_task        = BM_TASK_ENABLE_NOTIF;
+    cli->bm_inflight_opcode      = BATTMGR_REQUEST_NOTIFICATION;
+    cli->bm_inflight_prop        = 0U;
+    cli->bm_inflight_match_prop  = 0;
+    cli->bm_inflight_expect_blob = 0;
+    cli->bm_inflight_deadline_ms = now_ms + BM_REQ_TIMEOUT_MS;
+    return 0;
+}
+
+static int bm_send_prop_req(BM_CLIENT *cli, BM_REQ_OWNER_TASK task,
+                            uint32_t opcode, uint32_t prop, uint32_t value, uint64_t now_ms) {
+    if (!cli || !cli->ops.send_pkt) return -1;
+    uint8_t req[24];
+    bm_write_hdr(req, opcode);
+    bm_wr_le32(req + 12, 0U);
+    bm_wr_le32(req + 16, prop);
+    bm_wr_le32(req + 20, value);
+    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
+    cli->bm_inflight             = 1;
+    cli->bm_inflight_task        = task;
+    cli->bm_inflight_opcode      = opcode;
+    cli->bm_inflight_prop        = prop;
+    cli->bm_inflight_match_prop  = 1;
+    cli->bm_inflight_expect_blob = 0;
+    cli->bm_inflight_deadline_ms = now_ms + BM_REQ_TIMEOUT_MS;
+    return 0;
+}
+
+static int bm_send_xm_vdm_req(BM_CLIENT *cli, BM_REQ_OWNER_TASK task,
+                              uint32_t opcode, uint32_t prop,
+                              const uint8_t in_be16[16], uint64_t now_ms) {
+    if (!cli || !cli->ops.send_pkt) return -1;
+    uint8_t req[32];
+    memset(req, 0, sizeof(req));
+    bm_write_hdr(req, opcode);
+    bm_wr_le32(req + 12, prop);
+    if (in_be16) {
+        bm_vdm_pack_be16_to_wire(in_be16, req + 16);
+    }
+    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
+    cli->bm_inflight             = 1;
+    cli->bm_inflight_task        = task;
+    cli->bm_inflight_opcode      = opcode;
+    cli->bm_inflight_prop        = prop;
+    cli->bm_inflight_match_prop  = 1;
+    cli->bm_inflight_expect_blob = (opcode == BATTMGR_XM_PROPERTY_GET) ? 1 : 0;
+    cli->bm_inflight_deadline_ms = now_ms + BM_REQ_TIMEOUT_MS;
+    return 0;
+}
+
+static int bm_send_xm_digest_req(BM_CLIENT *cli, BM_REQ_OWNER_TASK task,
+                                 uint32_t opcode, uint8_t slave,
+                                 const uint8_t in_digest[32], uint64_t now_ms) {
+    if (!cli || !cli->ops.send_pkt) return -1;
     uint8_t req[52];
     memset(req, 0, sizeof(req));
     bm_write_hdr(req, opcode);
@@ -918,515 +1103,1251 @@ int bm_req_xm_digest(BM_CLIENT *cli, uint32_t opcode, uint8_t slave,
         memcpy(req + 16, in_digest, 32U);
     }
     req[48] = slave ? 1U : 0U;
-
-    uint8_t raw[32];
-    uint32_t dlen = 0U;
-    memset(raw, 0, sizeof(raw));
-    int rc = bm_transact(cli, req, sizeof(req), opcode, 1, XM_BATT_VERIFY_DIGEST, 1500U, NULL, raw, sizeof(raw), &dlen);
-    if (rc != 0) return rc;
-    if (out_digest) {
-        if (dlen < 32U) return -6;
-        memcpy(out_digest, raw, 32U);
-    }
-    return 0;
-}
-
-int bm_set_keyboard_plugin(BM_CLIENT *cli, int attached) {
-    return bm_req_prop(cli, BATTMGR_XM_PROPERTY_SET, XM_BATT_KEYBOARD_PLUGIN, attached ? 1U : 0U, NULL);
-}
-
-/* ============================================================================
- * Mainline XIAOMI_BATTMGR_SM8550 Full Telemetry Poll
- * ========================================================================== */
-int bm_poll_snapshot(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap, int include_slow) {
-    if (!cli || !snap) return -1;
-
-    WINSHENG_BATTMGR_SNAPSHOT cur = *snap;
-    cur.Magic   = WINSHENG_BATTMGR_MAGIC;
-    cur.Version = WINSHENG_BATTMGR_VERSION;
-
-    uint32_t v = 0U;
-    int got_any = 0;
-
-    /* 1. Core battery status & presence */
-    if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_STATUS, 0U, &v) == 0) {
-        cur.BattStatus = v;
-        cur.ValidMask |= WINSHENG_BM_VALID_STATUS;
-        got_any = 1;
-    }
-    if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_PRESENT, 0U, &v) == 0) {
-        cur.Present = (v != 0U) ? 1U : 0U;
-        got_any = 1;
-    } else if (got_any) {
-        cur.Present = 1U;
-    }
-
-    /* 2. Exact mainline dual fuel gauge capacity (FG1_RM/FCC + FG2_RM/FCC) with BATT_CAPACITY fallback */
-    uint32_t fg1_rm = 0U, fg1_fcc = 0U, fg2_rm = 0U, fg2_fcc = 0U;
-    int fg_ok = (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_FG1_RM,  0U, &fg1_rm)  == 0 &&
-                 bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_FG1_FCC, 0U, &fg1_fcc) == 0 &&
-                 bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_FG2_RM,  0U, &fg2_rm)  == 0 &&
-                 bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_FG2_FCC, 0U, &fg2_fcc) == 0 &&
-                 ((uint64_t)fg1_fcc + (uint64_t)fg2_fcc) > 0ULL);
-
-    uint32_t cap_x100 = 0U;
-    int cap_ok = (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CAPACITY, 0U, &cap_x100) == 0);
-
-    if (fg_ok) {
-        cur.Fg1RmMah  = fg1_rm;
-        cur.Fg1FccMah = fg1_fcc;
-        cur.Fg2RmMah  = fg2_rm;
-        cur.Fg2FccMah = fg2_fcc;
-        cur.Percent   = bm_compute_dual_fg_percent(fg1_rm, fg1_fcc, fg2_rm, fg2_fcc, cap_x100, 1);
-        cur.ValidMask |= (WINSHENG_BM_VALID_SOC | WINSHENG_BM_VALID_FG12);
-        got_any = 1;
-    } else if (cap_ok) {
-        cur.Percent = bm_compute_dual_fg_percent(0U, 0U, 0U, 0U, cap_x100, 0);
-        cur.ValidMask |= WINSHENG_BM_VALID_SOC;
-        got_any = 1;
-    }
-
-    /* 3. Voltage (uV -> mV), Current (-uA -> mA, mainline negated), Temperature (hundredths C) */
-    if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_VOLT_NOW, 0U, &v) == 0) {
-        cur.VoltageMv = v / 1000U;
-        cur.ValidMask |= WINSHENG_BM_VALID_VOLT;
-        got_any = 1;
-    }
-    if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CURR_NOW, 0U, &v) == 0) {
-        int32_t raw_ua = (int32_t)v;
-        if (raw_ua != (int32_t)0x80000000U) {
-            /* Mainline XIAOMI_BATTMGR_SM8550: firmware reports discharge positive; negate for charge-positive */
-            cur.CurrentMa = -(raw_ua / 1000);
-            cur.ValidMask |= WINSHENG_BM_VALID_CURR;
-            got_any = 1;
-        }
-    }
-    if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_TEMP, 0U, &v) == 0) {
-        int32_t t100 = (int32_t)v;
-        if (t100 >= -4000 && t100 <= 9000) {
-            cur.TempC_x100 = t100;
-            cur.ValidMask |= WINSHENG_BM_VALID_TEMP;
-            got_any = 1;
-        }
-    }
-
-    /* 4. Time to empty / full & charge counter */
-    if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_TTE_AVG, 0U, &v) == 0) {
-        cur.TimeToEmptySec = (v > 0U && v < 100U * 3600U) ? v : 0U;
-        cur.ValidMask |= WINSHENG_BM_VALID_TIME;
-    }
-    if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_TTF_AVG, 0U, &v) == 0) {
-        cur.TimeToFullSec = (v > 0U && v < 100U * 3600U) ? v : 0U;
-    }
-    if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CHG_COUNTER, 0U, &v) == 0) {
-        cur.ChargeCounterMah = v / 1000U;
-    }
-
-    /* 5. Slow-changing battery metadata (design, full, cycles) */
-    if (include_slow || !(cur.ValidMask & WINSHENG_BM_VALID_DESIGN_FULL)) {
-        uint32_t des = 0U, ful = 0U;
-        int d_ok = (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CHG_FULL_DESIGN, 0U, &des) == 0);
-        int f_ok = (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CHG_FULL,        0U, &ful) == 0);
-        if (d_ok && des > 0U) cur.DesignMah = des / 1000U;
-        if (f_ok && ful > 0U) cur.FullMah   = ful / 1000U;
-        if (d_ok || f_ok) cur.ValidMask |= WINSHENG_BM_VALID_DESIGN_FULL;
-        if (bm_req_prop(cli, BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CYCLE_COUNT, 0U, &v) == 0) {
-            cur.CycleCount = v;
-            cur.ValidMask |= WINSHENG_BM_VALID_CYCLES;
-        }
-    }
-
-    /* 6. USB supply properties (mainline a250ac62: NEVER force BM_USB_INPUT_CURR_LIMIT
-     *    over battmgr; let ADSP charger_pd + UCSI manage Type-C / PD / MiPPS ICL cleanly) */
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_ONLINE, 0U, &v) == 0) {
-        cur.UsbOnline = (v != 0U) ? 1U : 0U;
-        cur.ValidMask |= WINSHENG_BM_VALID_USB;
-        got_any = 1;
-    }
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_TYPE, 0U, &v) == 0) cur.UsbType = v;
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_ADAP_TYPE, 0U, &v) == 0) cur.UsbAdapType = v;
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_VOLT_NOW, 0U, &v) == 0) cur.UsbVoltageMv = v / 1000U;
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_CURR_NOW, 0U, &v) == 0) cur.UsbCurrentMa = v / 1000U;
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_CURR_MAX, 0U, &v) == 0) cur.UsbCurrentMaxMa = v / 1000U;
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_INPUT_CURR_LIMIT, 0U, &v) == 0) cur.UsbInputLimitMa = v / 1000U;
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_MOISTURE_DET_EN, 0U, &v) == 0) cli->usb_moisture_en = v;
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_MOISTURE_DET_STS, 0U, &v) == 0) cli->usb_moisture_sts = v;
-
-    /* 7. Xiaomi fast-charge / MiPPS / charge-pump / auth telemetry */
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_REAL_TYPE, 0U, &v) == 0) {
-        cur.RealType = v;
-        cur.ValidMask |= WINSHENG_BM_VALID_XM_FASTCHG;
-    }
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_POWER_MAX, 0U, &v) == 0) cur.PowerMaxW = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_QUICK_CHARGE_TYPE, 0U, &v) == 0) cur.QuickChargeType = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_AUTHENTIC, 0U, &v) == 0) cur.Authentic = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_SLAVE_AUTHENTIC, 0U, &v) == 0) cur.SlaveAuthentic = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_PD_VERIFED, 0U, &v) == 0) cur.PdVerified = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_FASTCHGMODE, 0U, &v) == 0) cur.FastchgMode = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_ADAPTER_ID, 0U, &v) == 0) cur.AdapterId = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_ADAPTER_SVID, 0U, &v) == 0) cur.AdapterSvid = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_PDO2, 0U, &v) == 0) cur.Pdo2 = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_APDO_MAX, 0U, &v) == 0) cur.ApdoMax = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_BQ2597X_BUS_VOLTAGE, 0U, &v) == 0) cli->bq_vbus_mv = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_BQ2597X_BUS_CURRENT, 0U, &v) == 0) cli->bq_ibus_ma = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_BQ2597X_SLAVE_BUS_CURR, 0U, &v) == 0) cli->bq_sibus_ma = v;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_INPUT_SUSPEND, 0U, &v) == 0) cli->input_suspend = v;
-
-    if (!got_any) return -1;
-
-    cli->seq++;
-    cur.Seq = cli->seq;
-    *snap = cur;
+    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
+    cli->bm_inflight             = 1;
+    cli->bm_inflight_task        = task;
+    cli->bm_inflight_opcode      = opcode;
+    cli->bm_inflight_prop        = XM_BATT_VERIFY_DIGEST;
+    cli->bm_inflight_match_prop  = 1;
+    cli->bm_inflight_expect_blob = (opcode == BATTMGR_XM_PROPERTY_GET) ? 1 : 0;
+    cli->bm_inflight_deadline_ms = now_ms + BM_REQ_TIMEOUT_MS;
     return 0;
 }
 
 /* ============================================================================
- * Mainline Dual Fuel Gauge HMAC-SHA256 Authentication (FG1 slave=0, FG2 slave=1)
+ * Non-Blocking Telemetry Refresh Table (Stale-Retaining Per Property)
  * ========================================================================== */
-static int bm_verify_single_fg(BM_CLIENT *cli, uint8_t slave) {
-    uint32_t auth_prop = slave ? XM_BATT_SLAVE_AUTHENTIC : XM_BATT_AUTHENTIC;
-    uint32_t cur = 0U;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, auth_prop, 0U, &cur) == 0 && cur == 1U) {
-        return 1;
+#define BM_TIER_FAST 0U
+#define BM_TIER_SLOW 1U
+#define BM_TIER_DIAG 2U
+
+typedef struct _BM_REFRESH_ITEM {
+    uint32_t opcode;
+    uint32_t prop;
+    uint8_t  tier;
+} BM_REFRESH_ITEM;
+
+static const BM_REFRESH_ITEM kRefreshItems[] = {
+    /* Core battery telemetry */
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_STATUS,            BM_TIER_FAST },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_PRESENT,           BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG1_RM,                 BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG1_FCC,                BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG2_RM,                 BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FG2_FCC,                BM_TIER_FAST },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CAPACITY,          BM_TIER_FAST },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_VOLT_NOW,          BM_TIER_FAST },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CURR_NOW,          BM_TIER_FAST },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_TEMP,              BM_TIER_FAST },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_TTE_AVG,           BM_TIER_FAST },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_TTF_AVG,           BM_TIER_FAST },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CHG_COUNTER,       BM_TIER_FAST },
+    /* Slow metadata */
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CHG_FULL_DESIGN,   BM_TIER_SLOW },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CHG_FULL,          BM_TIER_SLOW },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CYCLE_COUNT,       BM_TIER_SLOW },
+    /* USB supply */
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_ONLINE,                  BM_TIER_FAST },
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_TYPE,                    BM_TIER_FAST },
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_ADAP_TYPE,               BM_TIER_FAST },
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_VOLT_NOW,                BM_TIER_FAST },
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_CURR_NOW,                BM_TIER_FAST },
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_CURR_MAX,                BM_TIER_FAST },
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_INPUT_CURR_LIMIT,        BM_TIER_FAST },
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_MOISTURE_DET_EN,         BM_TIER_SLOW },
+    { BATTMGR_USB_PROPERTY_GET, BM_USB_MOISTURE_DET_STS,        BM_TIER_SLOW },
+    /* Xiaomi fast-charge core */
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_REAL_TYPE,              BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_POWER_MAX,              BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_QUICK_CHARGE_TYPE,      BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_AUTHENTIC,              BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_SLAVE_AUTHENTIC,        BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_PD_VERIFED,             BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FASTCHGMODE,            BM_TIER_FAST },
+    /* Heavy diagnostics (throttled to 30s once authenticated) */
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_ADAPTER_ID,             BM_TIER_DIAG },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_ADAPTER_SVID,           BM_TIER_DIAG },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_PDO2,                   BM_TIER_DIAG },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_APDO_MAX,               BM_TIER_DIAG },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_BQ2597X_BUS_VOLTAGE,    BM_TIER_DIAG },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_BQ2597X_BUS_CURRENT,    BM_TIER_DIAG },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_BQ2597X_SLAVE_BUS_CURR, BM_TIER_DIAG },
+    { BATTMGR_XM_PROPERTY_GET,  XM_BATT_INPUT_SUSPEND,          BM_TIER_DIAG }
+};
+
+#define BM_REFRESH_ITEM_COUNT ((uint32_t)(sizeof(kRefreshItems) / sizeof(kRefreshItems[0])))
+
+static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop, uint32_t v) {
+    WINSHENG_BATTMGR_SNAPSHOT *cur = &cli->work_snap;
+    if (opcode == BATTMGR_BAT_PROPERTY_GET) {
+        switch (prop) {
+        case XM_WIRE_BATT_STATUS:
+            cur->BattStatus = v;
+            cur->ValidMask |= WINSHENG_BM_VALID_STATUS;
+            cli->refresh_got_any = 1;
+            break;
+        case XM_WIRE_BATT_PRESENT:
+            cur->Present = (v != 0U) ? 1U : 0U;
+            cli->refresh_got_any = 1;
+            break;
+        case XM_WIRE_BATT_CAPACITY:
+            cli->refresh_cap_x100 = v;
+            cli->refresh_cap_ok   = 1;
+            cli->refresh_got_any  = 1;
+            break;
+        case XM_WIRE_BATT_VOLT_NOW:
+            cur->VoltageMv = v / 1000U;
+            cur->ValidMask |= WINSHENG_BM_VALID_VOLT;
+            cli->refresh_got_any = 1;
+            break;
+        case XM_WIRE_BATT_CURR_NOW: {
+            int32_t raw_ua = (int32_t)v;
+            if (raw_ua != (int32_t)0x80000000U) {
+                cur->CurrentMa = -(raw_ua / 1000);
+                cur->ValidMask |= WINSHENG_BM_VALID_CURR;
+                cli->refresh_got_any = 1;
+            }
+            break;
+        }
+        case XM_WIRE_BATT_TEMP: {
+            int32_t t100 = (int32_t)v;
+            if (t100 >= -4000 && t100 <= 9000) {
+                cur->TempC_x100 = t100;
+                cur->ValidMask |= WINSHENG_BM_VALID_TEMP;
+                cli->refresh_got_any = 1;
+            }
+            break;
+        }
+        case XM_WIRE_BATT_TTE_AVG:
+            cur->TimeToEmptySec = (v > 0U && v < 100U * 3600U) ? v : 0U;
+            cur->ValidMask |= WINSHENG_BM_VALID_TIME;
+            break;
+        case XM_WIRE_BATT_TTF_AVG:
+            cur->TimeToFullSec = (v > 0U && v < 100U * 3600U) ? v : 0U;
+            break;
+        case XM_WIRE_BATT_CHG_COUNTER:
+            cur->ChargeCounterMah = v / 1000U;
+            break;
+        case XM_WIRE_BATT_CHG_FULL_DESIGN:
+            if (v > 0U) {
+                cur->DesignMah = v / 1000U;
+                cur->ValidMask |= WINSHENG_BM_VALID_DESIGN_FULL;
+            }
+            break;
+        case XM_WIRE_BATT_CHG_FULL:
+            if (v > 0U) {
+                cur->FullMah = v / 1000U;
+                cur->ValidMask |= WINSHENG_BM_VALID_DESIGN_FULL;
+            }
+            break;
+        case XM_WIRE_BATT_CYCLE_COUNT:
+            cur->CycleCount = v;
+            cur->ValidMask |= WINSHENG_BM_VALID_CYCLES;
+            break;
+        default:
+            break;
+        }
+        return;
     }
 
-    for (uint32_t attempt = 1U; attempt <= 10U && !bm_is_stopping(cli); attempt++) {
-        uint8_t challenge[32];
-        uint8_t bq_digest[32];
-        uint8_t exp0[32], exp1[32];
+    if (opcode == BATTMGR_USB_PROPERTY_GET) {
+        switch (prop) {
+        case BM_USB_ONLINE:
+            cur->UsbOnline = (v != 0U) ? 1U : 0U;
+            cur->ValidMask |= WINSHENG_BM_VALID_USB;
+            cli->refresh_got_any = 1;
+            break;
+        case BM_USB_TYPE:             cur->UsbType         = v; break;
+        case BM_USB_ADAP_TYPE:        cur->UsbAdapType     = v; break;
+        case BM_USB_VOLT_NOW:         cur->UsbVoltageMv    = v / 1000U; break;
+        case BM_USB_CURR_NOW:         cur->UsbCurrentMa    = v / 1000U; break;
+        case BM_USB_CURR_MAX:         cur->UsbCurrentMaxMa = v / 1000U; break;
+        case BM_USB_INPUT_CURR_LIMIT: cur->UsbInputLimitMa = v / 1000U; break;
+        case BM_USB_MOISTURE_DET_EN:  cli->usb_moisture_en  = v; break;
+        case BM_USB_MOISTURE_DET_STS: cli->usb_moisture_sts = v; break;
+        default: break;
+        }
+        return;
+    }
 
-        if (cli->ops.rand_bytes) {
-            cli->ops.rand_bytes(cli->ops.ctx, challenge, sizeof(challenge));
+    if (opcode == BATTMGR_XM_PROPERTY_GET) {
+        switch (prop) {
+        case XM_BATT_FG1_RM:  cli->refresh_fg1_rm  = v; cli->refresh_fg_mask |= 0x01U; break;
+        case XM_BATT_FG1_FCC: cli->refresh_fg1_fcc = v; cli->refresh_fg_mask |= 0x02U; break;
+        case XM_BATT_FG2_RM:  cli->refresh_fg2_rm  = v; cli->refresh_fg_mask |= 0x04U; break;
+        case XM_BATT_FG2_FCC: cli->refresh_fg2_fcc = v; cli->refresh_fg_mask |= 0x08U; break;
+        case XM_BATT_REAL_TYPE:
+            cur->RealType = v;
+            cur->ValidMask |= WINSHENG_BM_VALID_XM_FASTCHG;
+            break;
+        case XM_BATT_POWER_MAX:              cur->PowerMaxW       = v; break;
+        case XM_BATT_QUICK_CHARGE_TYPE:      cur->QuickChargeType = v; break;
+        case XM_BATT_AUTHENTIC:              cur->Authentic       = v; break;
+        case XM_BATT_SLAVE_AUTHENTIC:        cur->SlaveAuthentic  = v; break;
+        case XM_BATT_PD_VERIFED:             cur->PdVerified      = v; break;
+        case XM_BATT_FASTCHGMODE:            cur->FastchgMode     = v; break;
+        case XM_BATT_ADAPTER_ID:             cur->AdapterId       = v; break;
+        case XM_BATT_ADAPTER_SVID:           cur->AdapterSvid     = v; break;
+        case XM_BATT_PDO2:                   cur->Pdo2            = v; break;
+        case XM_BATT_APDO_MAX:               cur->ApdoMax         = v; break;
+        case XM_BATT_BQ2597X_BUS_VOLTAGE:    cli->bq_vbus_mv      = v; break;
+        case XM_BATT_BQ2597X_BUS_CURRENT:    cli->bq_ibus_ma      = v; break;
+        case XM_BATT_BQ2597X_SLAVE_BUS_CURR: cli->bq_sibus_ma     = v; break;
+        case XM_BATT_INPUT_SUSPEND:          cli->input_suspend   = v; break;
+        default: break;
+        }
+    }
+}
+
+static void bm_evaluate_sdp_cdp_icl(BM_CLIENT *cli, uint64_t now_ms) {
+    const WINSHENG_BATTMGR_SNAPSHOT *s = &cli->work_snap;
+    if (!s->UsbOnline) {
+        cli->icl_pending_ua = 0U;
+        cli->icl_attempts   = 0U;
+        cli->icl_last_port_type = 0U;
+        return;
+    }
+    /* Wait for UCSI init so we know whether this port is already PD before touching ICL */
+    if (!cli->ucsi_ready && cli->ucsi_step != UCSI_STEP_IDLE && cli->ucsi_step != UCSI_STEP_FAILED) {
+        return;
+    }
+    /* NEVER override PD / PPS / DCP / Type-C wall chargers */
+    if (cli->ucsi_ready && cli->ucsi_connected && cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD) {
+        cli->icl_pending_ua = 0U;
+        return;
+    }
+    if (s->UsbAdapType == WINSHENG_USB_TYPE_PD ||
+        s->UsbAdapType == WINSHENG_USB_TYPE_PD_DRP ||
+        s->UsbAdapType == WINSHENG_USB_TYPE_PD_PPS) {
+        cli->icl_pending_ua = 0U;
+        return;
+    }
+
+    uint32_t port_type = (s->RealType != 0U) ? s->RealType : s->UsbAdapType;
+    uint32_t target_ua = 0U;
+    if (port_type == WINSHENG_USB_TYPE_SDP) {
+        target_ua = BM_SDP_LIMIT_UA;
+    } else if (port_type == WINSHENG_USB_TYPE_CDP) {
+        target_ua = BM_CDP_LIMIT_UA;
+    } else {
+        cli->icl_pending_ua = 0U;
+        return;
+    }
+
+    if (port_type != cli->icl_last_port_type || cli->attach_gen != cli->icl_last_attach_gen) {
+        cli->icl_last_port_type  = port_type;
+        cli->icl_last_attach_gen = cli->attach_gen;
+        cli->icl_attempts        = 0U;
+        cli->icl_retry_after_ms  = now_ms;
+    }
+    if (s->UsbInputLimitMa * 1000U >= target_ua) {
+        cli->icl_pending_ua = 0U;
+        return;
+    }
+    if (cli->icl_attempts < BM_ICL_MAX_ATTEMPTS && now_ms >= cli->icl_retry_after_ms) {
+        cli->icl_pending_ua        = target_ua;
+        cli->icl_pending_port_type = port_type;
+    }
+}
+
+static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_snap,
+                              uint64_t now_ms, int display_off, int *out_snap_updated) {
+    WINSHENG_BATTMGR_SNAPSHOT *cur = &cli->work_snap;
+    cli->refresh_active = 0;
+
+    if (cli->refresh_got_any) {
+        if ((cli->refresh_fg_mask == 0x0FU) &&
+            ((uint64_t)cli->refresh_fg1_fcc + (uint64_t)cli->refresh_fg2_fcc) > 0ULL) {
+            cur->Fg1RmMah  = cli->refresh_fg1_rm;
+            cur->Fg1FccMah = cli->refresh_fg1_fcc;
+            cur->Fg2RmMah  = cli->refresh_fg2_rm;
+            cur->Fg2FccMah = cli->refresh_fg2_fcc;
+            cur->Percent   = bm_compute_dual_fg_percent(cli->refresh_fg1_rm, cli->refresh_fg1_fcc,
+                                                        cli->refresh_fg2_rm, cli->refresh_fg2_fcc,
+                                                        cli->refresh_cap_x100, 1);
+            cur->ValidMask |= (WINSHENG_BM_VALID_SOC | WINSHENG_BM_VALID_FG12);
+        } else if (cli->refresh_cap_ok) {
+            cur->Percent = bm_compute_dual_fg_percent(0U, 0U, 0U, 0U, cli->refresh_cap_x100, 0);
+            cur->ValidMask |= WINSHENG_BM_VALID_SOC;
+        }
+        if (!(cur->ValidMask & WINSHENG_BM_VALID_STATUS) && cur->Present == 0U) {
+            cur->Present = 1U;
+        }
+
+        /* Track USB online transitions when UCSI isn't driving attach_gen */
+        if (cur->UsbOnline != cli->last_usb_online) {
+            uint32_t prev = cli->last_usb_online;
+            cli->last_usb_online = cur->UsbOnline;
+            if (cur->UsbOnline == 0U && prev == 1U) {
+                cli->attach_gen++;
+                bm_cancel_adapter_auth(cli, "usb-offline");
+            } else if (cur->UsbOnline == 1U && prev == 0U) {
+                int ucsi_initializing = (!cli->ucsi_ready &&
+                                         cli->ucsi_step != UCSI_STEP_IDLE &&
+                                         cli->ucsi_step != UCSI_STEP_FAILED);
+                if (!ucsi_initializing && (cli->attach_gen == 0U || !cli->ucsi_ready || !cli->ucsi_connected)) {
+                    cli->attach_gen++;
+                }
+            }
+        }
+
+        bm_evaluate_sdp_cdp_icl(cli, now_ms);
+
+        cli->seq++;
+        cur->Seq = cli->seq;
+        cur->Magic = WINSHENG_BATTMGR_MAGIC;
+        cur->Version = WINSHENG_BATTMGR_VERSION;
+        cli->initial_snap_published = 1;
+        if (out_snap) *out_snap = *cur;
+        if (out_snap_updated) *out_snap_updated = 1;
+    }
+
+    uint64_t period = display_off ? BM_REFRESH_SCREENOFF_MS : BM_REFRESH_ACTIVE_MS;
+    cli->next_refresh_ms = now_ms + period;
+    if (cli->refresh_include_slow) {
+        cli->next_slow_ms = now_ms + BM_SLOW_REFRESH_MS;
+    }
+    if (cli->refresh_include_diag) {
+        cli->next_diag_ms = now_ms + ((cur->PdVerified != 0U || cur->UsbOnline == 0U)
+                                      ? BM_DIAG_THROTTLE_MS
+                                      : period);
+    }
+    cli->refresh_include_slow = 0;
+    cli->refresh_include_diag = 0;
+}
+
+static void bm_refresh_advance_index(BM_CLIENT *cli) {
+    while (cli->refresh_idx < BM_REFRESH_ITEM_COUNT) {
+        uint8_t tier = kRefreshItems[cli->refresh_idx].tier;
+        if (tier == BM_TIER_SLOW && !cli->refresh_include_slow) {
+            cli->refresh_idx++;
+            continue;
+        }
+        if (tier == BM_TIER_DIAG &&
+            (!cli->refresh_include_diag || cli->auth_state >= AUTH_ST_CHECK_PD_VERIFIED)) {
+            cli->refresh_idx++;
+            continue;
+        }
+        break;
+    }
+}
+
+/* ============================================================================
+ * Non-Blocking Dual-FG + MiPPS 120W Auth State Machine (owner 32778)
+ * ========================================================================== */
+static void bm_auth_rand_bytes(BM_CLIENT *cli, uint8_t *out, size_t len, uint8_t salt) {
+    if (cli->ops.rand_bytes) {
+        cli->ops.rand_bytes(cli->ops.ctx, out, len);
+    } else {
+        for (size_t i = 0; i < len; i++) {
+            out[i] = (uint8_t)(salt ^ (uint8_t)(i * 17U + cli->auth_attempt * 13U + cli->fg_attempt));
+        }
+    }
+}
+
+static void bm_auth_schedule_mipps_retry_or_giveup(BM_CLIENT *cli, uint64_t now_ms, const char *reason) {
+    cli->auth_attempt++;
+    if (cli->auth_attempt < 3U) {
+        char msg[128];
+        bm_snprintf(msg, sizeof(msg) - 1U,
+                    "[MIPPS] %s -> retry %u/3 in 1000ms\r\n",
+                    reason ? reason : "step failed", (unsigned)cli->auth_attempt);
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+        cli->auth_sub_tries = 0U;
+        cli->auth_state     = AUTH_ST_CHECK_PDO2;
+        cli->auth_next_ms   = now_ms + BM_MIPPS_RETRY_MS;
+    } else {
+        char msg[128];
+        bm_snprintf(msg, sizeof(msg) - 1U,
+                    "[MIPPS] %s -> giving up for attach gen=%u\r\n",
+                    reason ? reason : "step failed", (unsigned)cli->auth_active_gen);
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+        cli->auth_done_for_gen = cli->auth_active_gen;
+        cli->auth_state        = AUTH_ST_IDLE;
+    }
+}
+
+static void bm_auth_advance_fg_next(BM_CLIENT *cli, uint64_t now_ms) {
+    if (cli->fg_slave == 0U) {
+        cli->fg_slave   = 1U;
+        cli->fg_attempt = 0U;
+        cli->auth_state = AUTH_ST_FG_CHECK;
+        cli->auth_next_ms = now_ms;
+    } else {
+        if (cli->fg_newly_verified) {
+            cli->auth_state   = AUTH_ST_FG_POST_SETTLE;
+            cli->auth_next_ms = now_ms + BM_FG_POST_SETTLE_MS;
         } else {
-            for (size_t i = 0; i < sizeof(challenge); i++) challenge[i] = (uint8_t)(0xA5U ^ (i * 17U + attempt));
-        }
-
-        if (bm_req_xm_digest(cli, BATTMGR_XM_PROPERTY_SET, slave, challenge, NULL) != 0) {
-            if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 200U);
-            continue;
-        }
-        /* Mainline xiaomi-mipps-auth.py:536: 1.4s fuel gauge hardware SHA256 settle */
-        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 1400U);
-        if (bm_is_stopping(cli)) return 0;
-
-        memset(bq_digest, 0, sizeof(bq_digest));
-        if (bm_req_xm_digest(cli, BATTMGR_XM_PROPERTY_GET, slave, NULL, bq_digest) != 0) {
-            if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 200U);
-            continue;
-        }
-
-        bm_hmac_sha256(kFgKeys[0], 32U, challenge, 32U, exp0);
-        bm_hmac_sha256(kFgKeys[1], 32U, challenge, 32U, exp1);
-        int ok = (memcmp(bq_digest, exp0, 32U) == 0) || (memcmp(bq_digest, exp1, 32U) == 0);
-        (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_SET, auth_prop, ok ? 1U : 0U, NULL);
-        if (ok) {
+            cli->fg_auth_done = 1;
+            cli->auth_state   = AUTH_ST_IDLE;
             char msg[96];
-            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] FG%u digest verified OK (attempt %u)\r\n",
-                        (unsigned)(slave + 1U), (unsigned)attempt);
+            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] dual-FG ready: fg1=%u fg2=%u\r\n",
+                        (unsigned)cli->fg_verified[0], (unsigned)cli->fg_verified[1]);
             msg[sizeof(msg) - 1U] = 0;
             bm_log(cli, msg);
-            return 1;
         }
-        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 200U);
     }
-
-    {
-        char msg[96];
-        bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] FG%u digest verification FAILED after 10 attempts\r\n",
-                    (unsigned)(slave + 1U));
-        msg[sizeof(msg) - 1U] = 0;
-        bm_log(cli, msg);
-    }
-    return 0;
 }
 
-int bm_verify_fuel_gauges(BM_CLIENT *cli, int *out_auth0, int *out_auth1) {
-    uint32_t pre0 = 0U, pre1 = 0U;
-    (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_AUTHENTIC, 0U, &pre0);
-    (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_SLAVE_AUTHENTIC, 0U, &pre1);
+static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
+                            const uint8_t *blob, uint32_t blob_len, uint64_t now_ms) {
+    /* If cable detached or replugged mid-adapter-auth, discard cleanly */
+    if (cli->auth_state >= AUTH_ST_CHECK_PD_VERIFIED &&
+        cli->auth_active_gen != cli->attach_gen) {
+        bm_cancel_adapter_auth(cli, "gen-changed");
+        return;
+    }
 
-    int a0 = bm_verify_single_fg(cli, 0U);
-    int a1 = bm_verify_single_fg(cli, 1U);
-    if (out_auth0) *out_auth0 = a0;
-    if (out_auth1) *out_auth1 = a1;
+    switch (cli->auth_state) {
+    /* ---- Stage 1: Dual Fuel Gauge HMAC-SHA256 ---- */
+    case AUTH_ST_FG_CHECK:
+        if (ok && val == 1U) {
+            cli->fg_verified[cli->fg_slave] = 1U;
+            bm_auth_advance_fg_next(cli, now_ms);
+        } else {
+            cli->fg_attempt = 1U;
+            cli->auth_state = AUTH_ST_FG_SEND_CHALLENGE;
+            cli->auth_next_ms = now_ms;
+        }
+        return;
 
-    if (a0 && a1) {
-        cli->fg_auth_done = 1;
-        /* Mainline xiaomi-mipps-auth.py:575: 500ms settle after authenticating fuel gauges */
-        if ((pre0 != 1U || pre1 != 1U) && cli->ops.sleep_ms) {
-            cli->ops.sleep_ms(cli->ops.ctx, 500U);
+    case AUTH_ST_FG_SEND_CHALLENGE:
+        if (ok) {
+            cli->auth_state   = AUTH_ST_FG_WAIT_SETTLE;
+            cli->auth_next_ms = now_ms + BM_FG_SETTLE_MS;
+        } else if (cli->fg_attempt < 10U) {
+            cli->fg_attempt++;
+            cli->auth_next_ms = now_ms + BM_FG_RETRY_MS;
+        } else {
+            cli->fg_failed[cli->fg_slave] = 1U;
+            bm_auth_advance_fg_next(cli, now_ms);
+        }
+        return;
+
+    case AUTH_ST_FG_READ_DIGEST: {
+        int match = 0;
+        if (ok && blob && blob_len >= 32U) {
+            uint8_t exp0[32], exp1[32];
+            bm_hmac_sha256(kFgKeys[0], 32U, cli->fg_challenge, 32U, exp0);
+            bm_hmac_sha256(kFgKeys[1], 32U, cli->fg_challenge, 32U, exp1);
+            match = (memcmp(blob, exp0, 32U) == 0) || (memcmp(blob, exp1, 32U) == 0);
+        }
+        cli->fg_verified[cli->fg_slave] = match ? 1U : 0U;
+        cli->auth_state   = AUTH_ST_FG_MARK;
+        cli->auth_next_ms = now_ms;
+        return;
+    }
+
+    case AUTH_ST_FG_MARK:
+        if (cli->fg_verified[cli->fg_slave]) {
+            cli->fg_newly_verified = 1;
+            char msg[96];
+            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] FG%u digest verified OK (attempt %u)\r\n",
+                        (unsigned)(cli->fg_slave + 1U), (unsigned)cli->fg_attempt);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+            bm_auth_advance_fg_next(cli, now_ms);
+        } else if (cli->fg_attempt < 10U) {
+            cli->fg_attempt++;
+            cli->auth_state   = AUTH_ST_FG_SEND_CHALLENGE;
+            cli->auth_next_ms = now_ms + BM_FG_RETRY_MS;
+        } else {
+            char msg[96];
+            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] FG%u digest FAILED after 10 attempts\r\n",
+                        (unsigned)(cli->fg_slave + 1U));
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+            cli->fg_failed[cli->fg_slave] = 1U;
+            bm_auth_advance_fg_next(cli, now_ms);
+        }
+        return;
+
+    /* ---- Stage 2: Xiaomi MiPPS 120W Adapter Auth ---- */
+    case AUTH_ST_CHECK_PD_VERIFIED:
+        if (ok && val == 1U) {
+            cli->work_snap.PdVerified = 1U;
+            cli->auth_state = AUTH_ST_CHECK_FASTCHG;
+        } else {
+            cli->auth_sub_tries = 0U;
+            cli->auth_state = AUTH_ST_CHECK_PDO2;
+        }
+        cli->auth_next_ms = now_ms;
+        return;
+
+    case AUTH_ST_CHECK_FASTCHG:
+        if (ok && val == 1U) {
+            cli->work_snap.FastchgMode = 1U;
+            cli->auth_done_for_gen = cli->auth_active_gen;
+            cli->auth_state = AUTH_ST_IDLE;
+            cli->next_diag_ms = now_ms + BM_DIAG_THROTTLE_MS;
+            bm_log(cli, "[MIPPS] already verified & fastchg active\r\n");
+        } else {
+            cli->auth_sub_tries = 0U;
+            cli->auth_state = AUTH_ST_CHECK_PDO2;
+            cli->auth_next_ms = now_ms;
+        }
+        return;
+
+    case AUTH_ST_CHECK_PDO2:
+        if (ok && val != 0U) {
+            cli->last_mipps_pdo2 = val;
+            cli->work_snap.Pdo2  = val;
+            cli->auth_sub_tries  = 0U;
+            cli->auth_deadline_ms = now_ms + BM_HOST_ROLE_TIMEOUT_MS;
+            cli->auth_state      = AUTH_ST_REQ_HOST_ROLE;
+            cli->auth_next_ms    = now_ms;
+            char msg[96];
+            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] PDO2=0x%08x -> checking USB data role\r\n",
+                        (unsigned)val);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+        } else {
+            cli->auth_sub_tries++;
+            if (cli->auth_sub_tries < 5U) {
+                cli->auth_next_ms = now_ms + BM_PDO2_SVID_RETRY_MS;
+            } else {
+                bm_log(cli, "[MIPPS] PDO2=0 after 5 tries -> skipping Host role & VDM\r\n");
+                cli->auth_done_for_gen = cli->auth_active_gen;
+                cli->auth_state        = AUTH_ST_IDLE;
+            }
+        }
+        return;
+
+    case AUTH_ST_CHECK_SVID:
+        if (ok && val == XM_MIPPS_SVID) {
+            cli->last_mipps_svid       = val;
+            cli->work_snap.AdapterSvid = val;
+            if (cli->fixed_seed_index >= 0 && cli->fixed_seed_index < 10) {
+                cli->mipps_seed_idx = (uint32_t)cli->fixed_seed_index;
+            } else {
+                uint8_t rb = 0U;
+                bm_auth_rand_bytes(cli, &rb, 1U, 0x3CU);
+                cli->mipps_seed_idx = (uint32_t)(rb % 10U);
+            }
+            cli->auth_state   = AUTH_ST_VDM_SEND_1;
+            cli->auth_next_ms = now_ms;
+            char msg[96];
+            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] SVID=0x%04x OK -> starting VDM (seed=%u)\r\n",
+                        (unsigned)val, (unsigned)cli->mipps_seed_idx);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+        } else if (ok && val != 0U) {
+            cli->last_mipps_svid       = val;
+            cli->work_snap.AdapterSvid = val;
+            char msg[112];
+            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] non-Xiaomi SVID=0x%04x -> skipping VDM\r\n",
+                        (unsigned)val);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+            cli->auth_done_for_gen = cli->auth_active_gen;
+            cli->auth_state        = AUTH_ST_IDLE;
+        } else {
+            cli->auth_sub_tries++;
+            if (cli->auth_sub_tries < 5U) {
+                cli->auth_next_ms = now_ms + BM_PDO2_SVID_RETRY_MS;
+            } else {
+                bm_log(cli, "[MIPPS] SVID=0 after 5 tries -> skipping VDM\r\n");
+                cli->auth_done_for_gen = cli->auth_active_gen;
+                cli->auth_state        = AUTH_ST_IDLE;
+            }
+        }
+        return;
+
+    case AUTH_ST_VDM_SEND_1:
+        if (!ok) { bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM1 write err"); return; }
+        cli->auth_deadline_ms = now_ms + BM_VDM_STATE_TIMEOUT_MS;
+        cli->auth_state       = AUTH_ST_VDM_WAIT_1;
+        cli->auth_next_ms     = now_ms;
+        return;
+    case AUTH_ST_VDM_WAIT_1:
+        if (ok && val == 1U) {
+            cli->auth_state   = AUTH_ST_VDM_SEND_2;
+            cli->auth_next_ms = now_ms + 5ULL;
+        } else if (now_ms >= cli->auth_deadline_ms) {
+            bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM1 state timeout");
+        } else {
+            cli->auth_next_ms = now_ms + BM_VDM_POLL_INTERVAL_MS;
+        }
+        return;
+
+    case AUTH_ST_VDM_SEND_2:
+        if (!ok) { bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM2 write err"); return; }
+        cli->auth_deadline_ms = now_ms + BM_VDM_STATE_TIMEOUT_MS;
+        cli->auth_state       = AUTH_ST_VDM_WAIT_2;
+        cli->auth_next_ms     = now_ms;
+        return;
+    case AUTH_ST_VDM_WAIT_2:
+        if (ok && val == 2U) {
+            cli->auth_state   = AUTH_ST_VDM_SEND_3;
+            cli->auth_next_ms = now_ms + 5ULL;
+        } else if (now_ms >= cli->auth_deadline_ms) {
+            bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM2 state timeout");
+        } else {
+            cli->auth_next_ms = now_ms + BM_VDM_POLL_INTERVAL_MS;
+        }
+        return;
+
+    case AUTH_ST_VDM_SEND_3:
+        if (!ok) { bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM3 write err"); return; }
+        cli->auth_deadline_ms = now_ms + BM_VDM_STATE_TIMEOUT_MS;
+        cli->auth_state       = AUTH_ST_VDM_WAIT_3;
+        cli->auth_next_ms     = now_ms;
+        return;
+    case AUTH_ST_VDM_WAIT_3:
+        if (ok && val == 3U) {
+            cli->auth_state   = AUTH_ST_VDM_SEND_4;
+            cli->auth_next_ms = now_ms + 5ULL;
+        } else if (now_ms >= cli->auth_deadline_ms) {
+            bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM3 state timeout");
+        } else {
+            cli->auth_next_ms = now_ms + BM_VDM_POLL_INTERVAL_MS;
+        }
+        return;
+
+    case AUTH_ST_VDM_SEND_4:
+        if (!ok) { bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM4 seed err"); return; }
+        cli->auth_deadline_ms = now_ms + BM_VDM_STATE_TIMEOUT_MS;
+        cli->auth_state       = AUTH_ST_VDM_WAIT_4;
+        cli->auth_next_ms     = now_ms;
+        return;
+    case AUTH_ST_VDM_WAIT_4:
+        if (ok && val == 4U) {
+            cli->auth_state   = AUTH_ST_VDM_SEND_5;
+            cli->auth_next_ms = now_ms + 500ULL;
+        } else if (now_ms >= cli->auth_deadline_ms) {
+            bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM4 state timeout");
+        } else {
+            cli->auth_next_ms = now_ms + BM_VDM_POLL_INTERVAL_MS;
+        }
+        return;
+
+    case AUTH_ST_VDM_SEND_5:
+        if (!ok) { bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM5 auth err"); return; }
+        cli->auth_deadline_ms = now_ms + BM_VDM_STATE_TIMEOUT_MS;
+        cli->auth_state       = AUTH_ST_VDM_WAIT_5;
+        cli->auth_next_ms     = now_ms;
+        return;
+    case AUTH_ST_VDM_WAIT_5:
+        if (ok && val == 5U) {
+            cli->auth_state   = AUTH_ST_VDM_READ_AUTH;
+            cli->auth_next_ms = now_ms + 500ULL;
+        } else if (now_ms >= cli->auth_deadline_ms) {
+            bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM5 state timeout");
+        } else {
+            cli->auth_next_ms = now_ms + BM_VDM_POLL_INTERVAL_MS;
+        }
+        return;
+
+    case AUTH_ST_VDM_READ_AUTH:
+        if (!ok || !blob || blob_len < 16U) {
+            bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "VDM5 digest read err");
+            return;
+        }
+        bm_vdm_unpack_wire_to_be16(blob, cli->mipps_charger_auth);
+        cli->auth_sub_tries   = 0U;
+        cli->mipps_adapter_id = 0U;
+        cli->auth_state       = AUTH_ST_READ_ADAPTER_ID;
+        cli->auth_next_ms     = now_ms;
+        return;
+
+    case AUTH_ST_READ_ADAPTER_ID:
+        if (ok && val != 0U) {
+            cli->mipps_adapter_id    = val;
+            cli->work_snap.AdapterId = val;
+            uint8_t hmac_in[20];
+            memcpy(hmac_in, cli->mipps_challenge, 16U);
+            bm_wr_be32(hmac_in + 16, val);
+            bm_hmac_sha256(kMippsKeys[cli->mipps_seed_idx], 32U,
+                           hmac_in, sizeof(hmac_in), cli->mipps_digest);
+            cli->mipps_pd_auth = (memcmp(cli->mipps_charger_auth, cli->mipps_digest, 16U) == 0) ? 1 : 0;
+            cli->mipps_rev_ok  = 0;
+            cli->auth_state    = AUTH_ST_VDM_SEND_VERIFIED;
+            cli->auth_next_ms  = now_ms;
+        } else {
+            cli->auth_sub_tries++;
+            if (cli->auth_sub_tries < 15U) {
+                cli->auth_next_ms = now_ms + BM_ADAPTER_ID_RETRY_MS;
+            } else {
+                bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "adapter_id=0");
+            }
+        }
+        return;
+
+    case AUTH_ST_VDM_SEND_VERIFIED:
+        if (cli->mipps_pd_auth) {
+            cli->auth_state   = AUTH_ST_VDM_SEND_REVERSE;
+            cli->auth_next_ms = now_ms + 100ULL;
+        } else {
+            cli->auth_state   = AUTH_ST_VDM_SEND_REMOVE_COMP;
+            cli->auth_next_ms = now_ms + 100ULL;
+        }
+        return;
+
+    case AUTH_ST_VDM_SEND_REVERSE:
+        if (ok) {
+            cli->auth_deadline_ms = now_ms + BM_VDM_STATE_TIMEOUT_MS;
+            cli->auth_state       = AUTH_ST_VDM_WAIT_REVERSE;
+            cli->auth_next_ms     = now_ms;
+        } else {
+            /* Reverse auth is explicitly non-fatal */
+            bm_log(cli, "[MIPPS] reverse auth write err (non-fatal)\r\n");
+            cli->auth_state   = AUTH_ST_VDM_SEND_REMOVE_COMP;
+            cli->auth_next_ms = now_ms + 100ULL;
+        }
+        return;
+
+    case AUTH_ST_VDM_WAIT_REVERSE:
+        if (ok && val == 8U) {
+            cli->mipps_rev_ok = 1;
+            cli->auth_state   = AUTH_ST_VDM_SEND_REMOVE_COMP;
+            cli->auth_next_ms = now_ms;
+        } else if (now_ms >= cli->auth_deadline_ms) {
+            bm_log(cli, "[MIPPS] reverse auth wait timeout (non-fatal)\r\n");
+            cli->auth_state   = AUTH_ST_VDM_SEND_REMOVE_COMP;
+            cli->auth_next_ms = now_ms;
+        } else {
+            cli->auth_next_ms = now_ms + BM_VDM_POLL_INTERVAL_MS;
+        }
+        return;
+
+    case AUTH_ST_VDM_SEND_REMOVE_COMP:
+        cli->auth_state   = AUTH_ST_SET_PD_VERIFIED;
+        cli->auth_next_ms = now_ms + 100ULL;
+        return;
+
+    case AUTH_ST_SET_PD_VERIFIED: {
+        char msg[160];
+        bm_snprintf(msg, sizeof(msg) - 1U,
+                    "[MIPPS] done seed=%u aid=%08x pd_auth=%d rev=%d pdo2=%08x svid=%04x\r\n",
+                    (unsigned)cli->mipps_seed_idx, (unsigned)cli->mipps_adapter_id,
+                    cli->mipps_pd_auth, cli->mipps_rev_ok,
+                    (unsigned)cli->last_mipps_pdo2, (unsigned)cli->last_mipps_svid);
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+        if (cli->mipps_pd_auth) {
+            cli->work_snap.PdVerified = 1U;
+            cli->auth_done_for_gen    = cli->auth_active_gen;
+            cli->auth_state           = AUTH_ST_IDLE;
+            cli->next_diag_ms         = now_ms + BM_DIAG_THROTTLE_MS;
+            cli->refresh_requested    = 1;
+        } else {
+            bm_auth_schedule_mipps_retry_or_giveup(cli, now_ms, "HMAC mismatch");
+        }
+        return;
+    }
+
+    default:
+        cli->auth_state = AUTH_ST_IDLE;
+        return;
+    }
+}
+
+static int bm_auth_should_start_mipps(const BM_CLIENT *cli, uint64_t now_ms) {
+    if (!cli->fg_auth_done) return 0;
+    /* Wait for UCSI init to finish (unless UCSI failed/disabled) so SET_UOR(DFP) is always available */
+    if (!cli->ucsi_ready && cli->ucsi_step != UCSI_STEP_IDLE && cli->ucsi_step != UCSI_STEP_FAILED) {
+        return 0;
+    }
+    if (cli->attach_gen == 0U || cli->auth_done_for_gen == cli->attach_gen) return 0;
+    if (now_ms < cli->auth_next_ms) return 0;
+
+    int connected = cli->ucsi_ready ? (cli->ucsi_connected != 0U)
+                                    : (cli->work_snap.UsbOnline != 0U);
+    if (!connected) return 0;
+
+    int pd_sink = (cli->ucsi_ready && cli->ucsi_connected &&
+                   cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD &&
+                   cli->ucsi_power_dir == 0U);
+    int xm_pd   = (cli->work_snap.UsbOnline &&
+                   cli->work_snap.RealType >= WINSHENG_USB_TYPE_PD &&
+                   cli->work_snap.RealType <= WINSHENG_USB_TYPE_PD_PPS);
+    return (pd_sink || xm_pd) ? 1 : 0;
+}
+
+/* Advances non-blocking auth timers and optionally emits ONE BATTMGR request.
+ * Returns 1 if it emitted a BATTMGR request (so scheduler yields), else 0. */
+static int bm_auth_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
+    if (cli->auth_state == AUTH_ST_IDLE) {
+        if (!cli->fg_auth_done) {
+            cli->fg_slave          = 0U;
+            cli->fg_attempt        = 0U;
+            cli->fg_newly_verified = 0;
+            cli->auth_state        = AUTH_ST_FG_CHECK;
+            cli->auth_next_ms      = now_ms;
+        } else if (bm_auth_should_start_mipps(cli, now_ms)) {
+            cli->auth_active_gen = cli->attach_gen;
+            cli->auth_attempt    = 0U;
+            cli->auth_sub_tries  = 0U;
+            cli->auth_state      = AUTH_ST_CHECK_PD_VERIFIED;
+            cli->auth_next_ms    = now_ms;
+        } else {
+            return 0;
+        }
+    }
+
+    /* Check detach / replug during adapter auth */
+    if (cli->auth_state >= AUTH_ST_CHECK_PD_VERIFIED &&
+        cli->auth_active_gen != cli->attach_gen) {
+        bm_cancel_adapter_auth(cli, "gen-changed");
+        return 0;
+    }
+
+    /* Non-blocking pure-timer states (zero BATTMGR wire traffic) */
+    if (cli->auth_state == AUTH_ST_FG_WAIT_SETTLE) {
+        if (now_ms >= cli->auth_next_ms) {
+            cli->auth_state = AUTH_ST_FG_READ_DIGEST;
+        } else {
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->auth_next_ms);
+            return 0;
+        }
+    }
+
+    if (cli->auth_state == AUTH_ST_FG_POST_SETTLE) {
+        if (now_ms >= cli->auth_next_ms) {
+            cli->fg_auth_done = 1;
+            cli->auth_state   = AUTH_ST_IDLE;
+            char msg[96];
+            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] dual-FG auth complete: fg1=%u fg2=%u\r\n",
+                        (unsigned)cli->fg_verified[0], (unsigned)cli->fg_verified[1]);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+            cli->refresh_requested = 1;
+        } else {
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->auth_next_ms);
         }
         return 0;
     }
-    return -1;
+
+    if (cli->auth_state == AUTH_ST_REQ_HOST_ROLE) {
+        if (cli->ucsi_ready && cli->ucsi_connected &&
+            cli->ucsi_power_op_mode == UCSI_PWR_OPMODE_PD &&
+            cli->ucsi_partner_type == UCSI_PARTNER_DFP) {
+            cli->ucsi_data_host_requested = 1;
+            if (cli->ucsi_data_host_error || now_ms >= cli->auth_deadline_ms) {
+                bm_log(cli, "[MIPPS] Host role wait ended (err/timeout) -> probing SVID\r\n");
+                cli->auth_sub_tries = 0U;
+                cli->auth_state     = AUTH_ST_CHECK_SVID;
+                cli->auth_next_ms   = now_ms;
+            } else {
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, now_ms + 50ULL);
+                return 0;
+            }
+        } else if (cli->ucsi_ready && cli->ucsi_connected &&
+                   cli->ucsi_partner_type == UCSI_PARTNER_UFP) {
+            uint64_t ready_at = cli->ucsi_host_role_ready_ms + BM_HOST_ROLE_SETTLE_MS;
+            cli->auth_state   = AUTH_ST_WAIT_HOST_SETTLE;
+            cli->auth_next_ms = (ready_at > now_ms) ? ready_at : now_ms;
+        } else {
+            cli->auth_sub_tries = 0U;
+            cli->auth_state     = AUTH_ST_CHECK_SVID;
+            cli->auth_next_ms   = now_ms;
+        }
+    }
+
+    if (cli->auth_state == AUTH_ST_WAIT_HOST_SETTLE) {
+        if (now_ms >= cli->auth_next_ms) {
+            cli->auth_sub_tries = 0U;
+            cli->auth_state     = AUTH_ST_CHECK_SVID;
+            cli->auth_next_ms   = now_ms;
+        } else {
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->auth_next_ms);
+            return 0;
+        }
+    }
+
+    if (now_ms < cli->auth_next_ms) {
+        *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->auth_next_ms);
+        return 0;
+    }
+
+    /* Emit the single BATTMGR request for the active auth state */
+    int rc = -1;
+    switch (cli->auth_state) {
+    case AUTH_ST_FG_CHECK:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET,
+                              cli->fg_slave ? XM_BATT_SLAVE_AUTHENTIC : XM_BATT_AUTHENTIC,
+                              0U, now_ms);
+        break;
+    case AUTH_ST_FG_SEND_CHALLENGE:
+        bm_auth_rand_bytes(cli, cli->fg_challenge, 32U, (uint8_t)(0xA5U ^ cli->fg_slave));
+        rc = bm_send_xm_digest_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET,
+                                   cli->fg_slave, cli->fg_challenge, now_ms);
+        break;
+    case AUTH_ST_FG_READ_DIGEST:
+        rc = bm_send_xm_digest_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET,
+                                   cli->fg_slave, NULL, now_ms);
+        break;
+    case AUTH_ST_FG_MARK:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET,
+                              cli->fg_slave ? XM_BATT_SLAVE_AUTHENTIC : XM_BATT_AUTHENTIC,
+                              cli->fg_verified[cli->fg_slave] ? 1U : 0U, now_ms);
+        break;
+    case AUTH_ST_CHECK_PD_VERIFIED:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET, XM_BATT_PD_VERIFED, 0U, now_ms);
+        break;
+    case AUTH_ST_CHECK_FASTCHG:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET, XM_BATT_FASTCHGMODE, 0U, now_ms);
+        break;
+    case AUTH_ST_CHECK_PDO2:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET, XM_BATT_PDO2, 0U, now_ms);
+        break;
+    case AUTH_ST_CHECK_SVID:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET, XM_BATT_ADAPTER_SVID, 0U, now_ms);
+        break;
+    case AUTH_ST_VDM_SEND_1:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET, XM_BATT_VDM_CMD_CHARGER_VERSION, 0U, now_ms);
+        break;
+    case AUTH_ST_VDM_SEND_2:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET, XM_BATT_VDM_CMD_CHARGER_VOLTAGE, 0U, now_ms);
+        break;
+    case AUTH_ST_VDM_SEND_3:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET, XM_BATT_VDM_CMD_CHARGER_TEMP, 0U, now_ms);
+        break;
+    case AUTH_ST_VDM_SEND_4:
+        rc = bm_send_xm_vdm_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET,
+                                XM_BATT_VDM_CMD_SESSION_SEED, kMippsSeeds[cli->mipps_seed_idx], now_ms);
+        break;
+    case AUTH_ST_VDM_SEND_5:
+        bm_auth_rand_bytes(cli, cli->mipps_challenge, 16U, 0x5AU);
+        rc = bm_send_xm_vdm_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET,
+                                XM_BATT_VDM_CMD_AUTHENTICATION, cli->mipps_challenge, now_ms);
+        break;
+    case AUTH_ST_VDM_WAIT_1:
+    case AUTH_ST_VDM_WAIT_2:
+    case AUTH_ST_VDM_WAIT_3:
+    case AUTH_ST_VDM_WAIT_4:
+    case AUTH_ST_VDM_WAIT_5:
+    case AUTH_ST_VDM_WAIT_REVERSE:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET, XM_BATT_UVDM_STATE, 0U, now_ms);
+        break;
+    case AUTH_ST_VDM_READ_AUTH:
+        rc = bm_send_xm_vdm_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET,
+                                XM_BATT_VDM_CMD_AUTHENTICATION, NULL, now_ms);
+        break;
+    case AUTH_ST_READ_ADAPTER_ID:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_GET, XM_BATT_ADAPTER_ID, 0U, now_ms);
+        break;
+    case AUTH_ST_VDM_SEND_VERIFIED:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET,
+                              XM_BATT_VDM_CMD_VERIFIED, cli->mipps_pd_auth ? 1U : 0U, now_ms);
+        break;
+    case AUTH_ST_VDM_SEND_REVERSE:
+        rc = bm_send_xm_vdm_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET,
+                                XM_BATT_VDM_CMD_REVERSE_AUTHEN, cli->mipps_digest + 16, now_ms);
+        break;
+    case AUTH_ST_VDM_SEND_REMOVE_COMP:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET,
+                              XM_BATT_VDM_CMD_REMOVE_COMP, cli->mipps_pd_auth ? 1U : 0U, now_ms);
+        break;
+    case AUTH_ST_SET_PD_VERIFIED:
+        rc = bm_send_prop_req(cli, BM_TASK_AUTH, BATTMGR_XM_PROPERTY_SET,
+                              XM_BATT_PD_VERIFED, cli->mipps_pd_auth ? 1U : 0U, now_ms);
+        break;
+    default:
+        return 0;
+    }
+
+    if (rc == 0) {
+        *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+        return 1;
+    }
+    /* Transport send failed: retry next tick */
+    cli->auth_next_ms = now_ms + 200ULL;
+    *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->auth_next_ms);
+    return 0;
 }
 
 /* ============================================================================
- * Mainline Xiaomi MiPPS 120W UVDM Charger Authentication
- * Matches ianchb/xiaomi-mipps-auth.py (--no-data-role-swap) + xiaomi-mipps-auth.nix
+ * Packet Demux (Inbound PMIC GLink Packets -> Non-Blocking Sub-Engines)
  * ========================================================================== */
-static int bm_wait_uvdm_state(BM_CLIENT *cli, uint32_t expected, uint32_t timeout_ms) {
-    uint64_t start = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-    uint32_t elapsed = 0U;
-    while (elapsed < timeout_ms && !bm_is_stopping(cli)) {
-        uint32_t st = 0xFFFFFFFFU;
-        if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_UVDM_STATE, 0U, &st) == 0 && st == expected) {
-            return 0;
-        }
-        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 20U);
-        if (cli->ops.now_ms) {
-            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-            elapsed = (now >= start) ? (uint32_t)(now - start) : timeout_ms;
+static void bm_complete_battmgr_req(BM_CLIENT *cli, int ok, uint32_t val,
+                                    const uint8_t *blob, uint32_t blob_len, uint64_t now_ms) {
+    BM_REQ_OWNER_TASK task = cli->bm_inflight_task;
+    uint32_t opcode        = cli->bm_inflight_opcode;
+    uint32_t prop          = cli->bm_inflight_prop;
+    cli->bm_inflight       = 0;
+    cli->bm_inflight_task  = BM_TASK_NONE;
+
+    if (!ok) {
+        cli->bm_err_count++;
+    }
+
+    switch (task) {
+    case BM_TASK_ENABLE_NOTIF:
+        cli->notif_enabled = 1;
+        break;
+
+    case BM_TASK_KEYBOARD_PLUGIN:
+        break;
+
+    case BM_TASK_SDP_CDP_ICL:
+        cli->icl_attempts++;
+        cli->icl_pending_ua = 0U;
+        if (ok) {
+            char msg[112];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[BATTMGR] host port type=%u ICL applied (%u mA, try %u/%u)\r\n",
+                        (unsigned)cli->icl_pending_port_type,
+                        (unsigned)((cli->icl_pending_port_type == WINSHENG_USB_TYPE_CDP ? BM_CDP_LIMIT_UA : BM_SDP_LIMIT_UA) / 1000U),
+                        (unsigned)cli->icl_attempts, (unsigned)BM_ICL_MAX_ATTEMPTS);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
         } else {
-            elapsed += 20U;
+            cli->icl_retry_after_ms = now_ms + 1000ULL;
         }
+        break;
+
+    case BM_TASK_AUTH:
+        bm_auth_on_resp(cli, ok, val, blob, blob_len, now_ms);
+        break;
+
+    case BM_TASK_REFRESH:
+        if (ok) {
+            bm_refresh_apply_prop(cli, opcode, prop, val);
+        }
+        cli->refresh_idx++;
+        break;
+
+    default:
+        break;
     }
-    return -60;
 }
 
-static int bm_send_vdm_scalar(BM_CLIENT *cli, uint32_t cmd, uint32_t prop,
-                              uint32_t val, int wait_state, uint32_t timeout_ms, uint32_t settle_ms) {
-    int rc = bm_req_prop(cli, BATTMGR_XM_PROPERTY_SET, prop, val, NULL);
-    if (rc != 0) return rc;
-    if (wait_state) {
-        rc = bm_wait_uvdm_state(cli, cmd, timeout_ms);
-        if (rc != 0) return rc;
+void bm_reactor_on_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len, uint64_t now_ms) {
+    if (!cli || !pkt || len < 12U) return;
+
+    uint32_t owner  = bm_rd_le32(pkt + 0);
+    uint32_t type   = bm_rd_le32(pkt + 4);
+    uint32_t opcode = bm_rd_le32(pkt + 8);
+
+    /* ---- Owner 32779: UCSI ---- */
+    if (owner == PMIC_GLINK_OWNER_USBC) {
+        if (opcode == UC_UCSI_USBC_NOTIFY_IND) {
+            uint32_t notif = (len >= 16U) ? bm_rd_le32(pkt + 12) : 0U;
+            uint32_t rcv   = (len >= 20U) ? bm_rd_le32(pkt + 16) : 0U;
+            cli->ucsi_ind_pending = 1;
+            char msg[112];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[UCSI-IND] notif=0x%08x recv=%u len=%u\r\n",
+                        (unsigned)notif, (unsigned)rcv, (unsigned)len);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+            return;
+        }
+        if (opcode == UC_UCSI_READ_BUF_REQ && cli->ucsi_inflight_op == (int)UC_UCSI_READ_BUF_REQ) {
+            cli->ucsi_inflight_op = 0;
+            bm_ucsi_on_read_resp(cli, pkt, len, now_ms);
+            return;
+        }
+        if (opcode == UC_UCSI_WRITE_BUF_REQ && cli->ucsi_inflight_op == (int)UC_UCSI_WRITE_BUF_REQ) {
+            cli->ucsi_inflight_op = 0;
+            uint32_t rc = (len >= 16U) ? bm_rd_le32(pkt + 12) : 0U;
+            bm_ucsi_on_write_resp(cli, rc, now_ms);
+            return;
+        }
+        return;
     }
-    if (settle_ms > 0U && cli->ops.sleep_ms) {
-        cli->ops.sleep_ms(cli->ops.ctx, settle_ms);
+
+    /* ---- Owner 32780: Unsolicited Altmode PAN ---- */
+    if (owner == PMIC_GLINK_OWNER_USBC_PAN) {
+        uint32_t op_low = opcode & 0xFFU;
+        if (op_low == USBC_CMD_WRITE_REQ && cli->pan_inflight) {
+            cli->pan_inflight = 0;
+            return;
+        }
+        if (op_low == USBC_NOTIFY_IND || op_low == USBC_SC8180X_NOTIFY_IND) {
+            uint32_t port = (len >= 13U) ? (uint32_t)pkt[12] : 0U;
+            uint32_t ori  = (len >= 14U) ? (uint32_t)pkt[13] : 0U;
+            uint32_t mux  = (len >= 15U) ? (uint32_t)pkt[14] : 0U;
+            if (op_low == USBC_SC8180X_NOTIFY_IND && len >= 16U) {
+                uint32_t n = bm_rd_le32(pkt + 12);
+                port = n & 0xFFU;
+                ori  = (n >> 8) & 0xFFU;
+                mux  = (n >> 16) & 0xFFU;
+            }
+            cli->pan_ack_port    = port;
+            cli->pan_ack_pending = 1;
+            char msg[112];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[USBC-PAN] ind op=0x%02x port=%u ori=%u mux=%u\r\n",
+                        (unsigned)op_low, (unsigned)port, (unsigned)ori, (unsigned)mux);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+        }
+        return;
     }
-    return 0;
+
+    /* ---- Owner 32778: BATTMGR ---- */
+    if (owner == PMIC_GLINK_OWNER_BATTMGR) {
+        if (opcode == BATTMGR_NOTIFICATION) {
+            cli->notif_count++;
+            cli->notif_pending = 1;
+            cli->notif_debounce_ms = now_ms + BM_NOTIF_DEBOUNCE_MS;
+            return;
+        }
+        if (!cli->bm_inflight || opcode != cli->bm_inflight_opcode) {
+            return;
+        }
+        int type_ok = (type == PMIC_GLINK_REQ_RESP) ||
+                      (cli->bm_inflight_opcode == BATTMGR_REQUEST_NOTIFICATION && type == PMIC_GLINK_NOTIFY);
+        if (!type_ok) return;
+
+        uint32_t plen = len - 12U;
+        if (!cli->bm_inflight_match_prop) {
+            uint32_t val = (plen >= 4U) ? bm_rd_le32(pkt + 12) : 0U;
+            bm_complete_battmgr_req(cli, 1, val, NULL, 0U, now_ms);
+            return;
+        }
+        if (plen < 4U) return;
+        uint32_t prop = bm_rd_le32(pkt + 12);
+        if (prop != cli->bm_inflight_prop) return;
+
+        if (!cli->bm_inflight_expect_blob && plen == 12U) {
+            uint32_t val = bm_rd_le32(pkt + 16);
+            uint32_t res = bm_rd_le32(pkt + 20);
+            bm_complete_battmgr_req(cli, (res == 0U) ? 1 : 0, val, NULL, 0U, now_ms);
+            return;
+        }
+        if ((opcode == BATTMGR_XM_PROPERTY_GET || opcode == BATTMGR_XM_PROPERTY_SET) && plen > 4U) {
+            uint32_t dlen = plen - 4U;
+            if (dlen > 32U) dlen = 32U;
+            uint32_t val = (dlen >= 4U) ? bm_rd_le32(pkt + 16) : 0U;
+            bm_complete_battmgr_req(cli, 1, val, pkt + 16, dlen, now_ms);
+            return;
+        }
+        bm_complete_battmgr_req(cli, 0, 0U, NULL, 0U, now_ms);
+    }
 }
 
-static int bm_send_vdm_block(BM_CLIENT *cli, uint32_t cmd, uint32_t prop,
-                             const uint8_t be16[16], uint32_t timeout_ms, uint32_t settle_ms) {
-    int rc = bm_req_xm_vdm(cli, BATTMGR_XM_PROPERTY_SET, prop, be16, NULL);
-    if (rc != 0) return rc;
-    rc = bm_wait_uvdm_state(cli, cmd, timeout_ms);
-    if (rc != 0) return rc;
-    if (settle_ms > 0U && cli->ops.sleep_ms) {
-        cli->ops.sleep_ms(cli->ops.ctx, settle_ms);
-    }
-    return 0;
-}
+/* ============================================================================
+ * Unified Non-Blocking Reactor Tick
+ * ========================================================================== */
+uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
+                         uint64_t now_ms, int display_off, int *out_snap_updated) {
+    if (out_snap_updated) *out_snap_updated = 0;
+    if (!cli || !cli->started) return 100U;
 
-static int bm_mipps_is_complete(BM_CLIENT *cli, uint32_t *out_power_max) {
-    uint32_t pdv = 0U, fcm = 0U, pmax = 0U;
-    (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_PD_VERIFED, 0U, &pdv);
-    (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_FASTCHGMODE, 0U, &fcm);
-    if (out_power_max) {
-        (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_POWER_MAX, 0U, &pmax);
-        *out_power_max = pmax;
-    }
-    return (pdv == 1U && fcm == 1U) ? 1 : 0;
-}
+    uint32_t wait_ms = display_off ? (uint32_t)BM_REFRESH_SCREENOFF_MS
+                                   : (uint32_t)BM_REFRESH_ACTIVE_MS;
 
-/* Single attempt of the exact MiPPS VDM handshake.
- * Returns: 1 = authenticated (pd_auth=1), 0 = unsupported/skipped cleanly, -1 = retryable error */
-static int bm_mipps_attempt_once(BM_CLIENT *cli, int fixed_seed_index, int *out_pd_auth, int *out_terminal) {
-    if (out_pd_auth) *out_pd_auth = 0;
-    if (out_terminal) *out_terminal = 0;
-
-    /* 1. Check USB still online */
-    uint32_t online = 0U;
-    if (bm_req_prop(cli, BATTMGR_USB_PROPERTY_GET, BM_USB_ONLINE, 0U, &online) != 0 || online == 0U) {
-        if (out_terminal) *out_terminal = 1;
-        return 0;
+    /* 1. Service unsolicited Altmode PAN ACK (owner 32780) */
+    bm_pan_tick(cli, now_ms);
+    if (cli->pan_inflight) {
+        wait_ms = bm_min_wait(wait_ms, now_ms, cli->pan_inflight_deadline_ms);
     }
 
-    /* 2. Already completed VDM state 6/7 -> ensure dual FG auth and return */
-    uint32_t uvdm_st = 0U;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_UVDM_STATE, 0U, &uvdm_st) == 0 &&
-        (uvdm_st == 6U || uvdm_st == 7U)) {
-        int a0 = 0, a1 = 0;
-        (void)bm_verify_fuel_gauges(cli, &a0, &a1);
-        uint32_t pdv = 0U;
-        (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_PD_VERIFED, 0U, &pdv);
-        if (out_pd_auth) *out_pd_auth = (pdv == 1U) ? 1 : 0;
-        return (pdv == 1U) ? 1 : 0;
+    /* 2. Service UCSI PPM state machine (owner 32779) — NEVER blocked by Battmgr/MiPPS! */
+    bm_ucsi_tick(cli, now_ms, &wait_ms);
+
+    /* 3. Check in-flight BATTMGR (owner 32778) timeout */
+    if (cli->bm_inflight) {
+        if (now_ms >= cli->bm_inflight_deadline_ms) {
+            cli->bm_timeout_count++;
+            char msg[112];
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[BATTMGR] req timeout task=%d op=0x%02x prop=0x%02x (timeouts=%u)\r\n",
+                        (int)cli->bm_inflight_task, (unsigned)cli->bm_inflight_opcode,
+                        (unsigned)cli->bm_inflight_prop, (unsigned)cli->bm_timeout_count);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
+            bm_complete_battmgr_req(cli, 0, 0U, NULL, 0U, now_ms);
+        } else {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+            return wait_ms;
+        }
     }
 
-    /* 3. Wait up to 2s for real_type != Unknown */
-    uint32_t real_type = 0U;
-    {
-        uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-        uint32_t el = 0U;
-        while (el < 2000U && !bm_is_stopping(cli)) {
-            if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_REAL_TYPE, 0U, &real_type) == 0 && real_type != 0U) {
-                break;
+    /* 4. Check if a refresh just finished after its last property response */
+    if (cli->refresh_active) {
+        bm_refresh_advance_index(cli);
+        if (cli->refresh_idx >= BM_REFRESH_ITEM_COUNT) {
+            bm_refresh_finish(cli, snap, now_ms, display_off, out_snap_updated);
+        }
+    }
+
+    /* 5. Convert debounced BATTMGR_NOTIFICATION into a refresh request */
+    if (cli->notif_pending) {
+        if (now_ms >= cli->notif_debounce_ms) {
+            cli->notif_pending = 0;
+            cli->refresh_requested = 1;
+        } else {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->notif_debounce_ms);
+        }
+    }
+
+    /* 6. Single-in-flight BATTMGR priority arbitration */
+    /* Priority 1: enable BATTMGR notifications once */
+    if (!cli->notif_enabled) {
+        if (bm_send_enable_notif(cli, now_ms) == 0) {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+            return wait_ms;
+        }
+        return (wait_ms < 200U) ? wait_ms : 200U;
+    }
+
+    /* Priority 2: coalesced keyboard cover plugin state */
+    if (cli->kbd_pending) {
+        cli->kbd_pending = 0;
+        if (bm_send_prop_req(cli, BM_TASK_KEYBOARD_PLUGIN, BATTMGR_XM_PROPERTY_SET,
+                             XM_BATT_KEYBOARD_PLUGIN, cli->kbd_attached ? 1U : 0U, now_ms) == 0) {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+            return wait_ms;
+        }
+    }
+
+    /* Priority 3: Initial snapshot before starting FG auth so Windows leaves UNKNOWN right away */
+    if (cli->initial_snap_published) {
+        int auth_emitted = bm_auth_tick(cli, now_ms, &wait_ms);
+        /* Re-tick UCSI immediately if auth just requested SET_UOR(DFP) */
+        if (cli->ucsi_data_host_requested && !cli->ucsi_data_host_sent && !cli->ucsi_inflight_op) {
+            bm_ucsi_tick(cli, now_ms, &wait_ms);
+        }
+        if (auth_emitted) {
+            return wait_ms;
+        }
+    }
+
+    /* Priority 4: Host-side SDP/CDP input current limit policy */
+    if (cli->icl_pending_ua != 0U && now_ms >= cli->icl_retry_after_ms) {
+        uint32_t ua = cli->icl_pending_ua;
+        if (bm_send_prop_req(cli, BM_TASK_SDP_CDP_ICL, BATTMGR_USB_PROPERTY_SET,
+                             BM_USB_INPUT_CURR_LIMIT, ua, now_ms) == 0) {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+            return wait_ms;
+        }
+    }
+
+    /* Priority 5: Non-blocking telemetry refresh */
+    if (!cli->refresh_active) {
+        if (cli->refresh_requested || now_ms >= cli->next_refresh_ms) {
+            cli->refresh_requested = 0;
+            cli->refresh_active    = 1;
+            cli->refresh_idx       = 0U;
+            cli->refresh_got_any   = 0;
+            cli->refresh_fg_mask   = 0U;
+            cli->refresh_cap_ok    = 0;
+            if (now_ms >= cli->next_slow_ms || !(cli->work_snap.ValidMask & WINSHENG_BM_VALID_DESIGN_FULL)) {
+                cli->refresh_include_slow = 1;
             }
-            if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 50U);
-            if (cli->ops.now_ms) {
-                uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-                el = (now >= t0) ? (uint32_t)(now - t0) : 2000U;
-            } else {
-                el += 50U;
+            if (now_ms >= cli->next_diag_ms) {
+                cli->refresh_include_diag = 1;
             }
+            bm_refresh_advance_index(cli);
+        } else {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->next_refresh_ms);
         }
     }
 
-    /* 4. Check pdo2 (xiaomi-mipps-auth.py:500-505,662-664): pdo2 == 0 -> no source PDO for MiPPS */
-    uint32_t pdo2 = 0U;
-    if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_PDO2, 0U, &pdo2) == 0 && pdo2 == 0U) {
-        if (real_type == WINSHENG_USB_TYPE_SDP || real_type == WINSHENG_USB_TYPE_CDP) {
-            /* Plain PC/host USB port with no PD source PDO */
-            if (out_terminal) *out_terminal = 1;
+    if (cli->refresh_active && cli->refresh_idx < BM_REFRESH_ITEM_COUNT) {
+        const BM_REFRESH_ITEM *it = &kRefreshItems[cli->refresh_idx];
+        if (bm_send_prop_req(cli, BM_TASK_REFRESH, it->opcode, it->prop, 0U, now_ms) == 0) {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+            return wait_ms;
         }
-        return -1;
+        return (wait_ms < 200U) ? wait_ms : 200U;
     }
 
-    /* 5. Ensure both fuel gauges (FG1 + FG2) are HMAC-SHA256 authenticated */
-    {
-        int a0 = 0, a1 = 0;
-        if (bm_verify_fuel_gauges(cli, &a0, &a1) != 0) {
-            return -1;
-        }
-    }
-
-    /* 6. Choose seed index 0..9 */
-    uint32_t seed_idx = 0U;
-    if (fixed_seed_index >= 0 && fixed_seed_index < 10) {
-        seed_idx = (uint32_t)fixed_seed_index;
-    } else {
-        uint8_t rb = 0U;
-        if (cli->ops.rand_bytes) cli->ops.rand_bytes(cli->ops.ctx, &rb, 1U);
-        seed_idx = (uint32_t)(rb % 10U);
-    }
-
-    /* 7. VDM commands 1, 2, 3, 4 (exact settle timings from xiaomi-mipps-auth.py:54-61,668-672) */
-    if (bm_send_vdm_scalar(cli, 1U, XM_BATT_VDM_CMD_CHARGER_VERSION, 0U, 1, 3000U, 5U) != 0) return -1;
-    if (bm_send_vdm_scalar(cli, 2U, XM_BATT_VDM_CMD_CHARGER_VOLTAGE, 0U, 1, 3000U, 5U) != 0) return -1;
-    if (bm_send_vdm_scalar(cli, 3U, XM_BATT_VDM_CMD_CHARGER_TEMP,    0U, 1, 3000U, 5U) != 0) return -1;
-    if (bm_send_vdm_block(cli,  4U, XM_BATT_VDM_CMD_SESSION_SEED, kMippsSeeds[seed_idx], 3000U, 500U) != 0) return -1;
-
-    /* 8. VDM command 5: send 16-byte random challenge, wait state 5 + 500ms, read 16-byte auth */
-    uint8_t challenge[16];
-    if (cli->ops.rand_bytes) {
-        cli->ops.rand_bytes(cli->ops.ctx, challenge, sizeof(challenge));
-    } else {
-        for (size_t i = 0; i < 16U; i++) challenge[i] = (uint8_t)(0x5AU ^ (i * 13U));
-    }
-    if (bm_send_vdm_block(cli, 5U, XM_BATT_VDM_CMD_AUTHENTICATION, challenge, 3000U, 500U) != 0) return -1;
-
-    uint8_t charger_auth[16];
-    memset(charger_auth, 0, sizeof(charger_auth));
-    if (bm_req_xm_vdm(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_VDM_CMD_AUTHENTICATION, NULL, charger_auth) != 0) {
-        return -1;
-    }
-
-    /* 9. Detect non-zero adapter_id (up to 3s) */
-    uint32_t adapter_id = 0U;
-    {
-        uint64_t t0 = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-        uint32_t el = 0U;
-        while (el < 3000U && !bm_is_stopping(cli)) {
-            if (bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_ADAPTER_ID, 0U, &adapter_id) == 0 && adapter_id != 0U) {
-                break;
-            }
-            if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 50U);
-            if (cli->ops.now_ms) {
-                uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-                el = (now >= t0) ? (uint32_t)(now - t0) : 3000U;
-            } else {
-                el += 50U;
-            }
-        }
-    }
-    if (adapter_id == 0U) {
-        if (out_terminal) *out_terminal = 1;
-        return 0;
-    }
-
-    /* 10. Compute HMAC-SHA256(KEYS[seed_idx], challenge[16] || adapter_id_be[4]) */
-    uint8_t hmac_in[20];
-    uint8_t digest[32];
-    memcpy(hmac_in, challenge, 16U);
-    bm_wr_be32(hmac_in + 16, adapter_id);
-    bm_hmac_sha256(kMippsKeys[seed_idx], 32U, hmac_in, sizeof(hmac_in), digest);
-
-    int pd_auth = (memcmp(charger_auth, digest, 16U) == 0) ? 1 : 0;
-
-    /* 11. VDM cmd 6 (verified), optional cmd 8 (reverse auth = digest[16..31]), cmd 7 (remove comp), set pd_verifed */
-    (void)bm_send_vdm_scalar(cli, 6U, XM_BATT_VDM_CMD_VERIFIED, pd_auth ? 1U : 0U, 0, 3000U, 100U);
-    int rev_ok = 0;
-    if (pd_auth) {
-        if (bm_send_vdm_block(cli, 8U, XM_BATT_VDM_CMD_REVERSE_AUTHEN, digest + 16, 3000U, 0U) == 0) {
-            rev_ok = 1;
-        }
-    }
-    (void)bm_send_vdm_scalar(cli, 7U, XM_BATT_VDM_CMD_REMOVE_COMP, pd_auth ? 1U : 0U, 0, 3000U, 100U);
-    (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_SET, XM_BATT_PD_VERIFED, pd_auth ? 1U : 0U, NULL);
-
-    {
-        uint32_t pmax = 0U, fcm = 0U;
-        (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_POWER_MAX, 0U, &pmax);
-        (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_FASTCHGMODE, 0U, &fcm);
-        char msg[160];
-        bm_snprintf(msg, sizeof(msg) - 1U,
-                    "[MIPPS] seed=%u aid=%08x pd_auth=%d rev=%d fastchg=%u pmax=%uW rtype=%u pdo2=%08x\r\n",
-                    (unsigned)seed_idx, (unsigned)adapter_id, pd_auth, rev_ok,
-                    (unsigned)fcm, (unsigned)pmax, (unsigned)real_type, (unsigned)pdo2);
-        msg[sizeof(msg) - 1U] = 0;
-        bm_log(cli, msg);
-    }
-
-    if (out_pd_auth) *out_pd_auth = pd_auth;
-    return pd_auth ? 1 : -1;
-}
-
-int bm_run_mipps_auth(BM_CLIENT *cli, int fixed_seed_index, int *out_pd_auth, uint32_t *out_power_max) {
-    if (out_pd_auth) *out_pd_auth = 0;
-    if (out_power_max) *out_power_max = 0U;
-    if (!cli) return -1;
-
-    /* Exact match to modules/devices/sheng/xiaomi-mipps-auth.nix:
-     *   max_attempts = 10, budget_seconds = 30, retry sleep = 1s */
-    uint64_t budget_start = cli->ops.now_ms ? cli->ops.now_ms(cli->ops.ctx) : 0ULL;
-    uint32_t pmax = 0U;
-
-    for (uint32_t attempt = 1U; attempt <= 10U && !bm_is_stopping(cli); attempt++) {
-        if (cli->ops.now_ms) {
-            uint64_t now = cli->ops.now_ms(cli->ops.ctx);
-            if (now >= budget_start && (now - budget_start) >= 30000ULL) {
-                bm_log(cli, "[MIPPS] stopped: 30s budget elapsed\r\n");
-                break;
-            }
-        }
-
-        if (bm_mipps_is_complete(cli, &pmax)) {
-            /* Ensure dual FG auth even if charger was already verified from UEFI/prior boot */
-            int a0 = 0, a1 = 0;
-            (void)bm_verify_fuel_gauges(cli, &a0, &a1);
-            if (out_pd_auth) *out_pd_auth = 1;
-            if (out_power_max) *out_power_max = pmax;
-            {
-                char msg[96];
-                bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] already active (pmax=%uW, fg=%d/%d)\r\n",
-                            (unsigned)pmax, a0, a1);
-                msg[sizeof(msg) - 1U] = 0;
-                bm_log(cli, msg);
-            }
-            return 0;
-        }
-
-        int pd_auth = 0, terminal = 0;
-        int rc = bm_mipps_attempt_once(cli, fixed_seed_index, &pd_auth, &terminal);
-        if (bm_mipps_is_complete(cli, &pmax) || rc == 1) {
-            if (out_pd_auth) *out_pd_auth = 1;
-            if (out_power_max) *out_power_max = pmax;
-            return 0;
-        }
-        if (terminal) {
-            /* Cleanly skip non-MiPPS / PC USB ports after brief settle */
-            if (attempt >= 3U) {
-                bm_log(cli, "[MIPPS] skipped: non-MiPPS or USB host port\r\n");
-                return 0;
-            }
-        }
-        if (cli->ops.sleep_ms) cli->ops.sleep_ms(cli->ops.ctx, 1000U);
-    }
-
-    (void)bm_req_prop(cli, BATTMGR_XM_PROPERTY_GET, XM_BATT_POWER_MAX, 0U, &pmax);
-    if (out_power_max) *out_power_max = pmax;
-    return -1;
+    return wait_ms;
 }

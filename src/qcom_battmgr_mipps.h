@@ -1,7 +1,9 @@
 /*
- * qcom_battmgr_mipps.h - Mainline Linux XIAOMI_BATTMGR_SM8550 (qcom_battmgr.c +
- * 0011-xiaomi-battmgr.patch) & Xiaomi MiPPS 120W + Dual Fuel Gauge HMAC-SHA256
- * Authentication Engine for Xiaomi Pad 6S Pro (sheng, SM8550).
+ * qcom_battmgr_mipps.h - Non-blocking SM8550 PMIC GLink Reactor:
+ *   - UCSI 1.2/2.0 PPM (owner 32779, strict UCSI 6.5.4 ACK_CC_CI, SET_UOR Host role)
+ *   - Battmgr telemetry & dual fuel-gauge HMAC-SHA256 authentication (owner 32778)
+ *   - Xiaomi MiPPS 120W UVDM charger authentication (PDO2 -> SET_UOR -> 200ms -> SVID -> VDM)
+ *   - Host-side SDP/CDP input current limit policy & unsolicited Altmode PAN ACK
  *
  * Portable pure-C module (compiles identically in Windows ARM64 kernel driver
  * and macOS/Linux host unit tests).
@@ -16,8 +18,7 @@
 extern "C" {
 #endif
 
-/* PMIC GLink header & opcodes (mainline drivers/power/supply/qcom_battmgr.c +
- * drivers/soc/qcom/pmic_glink_altmode.c + drivers/usb/typec/ucsi/ucsi_glink.c) */
+/* PMIC GLink owners, message types & opcodes */
 #define PMIC_GLINK_OWNER_BATTMGR        32778U
 #define PMIC_GLINK_OWNER_USBC           32779U
 #define PMIC_GLINK_OWNER_USBC_PAN       32780U
@@ -33,7 +34,7 @@ extern "C" {
 #define BATTMGR_XM_PROPERTY_GET         0x50U
 #define BATTMGR_XM_PROPERTY_SET         0x51U
 
-/* Mainline UCSI over PMIC GLINK (owner = PMIC_GLINK_OWNER_USBC 32779) */
+/* UCSI over PMIC GLink (owner = PMIC_GLINK_OWNER_USBC 32779) */
 #define UC_UCSI_READ_BUF_REQ            0x11U
 #define UC_UCSI_WRITE_BUF_REQ           0x12U
 #define UC_UCSI_USBC_NOTIFY_IND         0x13U
@@ -45,15 +46,22 @@ extern "C" {
 #define UCSI_OFF_CONTROL                8U
 #define UCSI_OFF_MESSAGE_IN             16U
 
-/* Mainline UCSI commands, CCI flags, ACK bits & Notification Enable mask (drivers/usb/typec/ucsi/ucsi.h) */
+/* UCSI commands, CCI flags, ACK bits & Notification Enable mask */
 #define UCSI_CMD_PPM_RESET              0x01ULL
 #define UCSI_CMD_CANCEL                 0x02ULL
 #define UCSI_CMD_ACK_CC_CI              0x04ULL
 #define UCSI_CMD_SET_NTFY_ENABLE        0x05ULL
 #define UCSI_CMD_GET_CAPABILITY         0x06ULL
 #define UCSI_CMD_GET_CONNECTOR_CAP      0x07ULL
+#define UCSI_CMD_SET_UOR                0x09ULL
 #define UCSI_CMD_GET_CONNECTOR_STATUS   0x12ULL
 #define UCSI_CMD_GET_ERROR_STATUS       0x13ULL
+
+/* UCSI SET_UOR (Section 6.5.9): Connector[22:16], Role[25:23] (DFP=bit23, UFP=bit24, Accept=bit25) */
+#define UCSI_UOR_DFP                    (1ULL << 23)
+#define UCSI_UOR_UFP                    (1ULL << 24)
+#define UCSI_UOR_ACCEPT_ROLE_SWAP       (1ULL << 25)
+#define UCSI_CMD_SET_UOR_DFP(conn)      (UCSI_CMD_SET_UOR | ((uint64_t)(conn) << 16) | UCSI_UOR_DFP | UCSI_UOR_ACCEPT_ROLE_SWAP)
 
 #define UCSI_CCI_CONNECTOR(c)           (((c) >> 1) & 0x7FU)
 #define UCSI_CCI_LENGTH(c)              (((c) >> 8) & 0xFFU)
@@ -67,6 +75,19 @@ extern "C" {
 
 #define UCSI_ACK_CONNECTOR_CHANGE       (1ULL << 16)
 #define UCSI_ACK_COMMAND_COMPLETE       (1ULL << 17)
+
+/* UCSI GET_CONNECTOR_STATUS fields (UCSI Table 6-39) */
+#define UCSI_CONSTAT_CHANGE_CONNECT     (1U << 14)
+#define UCSI_PWR_OPMODE_NONE            0U
+#define UCSI_PWR_OPMODE_DEFAULT         1U
+#define UCSI_PWR_OPMODE_BC              2U
+#define UCSI_PWR_OPMODE_PD              3U
+#define UCSI_PWR_OPMODE_TYPEC_1_5A      4U
+#define UCSI_PWR_OPMODE_TYPEC_3_0A      5U
+
+#define UCSI_PARTNER_NONE               0U
+#define UCSI_PARTNER_DFP                1U
+#define UCSI_PARTNER_UFP                2U
 
 #define UCSI_NTFY_CMD_COMPLETE          (1ULL << 16)
 #define UCSI_NTFY_EXT_PWR_SRC_CHANGE    (1ULL << 17)
@@ -96,21 +117,20 @@ extern "C" {
 #define UCSI_CAP_SECURITY_REQ           (1U << 12)
 #define UCSI_CAP_SET_RETIMER_MODE       (1U << 13)
 
-/* Mainline PMIC_LOGS_ADSP_APPS charger_pd ULOG (drivers/soc/qcom/pmic_pdcharger_ulog.c) */
+/* PMIC_LOGS_ADSP_APPS charger_pd ULOG opcodes */
 #define PMIC_ULOG_GET_REQ               0x18U
 #define PMIC_ULOG_SET_PROP_REQ          0x19U
 #define PMIC_ULOG_GET_INIT_REQ          0x23U
 #define PMIC_ULOG_MAX_SIZE              8192U
 
-/* Mainline Altmode PAN over PMIC GLINK (owner = PMIC_GLINK_OWNER_USBC_PAN 32780) */
+/* Altmode PAN over PMIC GLink (owner = PMIC_GLINK_OWNER_USBC_PAN 32780) */
 #define USBC_SC8180X_NOTIFY_IND         0x13U
 #define USBC_CMD_WRITE_REQ              0x15U
 #define USBC_NOTIFY_IND                 0x16U
 #define ALTMODE_PAN_EN                  0x10U
 #define ALTMODE_PAN_ACK                 0x11U
 
-/* Xiaomi SM8550 (sheng) battery property wire IDs (+1 after BATT_CHG_CTRL_LIM_MAX=11
- * because Xiaomi inserted BATT_CONSTANT_CURRENT at wire ID 12). */
+/* Xiaomi SM8550 (sheng) battery property wire IDs (+1 after BATT_CHG_CTRL_LIM_MAX=11) */
 #define XM_WIRE_BATT_STATUS             0U
 #define XM_WIRE_BATT_HEALTH             1U
 #define XM_WIRE_BATT_PRESENT            2U
@@ -188,20 +208,21 @@ void bm_hmac_sha256(const uint8_t *key, size_t key_len,
                     const uint8_t *msg, size_t msg_len,
                     uint8_t out[32]);
 
-/* Mainline VDM payload packing/unpacking (0011-xiaomi-battmgr.patch exact byte order) */
+/* VDM 16-byte BE <-> little-endian 32-bit word wire packing */
 void bm_vdm_pack_be16_to_wire(const uint8_t be16[16], uint8_t wire16[16]);
 void bm_vdm_unpack_wire_to_be16(const uint8_t wire16[16], uint8_t be16[16]);
 
-/* Mainline dual fuel-gauge capacity rounding */
+/* Dual fuel-gauge capacity rounding */
 uint32_t bm_compute_dual_fg_percent(uint32_t fg1_rm, uint32_t fg1_fcc,
                                     uint32_t fg2_rm, uint32_t fg2_fcc,
                                     uint32_t fallback_cap_x100, int has_fg);
+
+uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features);
 
 /* Transport callbacks supplied by QcomAudio (or unit test harness) */
 typedef struct _BM_IO_OPS {
     void     *ctx;
     int     (*send_pkt)(void *ctx, const uint8_t *buf, uint32_t len);
-    /* Wait up to timeout_ms for one packet; returns >0 bytes received, 0 on timeout, <0 on error/stop */
     int     (*recv_pkt)(void *ctx, uint8_t *buf, uint32_t cap, uint32_t timeout_ms);
     void    (*sleep_ms)(void *ctx, uint32_t ms);
     uint64_t (*now_ms)(void *ctx);
@@ -210,22 +231,145 @@ typedef struct _BM_IO_OPS {
     void    (*log_line)(void *ctx, const char *line);
 } BM_IO_OPS;
 
+/* Non-blocking UCSI state machine */
+typedef enum _BM_UCSI_STEP {
+    UCSI_STEP_IDLE = 0,
+    UCSI_STEP_FIRST_READ,
+    UCSI_STEP_CLEAR_RESET,
+    UCSI_STEP_PPM_RESET,
+    UCSI_STEP_ENABLE_MIN,
+    UCSI_STEP_GET_CAP,
+    UCSI_STEP_GET_CCAP,
+    UCSI_STEP_GET_INIT_CSTAT,
+    UCSI_STEP_ENABLE_ALL,
+    UCSI_STEP_POST_ENABLE_READ,
+    UCSI_STEP_READY,
+    UCSI_STEP_IND_READ,
+    UCSI_STEP_CONN_STATUS,
+    UCSI_STEP_ACK_CI,
+    UCSI_STEP_SET_UOR,
+    UCSI_STEP_ACK_STALE_CC,
+    UCSI_STEP_FAILED
+} BM_UCSI_STEP;
+
+typedef enum _BM_UCSI_SUB {
+    UCSI_SUB_NONE = 0,
+    UCSI_SUB_WAIT_WRITE,
+    UCSI_SUB_POLL_CCI,
+    UCSI_SUB_WAIT_ACK_WRITE,
+    UCSI_SUB_POLL_ACK,
+    UCSI_SUB_WAIT_CANCEL_WRITE,
+    UCSI_SUB_POLL_CANCEL,
+    UCSI_SUB_WAIT_CANCEL_ACK_WRITE,
+    UCSI_SUB_POLL_CANCEL_ACK,
+    UCSI_SUB_WAIT_READ
+} BM_UCSI_SUB;
+
+/* Non-blocking Dual-FG + MiPPS 120W auth state machine */
+typedef enum _BM_AUTH_STATE {
+    AUTH_ST_IDLE = 0,
+    /* Stage 1: Dual fuel gauge HMAC-SHA256 (FG1 slave=0, FG2 slave=1) */
+    AUTH_ST_FG_CHECK,
+    AUTH_ST_FG_SEND_CHALLENGE,
+    AUTH_ST_FG_WAIT_SETTLE,
+    AUTH_ST_FG_READ_DIGEST,
+    AUTH_ST_FG_MARK,
+    AUTH_ST_FG_POST_SETTLE,
+    /* Stage 2: Xiaomi MiPPS 120W adapter authentication */
+    AUTH_ST_CHECK_PD_VERIFIED,
+    AUTH_ST_CHECK_FASTCHG,
+    AUTH_ST_CHECK_PDO2,
+    AUTH_ST_REQ_HOST_ROLE,
+    AUTH_ST_WAIT_HOST_SETTLE,
+    AUTH_ST_CHECK_SVID,
+    AUTH_ST_VDM_SEND_1,
+    AUTH_ST_VDM_WAIT_1,
+    AUTH_ST_VDM_SEND_2,
+    AUTH_ST_VDM_WAIT_2,
+    AUTH_ST_VDM_SEND_3,
+    AUTH_ST_VDM_WAIT_3,
+    AUTH_ST_VDM_SEND_4,
+    AUTH_ST_VDM_WAIT_4,
+    AUTH_ST_VDM_SEND_5,
+    AUTH_ST_VDM_WAIT_5,
+    AUTH_ST_VDM_READ_AUTH,
+    AUTH_ST_READ_ADAPTER_ID,
+    AUTH_ST_VDM_SEND_VERIFIED,
+    AUTH_ST_VDM_SEND_REVERSE,
+    AUTH_ST_VDM_WAIT_REVERSE,
+    AUTH_ST_VDM_SEND_REMOVE_COMP,
+    AUTH_ST_SET_PD_VERIFIED,
+    AUTH_ST_DONE
+} BM_AUTH_STATE;
+
+/* In-flight BATTMGR (owner 32778) single-request slot */
+typedef enum _BM_REQ_OWNER_TASK {
+    BM_TASK_NONE = 0,
+    BM_TASK_ENABLE_NOTIF,
+    BM_TASK_KEYBOARD_PLUGIN,
+    BM_TASK_AUTH,
+    BM_TASK_SDP_CDP_ICL,
+    BM_TASK_REFRESH
+} BM_REQ_OWNER_TASK;
+
 typedef struct _BM_CLIENT {
     BM_IO_OPS ops;
     uint32_t  seq;
     uint32_t  notif_count;
     int       notif_pending;
-    int       fg_auth_done;
-    int       mipps_attempted_for_attach;
-    uint32_t  mipps_retries_for_attach;
-    uint32_t  last_usb_online;
-    uint32_t  last_mipps_rtype;
-    uint32_t  last_mipps_svid;
-    uint32_t  last_mipps_pdo2;
-    /* Mainline UCSI + Altmode PAN state on PMIC_RTR_ADSP_APPS */
+    int       notif_enabled;
+    int       started;
+
+    /* Single in-flight BATTMGR (owner 32778) request tracker */
+    int               bm_inflight;
+    BM_REQ_OWNER_TASK bm_inflight_task;
+    uint32_t          bm_inflight_opcode;
+    uint32_t          bm_inflight_prop;
+    int               bm_inflight_match_prop;
+    int               bm_inflight_expect_blob;
+    uint64_t          bm_inflight_deadline_ms;
+    uint32_t          bm_err_count;
+    uint32_t          bm_timeout_count;
+
+    /* Coalesced keyboard cover attach request (XM_BATT_KEYBOARD_PLUGIN 0xe4) */
+    int       kbd_pending;
+    int       kbd_attached;
+
+    /* Non-blocking telemetry refresh scheduler */
+    int       refresh_active;
+    int       refresh_requested;
+    int       refresh_include_slow;
+    int       refresh_include_diag;
+    uint32_t  refresh_idx;
+    int       refresh_got_any;
+    uint32_t  refresh_fg1_rm;
+    uint32_t  refresh_fg1_fcc;
+    uint32_t  refresh_fg2_rm;
+    uint32_t  refresh_fg2_fcc;
+    uint8_t   refresh_fg_mask;
+    uint32_t  refresh_cap_x100;
+    int       refresh_cap_ok;
+    uint64_t  next_refresh_ms;
+    uint64_t  next_slow_ms;
+    uint64_t  next_diag_ms;
+    uint64_t  notif_debounce_ms;
+    int       initial_snap_published;
+
+    /* Host-side SDP/CDP input current limit policy (max 3 tries per port type) */
+    uint32_t  icl_last_port_type;
+    uint32_t  icl_last_attach_gen;
+    uint32_t  icl_attempts;
+    uint32_t  icl_pending_ua;
+    uint32_t  icl_pending_port_type;
+    uint64_t  icl_retry_after_ms;
+
+    /* Non-blocking UCSI (owner 32779) state machine */
+    BM_UCSI_STEP ucsi_step;
+    BM_UCSI_SUB  ucsi_sub;
     uint16_t  ucsi_version;
     uint16_t  ucsi_features;
     uint8_t   ucsi_num_connectors;
+    uint8_t   ucsi_init_conn_idx;
     uint32_t  ucsi_buf_len;
     uint8_t   ucsi_buf[UCSI_BUF_V2_SIZE];
     uint64_t  ucsi_ntfy_mask;
@@ -233,9 +377,63 @@ typedef struct _BM_CLIENT {
     uint32_t  ucsi_last_conn_stat;
     uint32_t  ucsi_last_conn_cap;
     int       ucsi_ready;
-    int       ucsi_notify_pending;
+    int       ucsi_ind_pending;
+    int       ucsi_inflight_op;     /* 0, UC_UCSI_READ_BUF_REQ, UC_UCSI_WRITE_BUF_REQ */
+    uint64_t  ucsi_inflight_deadline_ms;
+    uint64_t  ucsi_cur_cmd;
+    uint32_t  ucsi_expect_cci_mask;
+    int       ucsi_cur_needs_ack_cc;
+    uint32_t  ucsi_poll_count;
+    uint64_t  ucsi_next_poll_ms;
+    uint8_t   ucsi_pending_conn_change;
+    uint8_t   ucsi_active_conn;
+    uint8_t   ucsi_connected;
+    uint8_t   ucsi_power_op_mode;
+    uint8_t   ucsi_power_dir;
+    uint8_t   ucsi_partner_flags;
+    uint8_t   ucsi_partner_type;
+    uint32_t  ucsi_conn_gen;
+    int       ucsi_data_host_requested;
+    int       ucsi_data_host_sent;
+    int       ucsi_data_host_error;
+    uint64_t  ucsi_host_role_ready_ms;
+    int       ucsi_cmd_had_error;
+
+    /* Unsolicited Altmode PAN ACK (owner 32780; never proactively enables PAN) */
     int       pan_ack_pending;
+    int       pan_inflight;
     uint32_t  pan_ack_port;
+    uint64_t  pan_inflight_deadline_ms;
+
+    /* Non-blocking Dual-FG + MiPPS 120W auth state machine */
+    BM_AUTH_STATE auth_state;
+    int       fg_auth_done;
+    uint8_t   fg_slave;
+    uint8_t   fg_verified[2];
+    uint8_t   fg_failed[2];
+    uint8_t   fg_attempt;
+    int       fg_newly_verified;
+    uint8_t   fg_challenge[32];
+
+    uint32_t  attach_gen;          /* unified attach generation (UCSI + USB online edge) */
+    uint32_t  last_usb_online;
+    uint32_t  auth_done_for_gen;
+    uint32_t  auth_active_gen;
+    uint32_t  auth_attempt;
+    uint32_t  auth_sub_tries;
+    uint64_t  auth_next_ms;
+    uint64_t  auth_deadline_ms;
+    int       fixed_seed_index;    /* -1 = random, 0..9 = deterministic test seed */
+    uint32_t  mipps_seed_idx;
+    uint8_t   mipps_challenge[16];
+    uint8_t   mipps_charger_auth[16];
+    uint8_t   mipps_digest[32];
+    uint32_t  mipps_adapter_id;
+    int       mipps_pd_auth;
+    int       mipps_rev_ok;
+    uint32_t  last_mipps_pdo2;
+    uint32_t  last_mipps_svid;
+
     /* Diagnostic charge-pump (BQ2597x / SC8551), USB moisture/LPD & input-suspend telemetry */
     uint32_t  bq_vbus_mv;
     uint32_t  bq_ibus_ma;
@@ -243,34 +441,21 @@ typedef struct _BM_CLIENT {
     uint32_t  usb_moisture_en;
     uint32_t  usb_moisture_sts;
     uint32_t  input_suspend;
-} BM_CLIENT;
 
-uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features);
+    /* Working snapshot accumulated across non-blocking property reads */
+    WINSHENG_BATTMGR_SNAPSHOT work_snap;
+} BM_CLIENT;
 
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops);
 
-/* Core serialized PMIC GLINK operations */
-int bm_enable_notifications(BM_CLIENT *cli);
-int bm_usbc_init(BM_CLIENT *cli);
-void bm_handle_async_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len);
-void bm_service_usbc_pending(BM_CLIENT *cli);
-int bm_req_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t property, uint32_t value, uint32_t *out_val);
-int bm_req_xm_vdm(BM_CLIENT *cli, uint32_t opcode, uint32_t property,
-                  const uint8_t in_be16[16], uint8_t out_be16[16]);
-int bm_req_xm_digest(BM_CLIENT *cli, uint32_t opcode, uint8_t slave,
-                     const uint8_t in_digest[32], uint8_t out_digest[32]);
-
-/* Mainline battery + USB + dual fuel gauge poll */
-int bm_poll_snapshot(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap, int include_slow);
-
-/* Mainline dual fuel gauge HMAC-SHA256 verification (FG1 + FG2) */
-int bm_verify_fuel_gauges(BM_CLIENT *cli, int *out_auth0, int *out_auth1);
-
-/* Mainline Xiaomi MiPPS 120W UVDM authentication (matches xiaomi-mipps-auth.py + .nix) */
-int bm_run_mipps_auth(BM_CLIENT *cli, int fixed_seed_index, int *out_pd_auth, uint32_t *out_power_max);
-
-/* Mainline Xiaomi keyboard cover attachment notification (XM_BATT_KEYBOARD_PLUGIN 0xe4) */
-int bm_set_keyboard_plugin(BM_CLIENT *cli, int attached);
+/* Non-blocking event-driven reactor API */
+void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms);
+void bm_reactor_on_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len, uint64_t now_ms);
+uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
+                         uint64_t now_ms, int display_off, int *out_snap_updated);
+void bm_reactor_request_refresh(BM_CLIENT *cli, int include_slow);
+void bm_reactor_set_keyboard_plugin(BM_CLIENT *cli, int attached);
+void bm_reactor_set_fixed_seed(BM_CLIENT *cli, int fixed_seed_index);
 
 #ifdef __cplusplus
 }

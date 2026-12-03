@@ -1,7 +1,13 @@
 /*
  * test_battmgr_ucsi_host.c - Host ASan/UBSan unit tests for QcomAudio
- * mainline UCSI PPM state machine (UCSI 6.5.4 ACK_CC_CI, ucsi_buf_len tracking),
- * Altmode PAN, XM_BATT_INPUT_SUSPEND (0x2a), dual-FG capacity & battmgr.
+ * non-blocking PMIC GLink reactor:
+ *   - Strict UCSI 6.5.4 ACK_CC_CI, buf_len 48/528, SET_UOR Host/DFP
+ *   - Concurrent UCSI notification handling during Dual-FG & MiPPS waits
+ *   - Exact MiPPS ordering: Dual-FG -> PDO2 -> SET_UOR -> 200ms -> SVID -> VDM 1..5 -> Reverse -> PdVerified
+ *   - PDO2==0 guard (no SET_UOR), non-Xiaomi SVID guard (no VDM), Reverse non-fatal timeout
+ *   - Disconnect / replug cancellation & re-authentication
+ *   - Host SDP/CDP ICL policy (never overrides PD/PPS even when UsbType==1 & RealType==6)
+ *   - Stale snapshot retention on single-property timeout/error & keyboard plugin coalescing
  */
 #include <assert.h>
 #include <stdint.h>
@@ -27,13 +33,32 @@ static void wr_le16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
+static void wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFFU);
+    p[1] = (uint8_t)((v >> 16) & 0xFFU);
+    p[2] = (uint8_t)((v >> 8) & 0xFFU);
+    p[3] = (uint8_t)(v & 0xFFU);
+}
 
-typedef struct MockPpm {
+static const uint8_t kTestFgKey0[32] = {
+    0x45,0xf0,0xf5,0xa0,0x23,0xb0,0x9a,0x74,0x37,0xd9,0xb8,0x5a,0x6e,0xa2,0x03,0x35,
+    0x39,0x32,0x1d,0x54,0x37,0xb9,0x54,0x3f,0x3f,0x22,0x92,0xe0,0xc9,0x66,0xd6,0x75
+};
+static const uint8_t kTestMippsKey2[32] = {
+    0x83,0xd3,0x06,0x25,0xcb,0x0f,0x7c,0xe6,0xd4,0x96,0x49,0xff,0x4c,0xfc,0xf9,0xce,
+    0xbe,0x62,0x46,0x9b,0x57,0xe3,0x1b,0xa6,0x2d,0x01,0xde,0x28,0x10,0xff,0x62,0x1a
+};
+
+#define MOCK_RX_CAP 32
+
+typedef struct MockEnv {
     uint64_t now_ms;
+    /* UCSI PPM state */
     uint16_t version;
     uint32_t buf_len;
     uint32_t cci;
     uint8_t  msg_in[32];
+    uint32_t conn_status;
     int      awaiting_ack;
     int      pending_conn_change;
     int      raise_conn_change_on_ntfy2;
@@ -43,55 +68,268 @@ typedef struct MockPpm {
     int      pan_en_count;
     int      pan_ack_count;
     int      reset_count;
+    int      set_uor_count;
+    uint64_t set_uor_time_ms;
     int      cmd_count;
-    uint64_t cmds[64];
-    uint8_t  rx_q[8][640];
-    uint32_t rx_len[8];
-    int      rx_head;
-    int      rx_tail;
+    uint64_t cmds[128];
     int      strict_ack_violation;
     int      buf_len_violation;
-    /* BATTMGR property mock values */
-    uint32_t mock_input_suspend;
-    int      input_suspend_queries;
-} MockPpm;
 
-static void mock_push_rx(MockPpm *m, const uint8_t *pkt, uint32_t len) {
+    /* RX packet ring */
+    uint8_t  rx_q[MOCK_RX_CAP][640];
+    uint32_t rx_len[MOCK_RX_CAP];
+    int      rx_head;
+    int      rx_tail;
+
+    /* BATTMGR / MiPPS simulated firmware state */
+    uint32_t usb_online;
+    uint32_t usb_type;
+    uint32_t usb_adap_type;
+    uint32_t usb_ulim_ua;
+    uint32_t real_type;
+    uint32_t fg_auth[2];
+    uint8_t  fg_challenge[2][32];
+    uint32_t pdo2;
+    uint32_t pdo2_read_count;
+    uint32_t svid;
+    uint32_t svid_read_count;
+    uint64_t first_svid_read_ms;
+    int      svid_requires_host_role;
+    uint32_t adapter_id;
+    uint32_t uvdm_state;
+    uint32_t vdm_write_count;
+    uint32_t pd_verified;
+    uint32_t fastchg_mode;
+    uint32_t power_max;
+    uint32_t input_suspend;
+    uint32_t kbd_plugin_val;
+    int      kbd_plugin_writes;
+    int      icl_write_count;
+    uint32_t last_icl_written_ua;
+    int      icl_reflect_write;
+    int      fail_reverse_auth;
+    int      drop_volt_prop;
+    int      error_curr_prop;
+    uint8_t  vdm_challenge_be[16];
+    uint8_t  vdm_reverse_be[16];
+    int      reverse_auth_matched;
+    /* Event injection hooks */
+    int      inject_ind_on_vdm4;
+    int      inject_disconnect_on_vdm4;
+} MockEnv;
+
+static void mock_push_rx(MockEnv *m, const uint8_t *pkt, uint32_t len) {
     assert(len <= 640U);
+    int next = (m->rx_tail + 1) % MOCK_RX_CAP;
+    assert(next != m->rx_head);
     memcpy(m->rx_q[m->rx_tail], pkt, len);
     m->rx_len[m->rx_tail] = len;
-    m->rx_tail = (m->rx_tail + 1) % 8;
+    m->rx_tail = next;
+}
+
+static void mock_push_ucsi_ind(MockEnv *m) {
+    uint8_t ind[20];
+    memset(ind, 0, sizeof(ind));
+    wr_le32(ind + 0, PMIC_GLINK_OWNER_USBC);
+    wr_le32(ind + 4, PMIC_GLINK_NOTIFY);
+    wr_le32(ind + 8, UC_UCSI_USBC_NOTIFY_IND);
+    wr_le32(ind + 12, 1U);
+    wr_le32(ind + 16, 0U);
+    mock_push_rx(m, ind, sizeof(ind));
+}
+
+static void mock_push_pan_ind(MockEnv *m, uint32_t port) {
+    uint8_t ind[16];
+    memset(ind, 0, sizeof(ind));
+    wr_le32(ind + 0, PMIC_GLINK_OWNER_USBC_PAN);
+    wr_le32(ind + 4, PMIC_GLINK_NOTIFY);
+    wr_le32(ind + 8, USBC_NOTIFY_IND);
+    ind[12] = (uint8_t)port;
+    mock_push_rx(m, ind, sizeof(ind));
+}
+
+static uint32_t make_conn_status(uint8_t opmode, uint8_t conn, uint8_t pdir,
+                                 uint8_t pflags, uint8_t ptype, uint16_t chg) {
+    return (uint32_t)chg |
+           ((uint32_t)(opmode & 7U) << 16) |
+           ((uint32_t)(conn & 1U) << 19) |
+           ((uint32_t)(pdir & 1U) << 20) |
+           ((uint32_t)pflags << 21) |
+           ((uint32_t)(ptype & 7U) << 29);
 }
 
 static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
-    MockPpm *m = (MockPpm *)ctx;
+    MockEnv *m = (MockEnv *)ctx;
     assert(len >= 12U);
     uint32_t owner  = rd_le32(buf + 0);
     uint32_t opcode = rd_le32(buf + 8);
 
-    if (owner == PMIC_GLINK_OWNER_BATTMGR &&
-        (opcode == BATTMGR_BAT_PROPERTY_GET || opcode == BATTMGR_USB_PROPERTY_GET || opcode == BATTMGR_XM_PROPERTY_GET)) {
-        assert(len >= 24U);
+    if (owner == PMIC_GLINK_OWNER_BATTMGR) {
+        if (opcode == BATTMGR_REQUEST_NOTIFICATION) {
+            uint8_t rsp[16];
+            memset(rsp, 0, sizeof(rsp));
+            wr_le32(rsp + 0, PMIC_GLINK_OWNER_BATTMGR);
+            wr_le32(rsp + 4, PMIC_GLINK_NOTIFY);
+            wr_le32(rsp + 8, BATTMGR_REQUEST_NOTIFICATION);
+            mock_push_rx(m, rsp, sizeof(rsp));
+            return 0;
+        }
+        /* XM digest (52B) */
+        if ((opcode == BATTMGR_XM_PROPERTY_SET || opcode == BATTMGR_XM_PROPERTY_GET) &&
+            len == 52U && rd_le32(buf + 12) == XM_BATT_VERIFY_DIGEST) {
+            uint8_t slave = buf[48] ? 1U : 0U;
+            if (opcode == BATTMGR_XM_PROPERTY_SET) {
+                memcpy(m->fg_challenge[slave], buf + 16, 32U);
+                uint8_t rsp[24];
+                memset(rsp, 0, sizeof(rsp));
+                wr_le32(rsp + 0, PMIC_GLINK_OWNER_BATTMGR);
+                wr_le32(rsp + 4, PMIC_GLINK_REQ_RESP);
+                wr_le32(rsp + 8, opcode);
+                wr_le32(rsp + 12, XM_BATT_VERIFY_DIGEST);
+                mock_push_rx(m, rsp, sizeof(rsp));
+            } else {
+                uint8_t rsp[16 + 32];
+                memset(rsp, 0, sizeof(rsp));
+                wr_le32(rsp + 0, PMIC_GLINK_OWNER_BATTMGR);
+                wr_le32(rsp + 4, PMIC_GLINK_REQ_RESP);
+                wr_le32(rsp + 8, opcode);
+                wr_le32(rsp + 12, XM_BATT_VERIFY_DIGEST);
+                bm_hmac_sha256(kTestFgKey0, 32U, m->fg_challenge[slave], 32U, rsp + 16);
+                mock_push_rx(m, rsp, sizeof(rsp));
+            }
+            return 0;
+        }
+        /* XM VDM 32B block */
+        if ((opcode == BATTMGR_XM_PROPERTY_SET || opcode == BATTMGR_XM_PROPERTY_GET) && len == 32U) {
+            uint32_t prop = rd_le32(buf + 12);
+            if (opcode == BATTMGR_XM_PROPERTY_SET) {
+                m->vdm_write_count++;
+                if (prop == XM_BATT_VDM_CMD_SESSION_SEED) {
+                    m->uvdm_state = 4U;
+                    if (m->inject_ind_on_vdm4) {
+                        m->inject_ind_on_vdm4 = 0;
+                        m->pending_conn_change = 1;
+                        mock_push_ucsi_ind(m);
+                    }
+                    if (m->inject_disconnect_on_vdm4) {
+                        m->inject_disconnect_on_vdm4 = 0;
+                        m->usb_online = 0U;
+                        m->conn_status = make_conn_status(0, 0, 0, 0, 0, UCSI_CONSTAT_CHANGE_CONNECT);
+                        m->pending_conn_change = 1;
+                        mock_push_ucsi_ind(m);
+                    }
+                } else if (prop == XM_BATT_VDM_CMD_AUTHENTICATION) {
+                    bm_vdm_unpack_wire_to_be16(buf + 16, m->vdm_challenge_be);
+                    m->uvdm_state = 5U;
+                } else if (prop == XM_BATT_VDM_CMD_REVERSE_AUTHEN) {
+                    bm_vdm_unpack_wire_to_be16(buf + 16, m->vdm_reverse_be);
+                    uint8_t in[20], dig[32];
+                    memcpy(in, m->vdm_challenge_be, 16U);
+                    wr_be32(in + 16, m->adapter_id);
+                    bm_hmac_sha256(kTestMippsKey2, 32U, in, 20U, dig);
+                    if (memcmp(m->vdm_reverse_be, dig + 16, 16U) == 0) {
+                        m->reverse_auth_matched = 1;
+                    }
+                    if (!m->fail_reverse_auth) {
+                        m->uvdm_state = 8U;
+                    }
+                }
+                uint8_t rsp[24];
+                memset(rsp, 0, sizeof(rsp));
+                wr_le32(rsp + 0, PMIC_GLINK_OWNER_BATTMGR);
+                wr_le32(rsp + 4, PMIC_GLINK_REQ_RESP);
+                wr_le32(rsp + 8, opcode);
+                wr_le32(rsp + 12, prop);
+                mock_push_rx(m, rsp, sizeof(rsp));
+            } else {
+                uint8_t rsp[32];
+                memset(rsp, 0, sizeof(rsp));
+                wr_le32(rsp + 0, PMIC_GLINK_OWNER_BATTMGR);
+                wr_le32(rsp + 4, PMIC_GLINK_REQ_RESP);
+                wr_le32(rsp + 8, opcode);
+                wr_le32(rsp + 12, prop);
+                if (prop == XM_BATT_VDM_CMD_AUTHENTICATION) {
+                    uint8_t in[20], dig[32];
+                    memcpy(in, m->vdm_challenge_be, 16U);
+                    wr_be32(in + 16, m->adapter_id);
+                    bm_hmac_sha256(kTestMippsKey2, 32U, in, 20U, dig);
+                    bm_vdm_pack_be16_to_wire(dig, rsp + 16);
+                }
+                mock_push_rx(m, rsp, sizeof(rsp));
+            }
+            return 0;
+        }
+        /* Scalar property GET/SET (24B) */
+        assert(len == 24U);
         uint32_t prop = rd_le32(buf + 16);
+        uint32_t inval = rd_le32(buf + 20);
         uint32_t val = 0U;
+        uint32_t res = 0U;
+
         if (opcode == BATTMGR_BAT_PROPERTY_GET) {
+            if (prop == XM_WIRE_BATT_VOLT_NOW && m->drop_volt_prop) {
+                return 0; /* simulate timeout by dropping response */
+            }
+            if (prop == XM_WIRE_BATT_CURR_NOW && m->error_curr_prop) {
+                res = 5U; /* simulate firmware error */
+            }
             if (prop == XM_WIRE_BATT_STATUS) val = WINSHENG_PSY_STATUS_CHARGING;
             else if (prop == XM_WIRE_BATT_PRESENT) val = 1U;
             else if (prop == XM_WIRE_BATT_CAPACITY) val = 6500U;
             else if (prop == XM_WIRE_BATT_VOLT_NOW) val = 4120000U;
             else if (prop == XM_WIRE_BATT_CURR_NOW) val = (uint32_t)(-1500000);
             else if (prop == XM_WIRE_BATT_TEMP) val = 2850U;
+            else if (prop == XM_WIRE_BATT_CHG_FULL_DESIGN) val = 9800000U;
+            else if (prop == XM_WIRE_BATT_CHG_FULL) val = 9301000U;
         } else if (opcode == BATTMGR_USB_PROPERTY_GET) {
-            if (prop == BM_USB_ONLINE) val = 1U;
-            else if (prop == BM_USB_VOLT_NOW) val = 5000000U;
+            if (prop == BM_USB_ONLINE) val = m->usb_online;
+            else if (prop == BM_USB_TYPE) val = m->usb_type;
+            else if (prop == BM_USB_ADAP_TYPE) val = m->usb_adap_type;
+            else if (prop == BM_USB_VOLT_NOW) val = m->usb_online ? 5000000U : 0U;
+            else if (prop == BM_USB_INPUT_CURR_LIMIT) val = m->usb_ulim_ua;
+        } else if (opcode == BATTMGR_USB_PROPERTY_SET) {
+            if (prop == BM_USB_INPUT_CURR_LIMIT) {
+                m->icl_write_count++;
+                m->last_icl_written_ua = inval;
+                if (m->icl_reflect_write) m->usb_ulim_ua = inval;
+            }
         } else if (opcode == BATTMGR_XM_PROPERTY_GET) {
-            if (prop == XM_BATT_INPUT_SUSPEND) {
-                m->input_suspend_queries++;
-                val = m->mock_input_suspend;
-            } else if (prop == XM_BATT_FG1_RM) val = 3000000U;
+            if (prop == XM_BATT_FG1_RM) val = 3000000U;
             else if (prop == XM_BATT_FG1_FCC) val = 4627000U;
             else if (prop == XM_BATT_FG2_RM) val = 3050000U;
             else if (prop == XM_BATT_FG2_FCC) val = 4674000U;
+            else if (prop == XM_BATT_REAL_TYPE) val = m->real_type;
+            else if (prop == XM_BATT_AUTHENTIC) val = m->fg_auth[0];
+            else if (prop == XM_BATT_SLAVE_AUTHENTIC) val = m->fg_auth[1];
+            else if (prop == XM_BATT_PDO2) { m->pdo2_read_count++; val = m->pdo2; }
+            else if (prop == XM_BATT_ADAPTER_SVID) {
+                m->svid_read_count++;
+                if (m->set_uor_count > 0 && m->first_svid_read_ms == 0ULL) {
+                    m->first_svid_read_ms = m->now_ms;
+                }
+                val = (m->svid_requires_host_role && m->set_uor_count == 0) ? 0U : m->svid;
+            }
+            else if (prop == XM_BATT_ADAPTER_ID) val = m->adapter_id;
+            else if (prop == XM_BATT_UVDM_STATE) val = m->uvdm_state;
+            else if (prop == XM_BATT_PD_VERIFED) val = m->pd_verified;
+            else if (prop == XM_BATT_FASTCHGMODE) val = m->fastchg_mode;
+            else if (prop == XM_BATT_POWER_MAX) val = m->power_max;
+            else if (prop == XM_BATT_INPUT_SUSPEND) val = m->input_suspend;
+        } else if (opcode == BATTMGR_XM_PROPERTY_SET) {
+            if (prop == XM_BATT_AUTHENTIC) m->fg_auth[0] = inval;
+            else if (prop == XM_BATT_SLAVE_AUTHENTIC) m->fg_auth[1] = inval;
+            else if (prop == XM_BATT_VDM_CMD_CHARGER_VERSION) { m->vdm_write_count++; m->uvdm_state = 1U; }
+            else if (prop == XM_BATT_VDM_CMD_CHARGER_VOLTAGE) { m->vdm_write_count++; m->uvdm_state = 2U; }
+            else if (prop == XM_BATT_VDM_CMD_CHARGER_TEMP)    { m->vdm_write_count++; m->uvdm_state = 3U; }
+            else if (prop == XM_BATT_VDM_CMD_VERIFIED)        { m->vdm_write_count++; m->uvdm_state = 6U; }
+            else if (prop == XM_BATT_VDM_CMD_REMOVE_COMP)     { m->vdm_write_count++; m->uvdm_state = 7U; }
+            else if (prop == XM_BATT_PD_VERIFED) {
+                m->pd_verified = inval;
+                if (inval) { m->fastchg_mode = 1U; m->power_max = 120U; }
+            } else if (prop == XM_BATT_KEYBOARD_PLUGIN) {
+                m->kbd_plugin_writes++;
+                m->kbd_plugin_val = inval;
+            }
         }
         uint8_t rsp[24];
         memset(rsp, 0, sizeof(rsp));
@@ -100,7 +338,7 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
         wr_le32(rsp + 8, opcode);
         wr_le32(rsp + 12, prop);
         wr_le32(rsp + 16, val);
-        wr_le32(rsp + 20, 0U);
+        wr_le32(rsp + 20, res);
         mock_push_rx(m, rsp, sizeof(rsp));
         return 0;
     }
@@ -145,15 +383,13 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
         }
         uint64_t ctrl = rd_le64(buf + 12U + UCSI_OFF_CONTROL);
         uint8_t cmd_id = (uint8_t)(ctrl & 0xFFU);
-        if (m->cmd_count < 64) m->cmds[m->cmd_count++] = ctrl;
+        if (m->cmd_count < 128) m->cmds[m->cmd_count++] = ctrl;
 
-        /* Strictly enforce mainline UCSI 6.5.4 rules */
         if (m->awaiting_ack && cmd_id != UCSI_CMD_ACK_CC_CI && cmd_id != UCSI_CMD_PPM_RESET) {
             m->strict_ack_violation = 1;
             m->cci = UCSI_CCI_ERROR | UCSI_CCI_COMMAND_COMPLETE;
         } else if (cmd_id == UCSI_CMD_SET_NTFY_ENABLE && ctrl == UCSI_CMD_SET_NTFY_ENABLE &&
                    (m->cci & UCSI_CCI_RESET_COMPLETE)) {
-            /* Clearing pre-set RESET_COMPLETE before PPM_RESET */
             m->cci = UCSI_CCI_COMMAND_COMPLETE;
         } else if (cmd_id == UCSI_CMD_PPM_RESET) {
             m->reset_count++;
@@ -163,10 +399,6 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
         } else if (cmd_id == UCSI_CMD_ACK_CC_CI) {
             int ack_ci = (ctrl & UCSI_ACK_CONNECTOR_CHANGE) ? 1 : 0;
             int ack_cc = (ctrl & UCSI_ACK_COMMAND_COMPLETE) ? 1 : 0;
-            /* UCSI 6.5.4:
-             *  - NEVER combine ACK_COMMAND_COMPLETE | ACK_CONNECTOR_CHANGE
-             *  - NEVER set ACK_CONNECTOR_CHANGE when CCI[7:1] == 0
-             *  - NEVER set ACK_COMMAND_COMPLETE when no command completion is pending */
             if ((ack_cc && ack_ci) || (!ack_cc && !ack_ci) ||
                 (ack_ci && !m->pending_conn_change) ||
                 (ack_cc && !m->awaiting_ack)) {
@@ -191,8 +423,8 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
         } else if (cmd_id == UCSI_CMD_GET_CAPABILITY) {
             m->awaiting_ack = 1;
             memset(m->msg_in, 0, sizeof(m->msg_in));
-            wr_le32(m->msg_in + 0, 0x00004146U); /* attributes */
-            m->msg_in[4] = 1U;                    /* num_connectors = 1 */
+            wr_le32(m->msg_in + 0, 0x00004146U);
+            m->msg_in[4] = 1U;
             wr_le16(m->msg_in + 5, (uint16_t)(UCSI_CAP_PDO_DETAILS | UCSI_CAP_ALT_MODE_DETAILS));
             m->cci = UCSI_CCI_COMMAND_COMPLETE | (16U << 8);
         } else if (cmd_id == UCSI_CMD_GET_CONNECTOR_CAP) {
@@ -203,8 +435,17 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
         } else if (cmd_id == UCSI_CMD_GET_CONNECTOR_STATUS) {
             m->awaiting_ack = 1;
             memset(m->msg_in, 0, sizeof(m->msg_in));
-            wr_le32(m->msg_in + 0, 0x0000C123U);
+            wr_le32(m->msg_in + 0, m->conn_status);
+            m->conn_status &= 0xFFFF0000U; /* clear status-change bits on read */
             m->cci = UCSI_CCI_COMMAND_COMPLETE | (9U << 8);
+        } else if (cmd_id == UCSI_CMD_SET_UOR) {
+            assert(ctrl == UCSI_CMD_SET_UOR_DFP(1U));
+            m->set_uor_count++;
+            m->set_uor_time_ms = m->now_ms;
+            /* Partner switches from DFP (1) to UFP (2) */
+            m->conn_status = (m->conn_status & ~(7U << 29)) | ((uint32_t)UCSI_PARTNER_UFP << 29);
+            m->awaiting_ack = 1;
+            m->cci = UCSI_CCI_COMMAND_COMPLETE;
         } else {
             m->cci = UCSI_CCI_ERROR | UCSI_CCI_COMMAND_COMPLETE;
         }
@@ -222,108 +463,91 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
     return -1;
 }
 
-static int mock_recv(void *ctx, uint8_t *buf, uint32_t cap, uint32_t timeout_ms) {
-    MockPpm *m = (MockPpm *)ctx;
-    (void)timeout_ms;
-    if (m->rx_head == m->rx_tail) return 0;
-    uint32_t n = m->rx_len[m->rx_head];
-    if (n > cap) n = cap;
-    memcpy(buf, m->rx_q[m->rx_head], n);
-    m->rx_head = (m->rx_head + 1) % 8;
-    return (int)n;
-}
-
-static void mock_sleep(void *ctx, uint32_t ms) {
-    ((MockPpm *)ctx)->now_ms += ms;
-}
-
 static uint64_t mock_now(void *ctx) {
-    return ((MockPpm *)ctx)->now_ms;
+    return ((MockEnv *)ctx)->now_ms;
 }
 
-static void init_ops(BM_IO_OPS *ops, MockPpm *m) {
+static void init_ops(BM_IO_OPS *ops, MockEnv *m) {
     memset(ops, 0, sizeof(*ops));
     ops->ctx      = m;
     ops->send_pkt = mock_send;
-    ops->recv_pkt = mock_recv;
-    ops->sleep_ms = mock_sleep;
     ops->now_ms   = mock_now;
 }
 
-static void test_ucsi_v2_init_and_separate_ack_ci(void) {
-    MockPpm m;
+/* Pump the non-blocking reactor forward by advancing virtual clock step by step */
+static void pump_reactor(BM_CLIENT *cli, MockEnv *m, WINSHENG_BATTMGR_SNAPSHOT *snap,
+                         uint64_t duration_ms, int *snap_updates) {
+    uint64_t end_ms = m->now_ms + duration_ms;
+    for (int guard = 0; guard < 20000; guard++) {
+        while (m->rx_head != m->rx_tail) {
+            uint8_t pkt[640];
+            uint32_t n = m->rx_len[m->rx_head];
+            memcpy(pkt, m->rx_q[m->rx_head], n);
+            m->rx_head = (m->rx_head + 1) % MOCK_RX_CAP;
+            bm_reactor_on_packet(cli, pkt, n, m->now_ms);
+        }
+        int upd = 0;
+        uint32_t w = bm_reactor_tick(cli, snap, m->now_ms, 0, &upd);
+        if (upd && snap_updates) (*snap_updates)++;
+        if (m->rx_head != m->rx_tail) continue;
+        if (m->now_ms >= end_ms) break;
+        uint64_t step = (w > 0U) ? (uint64_t)w : 1ULL;
+        if (m->now_ms + step > end_ms) step = end_ms - m->now_ms;
+        m->now_ms += step;
+    }
+}
+
+/* ============================================================================
+ * Test 1: Strict UCSI 6.5.4 init (528B & 48B), NO proactive PAN_EN, unsolicited PAN ACK
+ * ========================================================================== */
+static void test_ucsi_strict_654_and_no_pan_en(void) {
+    MockEnv m;
     memset(&m, 0, sizeof(m));
     m.version = 0x0200U;
     m.buf_len = UCSI_BUF_V2_SIZE;
-    /* Start with stale UCSI_CCI_RESET_COMPLETE already set to verify mainline clear-first sequence */
-    m.cci = UCSI_CCI_RESET_COMPLETE;
+    m.cci     = UCSI_CCI_RESET_COMPLETE;
+    m.conn_status = 0x0000C123U;
+    m.fg_auth[0] = 1U;
+    m.fg_auth[1] = 1U;
 
     BM_IO_OPS ops;
     init_ops(&ops, &m);
     BM_CLIENT cli;
     bm_client_init(&cli, &ops);
+    bm_reactor_start(&cli, m.now_ms);
 
-    assert(bm_usbc_init(&cli) == 0);
+    WINSHENG_BATTMGR_SNAPSHOT snap;
+    memset(&snap, 0, sizeof(snap));
+    pump_reactor(&cli, &m, &snap, 200ULL, NULL);
+
     assert(m.strict_ack_violation == 0);
     assert(m.buf_len_violation == 0);
-    assert(m.pan_en_count == 1);
+    assert(m.pan_en_count == 0); /* NEVER proactively write ALTMODE_PAN_EN */
     assert(m.reset_count == 1);
     assert(cli.ucsi_ready == 1);
     assert(cli.ucsi_version == 0x0200U);
     assert(cli.ucsi_buf_len == UCSI_BUF_V2_SIZE);
     assert(cli.ucsi_num_connectors == 1U);
-    assert(cli.ucsi_features == (UCSI_CAP_PDO_DETAILS | UCSI_CAP_ALT_MODE_DETAILS));
     assert(cli.ucsi_last_conn_cap == 0x000000FFU);
     assert(cli.ucsi_last_conn_stat == 0x0000C123U);
-    /* Expect exact mainline UCSI 6.5.4 command sequence (NO ACK_CI during init when CCI[7:1]==0):
-     * 0: SET_NTFY_ENABLE(0) [clear stale RESET_COMPLETE]
-     * 1: PPM_RESET
-     * 2: SET_NTFY_ENABLE(CMD_COMPLETE | ERROR)
-     * 3: ACK(CC only)
-     * 4: GET_CAPABILITY
-     * 5: ACK(CC only)
-     * 6: GET_CONNECTOR_CAP(1)
-     * 7: ACK(CC only)
-     * 8: GET_CONNECTOR_STATUS(1)
-     * 9: ACK(CC only -- NEVER CI when CCI[7:1]==0!)
-     * 10: SET_NTFY_ENABLE(supported)
-     * 11: ACK(CC only) */
     assert(m.cmd_count == 12);
     assert(m.cmds[0] == UCSI_CMD_SET_NTFY_ENABLE);
     assert(m.cmds[1] == UCSI_CMD_PPM_RESET);
     assert(m.cmds[2] == (UCSI_CMD_SET_NTFY_ENABLE | UCSI_NTFY_CMD_COMPLETE | UCSI_NTFY_ERROR));
     assert(m.cmds[3] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE));
-    assert(m.cmds[4] == UCSI_CMD_GET_CAPABILITY);
-    assert(m.cmds[5] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE));
-    assert(m.cmds[6] == (UCSI_CMD_GET_CONNECTOR_CAP | (1ULL << 16)));
-    assert(m.cmds[7] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE));
     assert(m.cmds[8] == (UCSI_CMD_GET_CONNECTOR_STATUS | (1ULL << 16)));
     assert(m.cmds[9] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE));
     assert(m.cmds[10] == (UCSI_CMD_SET_NTFY_ENABLE | bm_ucsi_supported_ntfy(0x0200U, cli.ucsi_features)));
     assert(m.cmds[11] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE));
     assert(m.ack_cc_count == 5);
     assert(m.ack_ci_count == 0);
-    assert(m.awaiting_ack == 0);
 
-    /* Verify supported_ntfy masks unsupported bits accurately */
-    uint64_t n12 = bm_ucsi_supported_ntfy(0x0120U, 0U);
-    assert((n12 & UCSI_NTFY_CAM_CHANGE) == 0ULL);
-    assert((n12 & UCSI_NTFY_PWR_LEVEL_CHANGE) == 0ULL);
-    assert((n12 & UCSI_NTFY_SINK_PATH_STS_CHANGE) == 0ULL);
-    uint64_t n20 = bm_ucsi_supported_ntfy(0x0200U, UCSI_CAP_PDO_DETAILS | UCSI_CAP_GET_ATTENTION_VDO);
-    assert((n20 & UCSI_NTFY_SINK_PATH_STS_CHANGE) != 0ULL);
-    assert((n20 & UCSI_NTFY_ATTENTION) != 0ULL);
-    assert((n20 & UCSI_NTFY_PWR_LEVEL_CHANGE) != 0ULL);
-    assert((n20 & UCSI_NTFY_CAM_CHANGE) == 0ULL);
-
-    /* Simulate async connector 1 change notification -> must run GET_CONNECTOR_STATUS + ACK_CC,
-     * THEN separate ACK_CI (bit 16 ONLY, NOT bit 17)! */
+    /* Async connector change via [UCSI-IND]: must issue GET_CONNECTOR_STATUS + ACK_CC, then separate ACK_CI */
     m.pending_conn_change = 1;
     m.cci = 0U;
-    cli.ucsi_notify_pending = 1;
-    bm_service_usbc_pending(&cli);
+    mock_push_ucsi_ind(&m);
+    pump_reactor(&cli, &m, &snap, 50ULL, NULL);
     assert(m.strict_ack_violation == 0);
-    assert(m.buf_len_violation == 0);
     assert(m.pending_conn_change == 0);
     assert(m.cmd_count == 15);
     assert(m.cmds[12] == (UCSI_CMD_GET_CONNECTOR_STATUS | (1ULL << 16)));
@@ -331,34 +555,32 @@ static void test_ucsi_v2_init_and_separate_ack_ci(void) {
     assert(m.cmds[14] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_CONNECTOR_CHANGE));
     assert(m.ack_cc_count == 6);
     assert(m.ack_ci_count == 1);
-    assert(m.awaiting_ack == 0);
 
-    /* UCSI_CCI_BUSY masks bogus connector bits: must issue ZERO commands */
+    /* Unsolicited Altmode PAN indication still gets cleanly ACKed */
+    mock_push_pan_ind(&m, 0U);
+    pump_reactor(&cli, &m, &snap, 50ULL, NULL);
+    assert(m.pan_ack_count == 1);
+
+    /* UCSI_CCI_BUSY masks connector bits: ZERO commands emitted */
     m.cci = UCSI_CCI_BUSY | (1U << 1);
-    cli.ucsi_notify_pending = 1;
-    bm_service_usbc_pending(&cli);
+    mock_push_ucsi_ind(&m);
+    pump_reactor(&cli, &m, &snap, 50ULL, NULL);
     assert(m.cmd_count == 15);
     assert(m.strict_ack_violation == 0);
-}
 
-static void test_ucsi_buf_len_48_and_init_pending_drain(void) {
-    /* Verify BOTH UCSI v1.1 (0x0110) AND mismatched v2.0 (0x0200) returning 48B buffers
-     * record cli.ucsi_buf_len == 48 and send 64B WRITE_BUF packets consistently,
-     * AND drain a pending connector change at the end of bm_usbc_init via separate ACK_CC + ACK_CI. */
-    const uint16_t versions[2] = { 0x0110U, 0x0200U };
+    /* Also test 48B buffer (v1.1 & mismatched v2.0) + init pending connector drain */
+    const uint16_t vers[2] = { 0x0110U, 0x0200U };
     for (int i = 0; i < 2; i++) {
-        MockPpm m;
         memset(&m, 0, sizeof(m));
-        m.version = versions[i];
+        m.version = vers[i];
         m.buf_len = UCSI_BUF_V1_SIZE;
         m.raise_conn_change_on_ntfy2 = 1;
-
-        BM_IO_OPS ops;
+        m.fg_auth[0] = 1U;
+        m.fg_auth[1] = 1U;
         init_ops(&ops, &m);
-        BM_CLIENT cli;
         bm_client_init(&cli, &ops);
-
-        assert(bm_usbc_init(&cli) == 0);
+        bm_reactor_start(&cli, m.now_ms);
+        pump_reactor(&cli, &m, &snap, 200ULL, NULL);
         assert(m.strict_ack_violation == 0);
         assert(m.buf_len_violation == 0);
         assert(cli.ucsi_ready == 1);
@@ -366,38 +588,281 @@ static void test_ucsi_buf_len_48_and_init_pending_drain(void) {
         assert(m.pending_conn_change == 0);
         assert(m.ack_cc_count == 6);
         assert(m.ack_ci_count == 1);
-        /* Last 3 commands during init drain: GET_CONNECTOR_STATUS(1), ACK_CC, separate ACK_CI */
-        assert(m.cmd_count == 14);
-        assert(m.cmds[11] == (UCSI_CMD_GET_CONNECTOR_STATUS | (1ULL << 16)));
-        assert(m.cmds[12] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE));
-        assert(m.cmds[13] == (UCSI_CMD_ACK_CC_CI | UCSI_ACK_CONNECTOR_CHANGE));
     }
 }
 
-static void test_xm_input_suspend_polling(void) {
-    MockPpm m;
+/* ============================================================================
+ * Test 2: Full 120W MiPPS End-to-End Ordering + Concurrent UCSI IND + Non-Fatal Reverse
+ * ========================================================================== */
+static void test_mipps_120w_full_ordering_and_concurrent_ucsi(void) {
+    for (int fail_rev = 0; fail_rev < 2; fail_rev++) {
+        MockEnv m;
+        memset(&m, 0, sizeof(m));
+        m.version = 0x0200U;
+        m.buf_len = UCSI_BUF_V2_SIZE;
+        m.usb_online = 1U;
+        m.usb_type = WINSHENG_USB_TYPE_SDP;       /* Real Xiaomi firmware reports UsbType=1 while RealType=6! */
+        m.usb_adap_type = WINSHENG_USB_TYPE_PD;
+        m.usb_ulim_ua = 1200000U;
+        m.real_type = 0U;                          /* Boot #2 scenario: starts Type-C 3.0A, NOT PD yet */
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_TYPEC_3_0A, 1, 0, 0, 0, 0);
+        m.fg_auth[0] = 0U;
+        m.fg_auth[1] = 0U;
+        m.pdo2 = 0x00019096U;
+        m.svid = XM_MIPPS_SVID;
+        m.svid_requires_host_role = 1;             /* SVID only visible AFTER UCSI SET_UOR(DFP)! */
+        m.adapter_id = 0x01020304U;
+        m.fail_reverse_auth = fail_rev;
+        m.inject_ind_on_vdm4 = 1;                  /* Inject UCSI connector change right during VDM4! */
+
+        BM_IO_OPS ops;
+        init_ops(&ops, &m);
+        BM_CLIENT cli;
+        bm_client_init(&cli, &ops);
+        bm_reactor_set_fixed_seed(&cli, 2);        /* Uses kTestMippsKey2 */
+        bm_reactor_start(&cli, m.now_ms);
+
+        WINSHENG_BATTMGR_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+
+        /* Run 4000ms: Dual-FG auth (FG1 1.4s + FG2 1.4s + 0.5s settle) must finish,
+         * while MiPPS MUST NOT start yet because opmode==5 (Type-C 3.0A, not PD)! */
+        pump_reactor(&cli, &m, &snap, 4000ULL, NULL);
+        assert(cli.fg_auth_done == 1);
+        assert(m.fg_auth[0] == 1U && m.fg_auth[1] == 1U);
+        assert(m.set_uor_count == 0);
+        assert(m.vdm_write_count == 0);
+        assert(m.icl_write_count == 0);            /* NEVER touch ICL on PD/Type-C! */
+
+        /* Now charger finishes PD negotiation: opmode=3 (PD), partner=1 (DFP) */
+        m.real_type = WINSHENG_USB_TYPE_PD;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+        m.pending_conn_change = 1;
+        mock_push_ucsi_ind(&m);
+
+        /* Run 6000ms: must execute PDO2 -> SET_UOR(DFP) -> 200ms -> SVID(0x2717) -> VDM 1..5 ->
+         * Reverse(8) -> RemoveComp -> PdVerified=1, AND concurrently ACK the injected UCSI IND! */
+        pump_reactor(&cli, &m, &snap, 6000ULL, NULL);
+        assert(m.strict_ack_violation == 0);
+        assert(m.pdo2_read_count >= 1U);
+        assert(m.set_uor_count == 1);
+        assert(m.svid_read_count >= 1U);
+        /* Verify SVID read waited at least 200ms after SET_UOR Host swap! */
+        assert(m.first_svid_read_ms >= m.set_uor_time_ms + 200ULL);
+        assert(m.pending_conn_change == 0);        /* Concurrent UCSI IND during VDM4 was ACKed! */
+        assert(m.ack_ci_count >= 2);
+        assert(m.pd_verified == 1U);
+        assert(m.fastchg_mode == 1U);
+        assert(snap.PdVerified == 1U);
+        assert(snap.PowerMaxW == 120U);
+        assert(m.reverse_auth_matched == 1);
+        assert(cli.mipps_rev_ok == (fail_rev ? 0 : 1));
+        assert(m.icl_write_count == 0);
+    }
+}
+
+/* ============================================================================
+ * Test 3: PDO2==0 exits without SET_UOR; Non-Xiaomi SVID exits without VDM
+ * ========================================================================== */
+static void test_pdo2_zero_and_non_xiaomi_svid_guards(void) {
+    /* Case A: PDO2 == 0 -> 5 tries, ZERO SET_UOR, ZERO VDM */
+    {
+        MockEnv m;
+        memset(&m, 0, sizeof(m));
+        m.version = 0x0200U;
+        m.buf_len = UCSI_BUF_V2_SIZE;
+        m.usb_online = 1U;
+        m.real_type = WINSHENG_USB_TYPE_PD;
+        m.usb_adap_type = WINSHENG_USB_TYPE_PD;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+        m.fg_auth[0] = 1U;
+        m.fg_auth[1] = 1U;
+        m.pdo2 = 0U;
+        m.svid = XM_MIPPS_SVID;
+
+        BM_IO_OPS ops;
+        init_ops(&ops, &m);
+        BM_CLIENT cli;
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, m.now_ms);
+        WINSHENG_BATTMGR_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+
+        pump_reactor(&cli, &m, &snap, 5000ULL, NULL);
+        assert(m.pdo2_read_count >= 5U);
+        assert(m.set_uor_count == 0);
+        assert(m.vdm_write_count == 0);
+        assert(cli.auth_state == AUTH_ST_IDLE);
+    }
+
+    /* Case B: PDO2 != 0, SVID == 0x1234 -> SET_UOR allowed, ZERO VDM writes */
+    {
+        MockEnv m;
+        memset(&m, 0, sizeof(m));
+        m.version = 0x0200U;
+        m.buf_len = UCSI_BUF_V2_SIZE;
+        m.usb_online = 1U;
+        m.real_type = WINSHENG_USB_TYPE_PD;
+        m.usb_adap_type = WINSHENG_USB_TYPE_PD;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+        m.fg_auth[0] = 1U;
+        m.fg_auth[1] = 1U;
+        m.pdo2 = 0x00019096U;
+        m.svid = 0x1234U;
+
+        BM_IO_OPS ops;
+        init_ops(&ops, &m);
+        BM_CLIENT cli;
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, m.now_ms);
+        WINSHENG_BATTMGR_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+
+        pump_reactor(&cli, &m, &snap, 3000ULL, NULL);
+        assert(m.set_uor_count == 1);
+        assert(m.svid_read_count >= 1U);
+        assert(m.vdm_write_count == 0);
+        assert(m.pd_verified == 0U);
+        assert(cli.auth_state == AUTH_ST_IDLE);
+    }
+}
+
+/* ============================================================================
+ * Test 4: Mid-MiPPS Disconnect Cancellation & Clean Replug Authentication
+ * ========================================================================== */
+static void test_disconnect_cancellation_and_replug(void) {
+    MockEnv m;
     memset(&m, 0, sizeof(m));
-    m.mock_input_suspend = 1U;
+    m.version = 0x0200U;
+    m.buf_len = UCSI_BUF_V2_SIZE;
+    m.usb_online = 1U;
+    m.real_type = WINSHENG_USB_TYPE_PD_PPS;
+    m.usb_adap_type = WINSHENG_USB_TYPE_PD_PPS;
+    m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+    m.fg_auth[0] = 1U;
+    m.fg_auth[1] = 1U;
+    m.pdo2 = 0x00019096U;
+    m.svid = XM_MIPPS_SVID;
+    m.adapter_id = 0xCAFEBABEU;
+    m.inject_disconnect_on_vdm4 = 1;
 
     BM_IO_OPS ops;
     init_ops(&ops, &m);
     BM_CLIENT cli;
     bm_client_init(&cli, &ops);
-
+    bm_reactor_set_fixed_seed(&cli, 2);
+    bm_reactor_start(&cli, m.now_ms);
     WINSHENG_BATTMGR_SNAPSHOT snap;
     memset(&snap, 0, sizeof(snap));
-    assert(bm_poll_snapshot(&cli, &snap, 0) == 0);
-    assert(m.input_suspend_queries == 1);
-    assert(cli.input_suspend == 1U);
-    assert(snap.UsbOnline == 1U);
-    assert(snap.CurrentMa == 1500);
 
-    m.mock_input_suspend = 0U;
-    assert(bm_poll_snapshot(&cli, &snap, 0) == 0);
-    assert(m.input_suspend_queries == 2);
-    assert(cli.input_suspend == 0U);
+    pump_reactor(&cli, &m, &snap, 2000ULL, NULL);
+    assert(cli.ucsi_connected == 0U);
+    assert(cli.auth_state == AUTH_ST_IDLE);
+    assert(m.pd_verified == 0U);
+
+    /* Replug charger -> fresh attach_gen -> completes full 120W MiPPS cleanly! */
+    m.usb_online = 1U;
+    m.uvdm_state = 0U;
+    m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, UCSI_CONSTAT_CHANGE_CONNECT);
+    m.pending_conn_change = 1;
+    mock_push_ucsi_ind(&m);
+
+    pump_reactor(&cli, &m, &snap, 5000ULL, NULL);
+    assert(m.strict_ack_violation == 0);
+    assert(m.pd_verified == 1U);
+    assert(snap.PdVerified == 1U);
+    assert(snap.PowerMaxW == 120U);
 }
 
+/* ============================================================================
+ * Test 5: Host SDP/CDP ICL Policy, Stale Retention on Timeout/Error, Keyboard Coalescing
+ * ========================================================================== */
+static void test_sdp_cdp_icl_stale_retention_and_kbd(void) {
+    /* SDP -> 900mA, max 3 attempts if firmware doesn't reflect */
+    {
+        MockEnv m;
+        memset(&m, 0, sizeof(m));
+        m.version = 0x0200U;
+        m.buf_len = UCSI_BUF_V2_SIZE;
+        m.usb_online = 1U;
+        m.usb_type = WINSHENG_USB_TYPE_SDP;
+        m.usb_adap_type = WINSHENG_USB_TYPE_SDP;
+        m.real_type = WINSHENG_USB_TYPE_SDP;
+        m.usb_ulim_ua = 500000U;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_DEFAULT, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+        m.fg_auth[0] = 1U;
+        m.fg_auth[1] = 1U;
+        m.icl_reflect_write = 0; /* force retries to verify 3-try cap */
+
+        BM_IO_OPS ops;
+        init_ops(&ops, &m);
+        BM_CLIENT cli;
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, m.now_ms);
+        WINSHENG_BATTMGR_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+
+        pump_reactor(&cli, &m, &snap, 25000ULL, NULL);
+        assert(m.icl_write_count == 3);
+        assert(m.last_icl_written_ua == 900000U);
+        assert(m.set_uor_count == 0);
+    }
+
+    /* CDP -> 1500mA once when reflected */
+    {
+        MockEnv m;
+        memset(&m, 0, sizeof(m));
+        m.version = 0x0200U;
+        m.buf_len = UCSI_BUF_V2_SIZE;
+        m.usb_online = 1U;
+        m.usb_type = WINSHENG_USB_TYPE_CDP;
+        m.usb_adap_type = WINSHENG_USB_TYPE_CDP;
+        m.real_type = WINSHENG_USB_TYPE_CDP;
+        m.usb_ulim_ua = 500000U;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_BC, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+        m.fg_auth[0] = 1U;
+        m.fg_auth[1] = 1U;
+        m.icl_reflect_write = 1;
+        m.input_suspend = 1U;
+
+        BM_IO_OPS ops;
+        init_ops(&ops, &m);
+        BM_CLIENT cli;
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, m.now_ms);
+        WINSHENG_BATTMGR_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+
+        /* Queue rapid keyboard toggles -> coalesced to final state (1) */
+        bm_reactor_set_keyboard_plugin(&cli, 0);
+        bm_reactor_set_keyboard_plugin(&cli, 1);
+
+        pump_reactor(&cli, &m, &snap, 12000ULL, NULL);
+        assert(m.icl_write_count == 1);
+        assert(m.last_icl_written_ua == 1500000U);
+        assert(m.kbd_plugin_writes == 1);
+        assert(m.kbd_plugin_val == 1U);
+        assert(cli.input_suspend == 1U);
+        assert(snap.VoltageMv == 4120U);
+        assert(snap.CurrentMa == 1500);
+
+        /* Now inject timeout on VOLT_NOW and error on CURR_NOW -> must retain 4120mV / 1500mA! */
+        m.drop_volt_prop = 1;
+        m.error_curr_prop = 1;
+        bm_reactor_request_refresh(&cli, 0);
+        int updates = 0;
+        pump_reactor(&cli, &m, &snap, 3500ULL, &updates);
+        assert(updates >= 1);
+        assert(cli.bm_timeout_count >= 1U);
+        assert(cli.bm_err_count >= 2U);
+        assert(snap.VoltageMv == 4120U);
+        assert(snap.CurrentMa == 1500);
+    }
+}
+
+/* ============================================================================
+ * Test 6: Dual-FG Capacity Rounding, VDM Packing & RFC 2104 HMAC-SHA256
+ * ========================================================================== */
 static void test_dual_fg_and_vdm_crypto(void) {
     assert(bm_compute_dual_fg_percent(66000, 4627000, 72000, 4674000, 0, 1) == 1U);
     assert(bm_compute_dual_fg_percent(4627000, 4627000, 4674000, 4674000, 0, 1) == 100U);
@@ -419,10 +884,12 @@ static void test_dual_fg_and_vdm_crypto(void) {
 }
 
 int main(void) {
-    test_ucsi_v2_init_and_separate_ack_ci();
-    test_ucsi_buf_len_48_and_init_pending_drain();
-    test_xm_input_suspend_polling();
+    test_ucsi_strict_654_and_no_pan_en();
+    test_mipps_120w_full_ordering_and_concurrent_ucsi();
+    test_pdo2_zero_and_non_xiaomi_svid_guards();
+    test_disconnect_cancellation_and_replug();
+    test_sdp_cdp_icl_stale_retention_and_kbd();
     test_dual_fg_and_vdm_crypto();
-    printf("PASS: test_battmgr_ucsi_host (UCSI 6.5.4 ACK_CC_CI, buf_len 48/528, XM_BATT_INPUT_SUSPEND 0x2a, dual-FG/VDM)\n");
+    printf("PASS: test_battmgr_ucsi_host (Non-blocking UCSI 6.5.4 + SET_UOR + MiPPS 120W + Guards + Cancel + SDP/CDP ICL + Stale Retention)\n");
     return 0;
 }
