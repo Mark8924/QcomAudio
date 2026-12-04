@@ -187,11 +187,12 @@ extern "C" {
 #define XM_BATT_BQ2597X_BUS_CURRENT     0x1dU
 #define XM_BATT_BQ2597X_SLAVE_BUS_CURR  0x1eU
 #define XM_BATT_BQ2597X_BUS_VOLTAGE     0x20U
-#define XM_BATT_INPUT_SUSPEND           0x2aU
+#define XM_BATT_INPUT_SUSPEND           0x2aU /* STRICTLY READ-ONLY on SM8550: writing 1 cuts VBUS! */
 #define XM_BATT_FASTCHGMODE             0x2bU
 #define XM_BATT_QUICK_CHARGE_TYPE       0x31U
 #define XM_BATT_APDO_MAX                0x32U
 #define XM_BATT_POWER_MAX               0x33U
+#define XM_PROP_SMART_CHG               0x70U /* Xiaomi ADSP hardware-bypass charge limit (opt-in) */
 #define XM_BATT_FG1_RM                  0x8aU
 #define XM_BATT_FG1_FCC                 0x8bU
 #define XM_BATT_FG_FAST_CHARGE          0x8fU
@@ -199,6 +200,14 @@ extern "C" {
 #define XM_BATT_FG2_RM                  0xa6U
 #define XM_BATT_FG2_FCC                 0xa7U
 #define XM_BATT_KEYBOARD_PLUGIN         0xe4U
+
+/* Xiaomi SM8550 XM_PROP_SMART_CHG (0x70) mode masks (UniXNU-sheng#174 parity) */
+#define XM_SMART_CHG_NAV_ENABLE         0x03U
+#define XM_SMART_CHG_NAV_DISABLE        0x02U
+#define XM_SMART_CHG_GLOBAL_ENABLE      0x11U
+#define XM_SMART_CHG_GLOBAL_DISABLE     0x10U
+#define XM_SMART_CHG_MIN_PCT            60U
+#define XM_SMART_CHG_MAX_PCT            95U
 
 #define XM_MIPPS_SVID                   0x2717U
 
@@ -307,6 +316,7 @@ typedef enum _BM_REQ_OWNER_TASK {
     BM_TASK_NONE = 0,
     BM_TASK_ENABLE_NOTIF,
     BM_TASK_KEYBOARD_PLUGIN,
+    BM_TASK_SMART_CHG,
     BM_TASK_AUTH,
     BM_TASK_SDP_CDP_ICL,
     BM_TASK_REFRESH
@@ -398,6 +408,9 @@ typedef struct _BM_CLIENT {
     int       ucsi_data_host_error;
     uint64_t  ucsi_host_role_ready_ms;
     int       ucsi_cmd_had_error;
+    int       ucsi_connect_change_latched;
+    uint64_t  ucsi_start_delay_ms;
+    uint64_t  ucsi_start_at_ms;
 
     /* Unsolicited Altmode PAN ACK (owner 32780; never proactively enables PAN) */
     int       pan_ack_pending;
@@ -408,12 +421,42 @@ typedef struct _BM_CLIENT {
     /* Non-blocking Dual-FG + MiPPS 120W auth state machine */
     BM_AUTH_STATE auth_state;
     int       fg_auth_done;
+    uint64_t  fg_init_delay_ms;
+    uint64_t  fg_start_at_ms;
+    int       fg1_late_retry_done;
+    uint64_t  fg1_late_retry_at_ms;
     uint8_t   fg_slave;
     uint8_t   fg_verified[2];
     uint8_t   fg_failed[2];
     uint8_t   fg_attempt;
     int       fg_newly_verified;
     uint8_t   fg_challenge[32];
+
+    /* AC dropout debounce (UniXNU-sheng#174: 2 x 500ms confirmation on 1->0 without UCSI disconnect) */
+    int       ac_debounced_known;
+    int       ac_debounced_online;
+    uint8_t   ac_zero_streak;
+    uint64_t  ac_zero_first_ms;
+    uint64_t  ac_zero_last_ms;
+    uint64_t  ac_recheck_due_ms;
+
+    /* Opt-in SM8550 XM_PROP_SMART_CHG (0x70) bypass state machine (default 0 = disabled, zero writes) */
+    uint8_t   charge_limit_pct;
+    int8_t    smart_chg_wanted;          /* -1=none, 0=disable, 1=enable */
+    int8_t    smart_chg_in_flight;       /* -1=none, 0=disable, 1=enable */
+    uint32_t  smart_chg_in_flight_val;
+    uint8_t   smart_chg_mode;            /* 0=none, 1=NAV(0x03/0x02), 2=GLOBAL(0x11/0x10) */
+    uint8_t   smart_chg_applied_pct;
+    uint8_t   smart_chg_clear_stage;     /* 0=none, 1=mode-disable, 2=zero-clear */
+    uint8_t   smart_chg_tries;
+    uint8_t   smart_chg_verify_pending;  /* 0=none, 1=verify on cycle finish, 2=wait next fresh cycle */
+    uint8_t   smart_chg_active;          /* 1=confirmed active bypass */
+    uint8_t   smart_chg_faulted;
+    uint8_t   smart_chg_seen_in_cycle;
+    uint32_t  smart_chg_raw;
+    int       smart_chg_valid;
+    uint32_t  smart_chg_writes;
+    uint32_t  raw_power_max_w;           /* raw XM_BATT_POWER_MAX before non-PD sanity clamp */
 
     uint32_t  attach_gen;          /* unified attach generation (UCSI + USB online edge) */
     uint32_t  last_usb_online;
@@ -456,6 +499,10 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
 void bm_reactor_request_refresh(BM_CLIENT *cli, int include_slow);
 void bm_reactor_set_keyboard_plugin(BM_CLIENT *cli, int attached);
 void bm_reactor_set_fixed_seed(BM_CLIENT *cli, int fixed_seed_index);
+void bm_reactor_set_ucsi_delay(BM_CLIENT *cli, uint32_t delay_ms);
+void bm_reactor_set_fg_init_delay(BM_CLIENT *cli, uint32_t delay_ms);
+void bm_reactor_set_charge_limit(BM_CLIENT *cli, uint32_t limit_pct);
+uint32_t bm_compute_adapter_watts(const WINSHENG_BATTMGR_SNAPSHOT *snap, uint32_t raw_power_max_w);
 
 #ifdef __cplusplus
 }

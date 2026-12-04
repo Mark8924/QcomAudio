@@ -50,16 +50,22 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define SMEM_HOST_APPS          0U
 #define SMEM_HOST_ADSP          2U
 #define SMEM_PRIVATE_CANARY     0xA5A5U
+#define SMEM_SMP2P_ADSP_OUT     429U
 #define SMEM_SMP2P_ADSP_IN      443U
 #define SMEM_GLINK_DESC         478U
 #define SMEM_GLINK_FIFO_0       479U
 #define SMEM_GLINK_FIFO_1       480U
 #define SMP2P_MAGIC             0x504D5324U
+#define SMP2P_ITEM_BYTES        340U
+
+#define PA_TCSR_MUTEX3          0x01F43000ULL
+#define SZ_TCSR_MUTEX           0x00001000U
 
 #define PA_IPCC_BASE            0x00408000ULL
 #define SZ_IPCC                 0x00001000U
 #define IPCC_SEND_ID_OFF        0x00CU
 #define IPCC_CLIENT_LPASS       3U
+#define IPCC_SIGNAL_SMP2P       2U
 
 #define PA_QMP_BASE             0x0C300000ULL
 #define SZ_QMP                  0x00001000U
@@ -710,6 +716,9 @@ struct _QCOM_AUD_HW {
     uint32_t            MemHandle;
     ULONG               CaptureProbeMode;
     ULONG               InspectSpkProtFw;
+    ULONG               UcsiStartDelayMs;
+    ULONG               FgInitDelayMs;
+    ULONG               ChargeLimitPct;
 
     /* Attached WaveRT ring buffer */
     uint8_t            *RingVa;
@@ -862,6 +871,120 @@ static BOOLEAN ReadSmp2pEntry(const volatile uint8_t *smem, uint32_t item_id, co
         }
     }
     return FALSE;
+}
+
+static BOOLEAN SmemAllocUncachedItem(volatile uint8_t *smem, uint16_t tgt_h0, uint16_t tgt_h1,
+                                     uint16_t item_id, uint32_t reqSize,
+                                     uint32_t *outOff, uint32_t *outSz) {
+    if (!smem || reqSize == 0U) return FALSE;
+    if (SmemFindItem(smem, tgt_h0, tgt_h1, item_id, outOff, outSz)) return TRUE;
+
+    volatile uint8_t *mtx = MapIo(PA_TCSR_MUTEX3, SZ_TCSR_MUTEX);
+    if (!mtx) return FALSE;
+    BOOLEAN locked = FALSE;
+    for (uint32_t tries = 0; tries < 1000U; tries++) {
+        Wr32(mtx, 0U, 1U);
+        __dmb(_ARM64_BARRIER_SY);
+        if (Rd32(mtx, 0U) == 1U) {
+            locked = TRUE;
+            break;
+        }
+        KeStallExecutionProcessor(10U);
+    }
+    if (!locked) {
+        UnmapIo(&mtx, SZ_TCSR_MUTEX);
+        return FALSE;
+    }
+
+    BOOLEAN ok = FALSE;
+    if (SmemFindItem(smem, tgt_h0, tgt_h1, item_id, outOff, outSz)) {
+        ok = TRUE;
+    } else {
+        uint32_t pt_off = SZ_SMEM - SZ_SMEM_PTABLE_TAIL;
+        uint8_t magic[4]; CopyFromIo(magic, smem + pt_off, 4U);
+        if (magic[0] == '$' && magic[1] == 'T' && magic[2] == 'O' && magic[3] == 'C') {
+            uint32_t pt_num = Rd32(smem, pt_off + 8U);
+            uint32_t max_e  = (SZ_SMEM_PTABLE_TAIL - 32U) / 48U;
+            if (pt_num > max_e) pt_num = max_e;
+            for (uint32_t i = 0; i < pt_num; i++) {
+                uint32_t eo   = pt_off + 32U + i * 48U;
+                uint32_t poff = Rd32(smem, eo + 0U);
+                uint32_t psz  = Rd32(smem, eo + 4U);
+                uint16_t h0   = Rd16(smem, eo + 12U);
+                uint16_t h1   = Rd16(smem, eo + 14U);
+                if (poff == 0U || psz < 64U || poff + psz > SZ_SMEM) continue;
+                if (!((h0 == tgt_h0 && h1 == tgt_h1) || (h0 == tgt_h1 && h1 == tgt_h0))) continue;
+
+                uint8_t pm[4]; CopyFromIo(pm, smem + poff, 4U);
+                if (pm[0] != '$' || pm[1] != 'P' || pm[2] != 'R' || pm[3] != 'T') continue;
+
+                uint32_t free_unc = Rd32(smem, poff + 12U);
+                uint32_t free_cac = Rd32(smem, poff + 16U);
+                uint32_t aligned  = (reqSize + 7U) & ~7U;
+                uint16_t pad_d    = (uint16_t)(aligned - reqSize);
+                if (free_unc < 32U || free_cac > psz || free_unc > free_cac) break;
+                if ((free_cac - free_unc) < (16U + aligned)) break;
+
+                uint32_t hdrOff  = poff + free_unc;
+                uint32_t dataOff = hdrOff + 16U;
+                for (uint32_t b = 0; b < aligned; b += 4U) {
+                    Wr32(smem, dataOff + b, 0U);
+                }
+                Wr32(smem, hdrOff + 0U, (uint32_t)SMEM_PRIVATE_CANARY | ((uint32_t)item_id << 16));
+                Wr32(smem, hdrOff + 4U, aligned);
+                Wr32(smem, hdrOff + 8U, (uint32_t)pad_d);
+                Wr32(smem, hdrOff + 12U, 0U);
+                __dmb(_ARM64_BARRIER_SY);
+                Wr32(smem, poff + 12U, free_unc + 16U + aligned);
+                __dmb(_ARM64_BARRIER_SY);
+                *outOff = dataOff;
+                *outSz  = reqSize;
+                ok = TRUE;
+                break;
+            }
+        }
+    }
+
+    __dmb(_ARM64_BARRIER_SY);
+    Wr32(mtx, 0U, 0U);
+    __dmb(_ARM64_BARRIER_SY);
+    UnmapIo(&mtx, SZ_TCSR_MUTEX);
+    return ok;
+}
+
+static VOID EnsureSmp2pMasterKernel(volatile uint8_t *smem) {
+    if (!smem) return;
+    uint32_t off = 0, sz = 0;
+    BOOLEAN existed = SmemFindItem(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_SMP2P_ADSP_OUT, &off, &sz);
+    if (!existed) {
+        if (!SmemAllocUncachedItem(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP,
+                                   SMEM_SMP2P_ADSP_OUT, SMP2P_ITEM_BYTES, &off, &sz)) {
+            QcomAudLogFmt("[PIL] SMP2P item %u alloc failed\r\n", SMEM_SMP2P_ADSP_OUT);
+            return;
+        }
+    }
+    if (sz < 40U) return;
+    if (Rd32(smem, off) != SMP2P_MAGIC) {
+        for (uint32_t b = 0; b + 4U <= sz; b += 4U) {
+            Wr32(smem, off + b, 0U);
+        }
+        /* version=1, features=0, local_pid=APPS(0), remote_pid=ADSP(2), total=16, valid=1 */
+        Wr32(smem, off + 0U,  SMP2P_MAGIC);
+        Wr32(smem, off + 4U,  1U);
+        Wr32(smem, off + 8U,  (uint32_t)SMEM_HOST_APPS | ((uint32_t)SMEM_HOST_ADSP << 16));
+        Wr32(smem, off + 12U, 16U | (0U << 16));
+        Wr32(smem, off + 16U, 0U);
+        static const uint8_t kName[16] = "master-kernel";
+        for (uint32_t i = 0; i < 16U; i++) {
+            smem[off + 20U + i] = kName[i];
+        }
+        Wr32(smem, off + 36U, 0U);
+        __dmb(_ARM64_BARRIER_SY);
+        Wr32(smem, off + 12U, 16U | (1U << 16));
+        __dmb(_ARM64_BARRIER_SY);
+    }
+    QcomAudLogFmt("[PIL] SMP2P item %u master-kernel ready (existed=%d off=0x%x sz=%u)\r\n",
+                  SMEM_SMP2P_ADSP_OUT, existed ? 1 : 0, off, sz);
 }
 
 typedef struct _CMD_DB_ARC {
@@ -1246,6 +1369,9 @@ static BOOLEAN BootAdspFresh(VOID) {
             SleepMs(50U);
             QcomAudLogFmt("[PIL] Clean reset of prior ADSP session\r\n");
         }
+        /* Allocate SMP2P APPS->ADSP item 429 ("master-kernel") BEFORE PAS_AUTH_AND_RESET,
+         * matching Linux qcom_smp2p_probe() and UniXNU AdspProbe.cpp. */
+        EnsureSmp2pMasterKernel(smemPre);
         UnmapIo(&smemPre, SZ_SMEM);
     }
 
@@ -3618,7 +3744,7 @@ static uint32_t DumpAdspChargerUlogOp(QCOM_AUD_HW *Hw, const char *tag, uint32_t
     if (!copy) return 0U;
     uint32_t rlen = UlogTransact(Hw, req, (uint32_t)sizeof(req), copy, ULOG_RX_PKT_MAX);
 
-    uint32_t capturedBytes = 0U;
+    uint32_t capturedLines = 0U;
     if (rlen <= 12U) {
         QcomAudLogFmt("[ADSP-ULOG] (%s op=0x%x) timeout/short rlen=%u\r\n", tag, op, rlen);
     } else {
@@ -3626,13 +3752,17 @@ static uint32_t DumpAdspChargerUlogOp(QCOM_AUD_HW *Hw, const char *tag, uint32_t
         copy[rlen] = 0U;
         char *text = (char *)(copy + 12U);
         uint32_t tlen = rlen - 12U;
-        capturedBytes = tlen;
+        uint32_t nonNul = 0U;
+        for (uint32_t k = 0; k < tlen; k++) {
+            if (text[k] != 0) nonNul++;
+        }
         uint32_t linesLogged = 0U;
-        QcomAudLogFmt("[ADSP-ULOG] === %s (op=0x%x bytes=%u) ===\r\n", tag, rop, tlen);
+        QcomAudLogFmt("[ADSP-ULOG] === %s (op=0x%x bytes=%u nonnul=%u) ===\r\n", tag, rop, tlen, nonNul);
         uint32_t pos = 0U;
-        while (pos < tlen && text[pos] != 0 && linesLogged < maxLines) {
-            while (pos < tlen && (text[pos] == '\r' || text[pos] == '\n')) pos++;
-            if (pos >= tlen || text[pos] == 0) break;
+        while (pos < tlen && linesLogged < maxLines) {
+            /* Skip leading/embedded NUL padding as well as CR/LF so sparse ULOG buffers still print */
+            while (pos < tlen && (text[pos] == 0 || text[pos] == '\r' || text[pos] == '\n')) pos++;
+            if (pos >= tlen) break;
             uint32_t start = pos;
             while (pos < tlen && text[pos] != 0 && text[pos] != '\r' && text[pos] != '\n') pos++;
             uint32_t ll = pos - start;
@@ -3645,17 +3775,26 @@ static uint32_t DumpAdspChargerUlogOp(QCOM_AUD_HW *Hw, const char *tag, uint32_t
                 linesLogged++;
             }
         }
+        capturedLines = linesLogged;
+        if (linesLogged == 0U && nonNul == 0U) {
+            QcomAudLogFmt("[ADSP-ULOG] (%s op=0x%x) buffer empty (all NUL)\r\n", tag, rop);
+        }
     }
     ExFreePoolWithTag(copy, QCOM_AUDIO_TAG);
     QcomAudLogFlush();
-    return capturedBytes;
+    return capturedLines;
 }
 
-/* Returns number of ULOG payload bytes captured (> 0 only when rlen > 12U). */
+/* Drains INIT buffer plus up to 3 runtime ULOG chunks (8KB each) so boot-time
+ * Type-C / UCSI detach lines are never truncated behind a full single 8KB read. */
 static uint32_t DumpAdspChargerUlog(QCOM_AUD_HW *Hw, const char *tag) {
-    uint32_t nInit = DumpAdspChargerUlogOp(Hw, tag, PMIC_ULOG_GET_INIT_REQ, 200U);
-    uint32_t nRun  = DumpAdspChargerUlogOp(Hw, tag, PMIC_ULOG_GET_REQ, 140U);
-    return nInit + nRun;
+    uint32_t total = DumpAdspChargerUlogOp(Hw, tag, PMIC_ULOG_GET_INIT_REQ, 200U);
+    for (uint32_t chunk = 0U; chunk < 3U; chunk++) {
+        uint32_t n = DumpAdspChargerUlogOp(Hw, tag, PMIC_ULOG_GET_REQ, 200U);
+        total += n;
+        if (n < 20U) break;
+    }
+    return total;
 }
 
 static int BmIoSend(void *ctx, const uint8_t *buf, uint32_t len) {
@@ -3819,6 +3958,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
     uint64_t reactorStartMs = 0ULL;
     BOOLEAN periodic25Done = FALSE;
     BOOLEAN periodic55Done = FALSE;
+    BOOLEAN ucsiReadyDumped = FALSE;
     uint32_t prevPct = 0xFFFFFFFFU, prevUsb = 0xFFFFFFFFU, prevSt = 0xFFFFFFFFU;
     uint32_t prevPdVer = 0xFFFFFFFFU, prevFast = 0xFFFFFFFFU, prevPmax = 0xFFFFFFFFU;
 
@@ -3893,14 +4033,21 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             reactorStartMs = BmIoNowMs(Hw);
             periodic25Done = FALSE;
             periodic55Done = FALSE;
+            ucsiReadyDumped = FALSE;
             prevPct = 0xFFFFFFFFU; prevUsb = 0xFFFFFFFFU; prevSt = 0xFFFFFFFFU;
             prevPdVer = 0xFFFFFFFFU; prevFast = 0xFFFFFFFFU; prevPmax = 0xFFFFFFFFU;
             RtlZeroMemory(&snap, sizeof(snap));
             bm_client_init(&cli, &ops);
+            bm_reactor_set_ucsi_delay(&cli, Hw->UcsiStartDelayMs);
+            bm_reactor_set_fg_init_delay(&cli, Hw->FgInitDelayMs);
+            if (Hw->ChargeLimitPct >= 60U && Hw->ChargeLimitPct <= 95U) {
+                bm_reactor_set_charge_limit(&cli, Hw->ChargeLimitPct);
+            }
             bm_reactor_start(&cli, reactorStartMs);
-            QcomAudLogFmt("[BATTMGR] gen=%ld reactor started (pmic_rcid=%u ri=%u ulog=%d/%d)\r\n",
+            QcomAudLogFmt("[BATTMGR] gen=%ld reactor started (pmic_rcid=%u ri=%u ulog=%d/%d ucsiDelay=%u fgDelay=%u chgLim=%u)\r\n",
                           curGen, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt,
-                          Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0);
+                          Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0,
+                          Hw->UcsiStartDelayMs, Hw->FgInitDelayMs, Hw->ChargeLimitPct);
             QcomAudLogFlush();
         }
 
@@ -3944,12 +4091,19 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                     pmicObsDumps++;
                 }
                 if (prevUsb == 1U && snap.UsbOnline == 0U) {
-                    if (pmicObsDumps < 4U) {
+                    if (pmicObsDumps < 5U) {
                         DumpPm8550bChargerSpmi("USB_DROP");
                         pmicObsDumps++;
                     }
-                    if (ulogDumps < 4U && DumpAdspChargerUlog(Hw, "USB_DROP") > 0U) {
+                    if (ulogDumps < 6U && DumpAdspChargerUlog(Hw, "USB_DROP") > 0U) {
                         ulogDumps++;
+                    }
+                }
+                if (cli.ucsi_ready && !ucsiReadyDumped) {
+                    ucsiReadyDumped = TRUE;
+                    if (snap.UsbOnline == 0U && pmicObsDumps < 5U) {
+                        DumpPm8550bChargerSpmi("POST-UCSI");
+                        pmicObsDumps++;
                     }
                 }
                 BOOLEAN changed = (isFirst || snap.Percent != prevPct || snap.UsbOnline != prevUsb ||
@@ -3958,7 +4112,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 if (changed || (pollTicks % 12U) == 0U) {
                     prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
                     prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
-                    QcomAudLogFmt("[BATTMGR] %ssoc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
+                    QcomAudLogFmt("[BATTMGR] %ssoc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u hlth=%u soh=%u schg=%u inh=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
                                   isFirst ? "INIT " : "",
                                   snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
                                   snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
@@ -3966,7 +4120,8 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                                   snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
                                   snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
                                   snap.UsbType, snap.UsbAdapType, cli.usb_moisture_en, cli.usb_moisture_sts,
-                                  cli.input_suspend, snap.Pdo2, snap.AdapterSvid,
+                                  cli.input_suspend, snap.Health, snap.SohPercent, snap.SmartChgRaw,
+                                  snap.ChargeInhibited, snap.Pdo2, snap.AdapterSvid,
                                   cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
                                   snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode,
                                   (unsigned)cli.ucsi_connected, (unsigned)cli.ucsi_power_op_mode,
@@ -4154,7 +4309,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.6.0 starting (AudioReach + RPMh USB PHY rails + IPCRTR/PD-Mapper + Non-Blocking UCSI 6.5.4/SET_UOR + Battmgr + MiPPS 120W Reactor) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.8.0 starting (AudioReach + SMP2P master-kernel + RPMh USB PHY rails + IPCRTR/PD-Mapper + Delayed UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W Reactor) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -4200,8 +4355,12 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     hw->Muted[1]      = FALSE;
     hw->CaptureProbeMode = QcomAudReadRegDword(L"CaptureProbeMode", 0U);
     hw->InspectSpkProtFw = QcomAudReadRegDword(L"InspectSpkProtFw", 0U);
-    QcomAudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u\r\n",
-                 hw->CaptureProbeMode, hw->InspectSpkProtFw);
+    hw->UcsiStartDelayMs = QcomAudReadRegDword(L"UcsiStartDelayMs", 1500U);
+    hw->FgInitDelayMs    = QcomAudReadRegDword(L"FgInitDelayMs", 2500U);
+    hw->ChargeLimitPct   = QcomAudReadRegDword(L"ChargeLimitPct", 0U);
+    QcomAudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u UcsiStartDelayMs=%u FgInitDelayMs=%u ChargeLimitPct=%u\r\n",
+                 hw->CaptureProbeMode, hw->InspectSpkProtFw,
+                 hw->UcsiStartDelayMs, hw->FgInitDelayMs, hw->ChargeLimitPct);
 
     hw->Gcc   = MapIo(PA_GCC_BASE, SZ_GCC);
     hw->Tlmm  = MapIo(PA_TLMM_BASE, SZ_TLMM);

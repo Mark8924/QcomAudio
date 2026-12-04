@@ -29,6 +29,10 @@
 #define BM_FG_SETTLE_MS             1400ULL
 #define BM_FG_POST_SETTLE_MS        500ULL
 #define BM_FG_RETRY_MS              200ULL
+#define BM_FG_LATE_RETRY_DELAY_MS   15000ULL
+#define BM_AC_DEBOUNCE_STEP_MS      450ULL
+#define BM_AC_DEBOUNCE_RECHECK_MS   500ULL
+#define BM_SMART_CHG_MAX_TRIES      3U
 #define BM_PDO2_SVID_RETRY_MS       500ULL
 #define BM_HOST_ROLE_TIMEOUT_MS     3000ULL
 #define BM_HOST_ROLE_SETTLE_MS      200ULL
@@ -308,17 +312,23 @@ uint32_t bm_compute_dual_fg_percent(uint32_t fg1_rm, uint32_t fg1_fcc,
 
 uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features) {
     uint64_t ntfy = UCSI_NTFY_ALL_BASE;
-    if (!(features & UCSI_CAP_ALT_MODE_DETAILS)) {
-        ntfy &= ~UCSI_NTFY_CAM_CHANGE;
-    }
-    if (!(features & UCSI_CAP_PDO_DETAILS)) {
-        ntfy &= ~(UCSI_NTFY_PWR_LEVEL_CHANGE | UCSI_NTFY_CAP_CHANGE);
-    }
-    if (!(features & UCSI_CAP_EXT_SUPPLY_NTFY)) {
-        ntfy &= ~UCSI_NTFY_EXT_PWR_SRC_CHANGE;
-    }
-    if (!(features & UCSI_CAP_PD_RESET)) {
-        ntfy &= ~UCSI_NTFY_PD_RESET_COMPLETE;
+    /* Xiaomi sheng ADSP UCSI v1.1 (0x0110) reports features=0x0000 in GET_CAPABILITY
+     * while supporting full UCSI_NTFY_ALL_BASE (0xdbe70000, matching UniXNU QcomUcsi.h).
+     * Only strip optional feature bits when the PPM explicitly advertises a non-zero
+     * feature bitmask. */
+    if (features != 0U) {
+        if (!(features & UCSI_CAP_ALT_MODE_DETAILS)) {
+            ntfy &= ~UCSI_NTFY_CAM_CHANGE;
+        }
+        if (!(features & UCSI_CAP_PDO_DETAILS)) {
+            ntfy &= ~(UCSI_NTFY_PWR_LEVEL_CHANGE | UCSI_NTFY_CAP_CHANGE);
+        }
+        if (!(features & UCSI_CAP_EXT_SUPPLY_NTFY)) {
+            ntfy &= ~UCSI_NTFY_EXT_PWR_SRC_CHANGE;
+        }
+        if (!(features & UCSI_CAP_PD_RESET)) {
+            ntfy &= ~UCSI_NTFY_PD_RESET_COMPLETE;
+        }
     }
     if (version <= 0x0120U) {
         return ntfy;
@@ -339,20 +349,103 @@ uint64_t bm_ucsi_supported_ntfy(uint16_t version, uint16_t features) {
     return ntfy;
 }
 
+uint32_t bm_compute_adapter_watts(const WINSHENG_BATTMGR_SNAPSHOT *snap, uint32_t raw_power_max_w) {
+    if (!snap || snap->UsbOnline == 0U) return 0U;
+    uint32_t eff_type = (snap->RealType != 0U) ? snap->RealType
+                      : (snap->UsbAdapType != 0U) ? snap->UsbAdapType
+                      : snap->UsbType;
+    int is_pd = (eff_type == WINSHENG_USB_TYPE_PD ||
+                 eff_type == WINSHENG_USB_TYPE_PD_DRP ||
+                 eff_type == WINSHENG_USB_TYPE_PD_PPS);
+    uint32_t ma = (snap->UsbCurrentMaxMa > 0U) ? snap->UsbCurrentMaxMa
+                : (snap->UsbInputLimitMa > 0U) ? snap->UsbInputLimitMa
+                : snap->UsbCurrentMa;
+    uint32_t vi_watts = 0U;
+    if (snap->UsbVoltageMv > 0U && ma > 0U) {
+        vi_watts = (uint32_t)(((uint64_t)snap->UsbVoltageMv * (uint64_t)ma + 500000ULL) / 1000000ULL);
+    }
+    /* UniXNU-sheng#147: on non-PD ports (SDP/CDP/DCP), XM_BATT_POWER_MAX can report a stale
+     * fixed board wattage (e.g. 33W on a 5V 0.9A Mac USB port). Prefer V*I unless PD/PPS. */
+    if (is_pd && raw_power_max_w > 0U) return raw_power_max_w;
+    if (vi_watts > 0U) return vi_watts;
+    return raw_power_max_w;
+}
+
 /* ============================================================================
  * Client Initialization & Control Helpers
  * ========================================================================== */
 void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops) {
     memset(cli, 0, sizeof(*cli));
     if (ops) cli->ops = *ops;
-    cli->fixed_seed_index = -1;
-    cli->work_snap.Magic   = WINSHENG_BATTMGR_MAGIC;
-    cli->work_snap.Version = WINSHENG_BATTMGR_VERSION;
+    cli->fixed_seed_index    = -1;
+    cli->smart_chg_wanted    = -1;
+    cli->smart_chg_in_flight = -1;
+    cli->work_snap.Magic     = WINSHENG_BATTMGR_MAGIC;
+    cli->work_snap.Version   = WINSHENG_BATTMGR_VERSION;
 }
 
 void bm_reactor_set_fixed_seed(BM_CLIENT *cli, int fixed_seed_index) {
     if (!cli) return;
     cli->fixed_seed_index = fixed_seed_index;
+}
+
+void bm_reactor_set_ucsi_delay(BM_CLIENT *cli, uint32_t delay_ms) {
+    if (!cli) return;
+    if (delay_ms > 600000U) delay_ms = 600000U;
+    cli->ucsi_start_delay_ms = (uint64_t)delay_ms;
+}
+
+void bm_reactor_set_fg_init_delay(BM_CLIENT *cli, uint32_t delay_ms) {
+    if (!cli) return;
+    if (delay_ms > 60000U) delay_ms = 60000U;
+    cli->fg_init_delay_ms = (uint64_t)delay_ms;
+}
+
+static uint32_t bm_smart_chg_encode_write(const BM_CLIENT *cli, int8_t wanted) {
+    if (wanted == 1) {
+        uint32_t mask = (cli->smart_chg_mode == 2U) ? XM_SMART_CHG_GLOBAL_ENABLE
+                                                    : XM_SMART_CHG_NAV_ENABLE;
+        return ((uint32_t)cli->charge_limit_pct << 16) | mask;
+    }
+    if (cli->smart_chg_clear_stage >= 2U) {
+        return 0U;
+    }
+    return (cli->smart_chg_mode == 2U) ? XM_SMART_CHG_GLOBAL_DISABLE
+                                       : XM_SMART_CHG_NAV_DISABLE;
+}
+
+void bm_reactor_set_charge_limit(BM_CLIENT *cli, uint32_t limit_pct) {
+    if (!cli) return;
+    if (limit_pct != 0U) {
+        if (limit_pct < XM_SMART_CHG_MIN_PCT) limit_pct = XM_SMART_CHG_MIN_PCT;
+        if (limit_pct > XM_SMART_CHG_MAX_PCT) limit_pct = XM_SMART_CHG_MAX_PCT;
+    }
+    if (limit_pct == (uint32_t)cli->charge_limit_pct && !cli->smart_chg_faulted) {
+        return;
+    }
+    cli->charge_limit_pct = (uint8_t)limit_pct;
+    cli->smart_chg_faulted = 0U;
+    cli->smart_chg_tries = 0U;
+    if (limit_pct == 0U) {
+        if (cli->smart_chg_active || cli->smart_chg_applied_pct != 0U ||
+            cli->smart_chg_in_flight == 1 || (cli->smart_chg_valid && cli->smart_chg_raw != 0U)) {
+            cli->smart_chg_wanted      = 0;
+            cli->smart_chg_clear_stage = 1U;
+            cli->smart_chg_verify_pending = 0U;
+            cli->refresh_requested     = 1;
+        } else {
+            cli->smart_chg_wanted      = -1;
+            cli->smart_chg_clear_stage = 0U;
+            cli->smart_chg_mode        = 0U;
+            cli->smart_chg_verify_pending = 0U;
+        }
+    } else {
+        if (cli->smart_chg_mode == 0U) cli->smart_chg_mode = 1U; /* try NAV first */
+        cli->smart_chg_clear_stage = 0U;
+        cli->smart_chg_wanted      = 1;
+        cli->smart_chg_verify_pending = 0U;
+        cli->refresh_requested     = 1;
+    }
 }
 
 void bm_reactor_request_refresh(BM_CLIENT *cli, int include_slow) {
@@ -401,6 +494,9 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     cli->ucsi_sub             = UCSI_SUB_NONE;
     cli->ucsi_ready           = 0;
     cli->ucsi_inflight_op     = 0;
+    cli->ucsi_connect_change_latched = 0;
+    cli->ucsi_start_at_ms     = now_ms + cli->ucsi_start_delay_ms;
+    cli->fg_start_at_ms       = now_ms + cli->fg_init_delay_ms;
     cli->refresh_requested    = 1;
     cli->refresh_include_slow = 1;
     cli->refresh_include_diag = 1;
@@ -518,7 +614,8 @@ static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
     cli->ucsi_partner_type   = ptype;
 
     int gen_bumped = 0;
-    if (connected != prev_conn || (change_bits & UCSI_CONSTAT_CHANGE_CONNECT) != 0U) {
+    int connect_change = ((change_bits & UCSI_CONSTAT_CHANGE_CONNECT) != 0U) ? 1 : 0;
+    if (connected != prev_conn || (connect_change && !cli->ucsi_connect_change_latched)) {
         cli->ucsi_conn_gen++;
         cli->attach_gen++;
         gen_bumped = 1;
@@ -532,6 +629,9 @@ static void bm_ucsi_apply_conn_status(BM_CLIENT *cli, uint32_t conn,
                    cli->auth_active_gen != cli->attach_gen) {
             bm_cancel_adapter_auth(cli, "ucsi-replug");
         }
+    }
+    if (connect_change) {
+        cli->ucsi_connect_change_latched = 1;
     }
     if (!connected) {
         cli->ucsi_data_host_requested = 0;
@@ -703,6 +803,10 @@ static void bm_ucsi_on_step_done(BM_CLIENT *cli, uint64_t now_ms) {
         return;
 
     case UCSI_STEP_ACK_CI:
+        cli->ucsi_connect_change_latched = 0;
+        cli->ucsi_step = UCSI_STEP_READY;
+        return;
+
     case UCSI_STEP_ACK_STALE_CC:
     default:
         cli->ucsi_step = UCSI_STEP_READY;
@@ -948,6 +1052,10 @@ static void bm_ucsi_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     }
 
     if (cli->ucsi_step == UCSI_STEP_FIRST_READ && cli->ucsi_sub == UCSI_SUB_NONE) {
+        if (now_ms < cli->ucsi_start_at_ms) {
+            *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_start_at_ms);
+            return;
+        }
         if (bm_ucsi_send_read(cli, now_ms) == 0) {
             cli->ucsi_sub = UCSI_SUB_WAIT_READ;
             *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->ucsi_inflight_deadline_ms);
@@ -1038,7 +1146,14 @@ static int bm_send_enable_notif(BM_CLIENT *cli, uint64_t now_ms) {
     if (!cli || !cli->ops.send_pkt) return -1;
     uint8_t req[28];
     memset(req, 0, sizeof(req));
-    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_BATTMGR, PMIC_GLINK_NOTIFY, BATTMGR_REQUEST_NOTIFICATION);
+    /* Mainline Linux & UniXNU ShengBattmgr.c wire format:
+     * owner=32778, type=PMIC_GLINK_REQ_RESP(1), opcode=0x04,
+     * battery_id=0, power_state=0, low_capacity=1%, high_capacity=100%. */
+    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_BATTMGR, PMIC_GLINK_REQ_RESP, BATTMGR_REQUEST_NOTIFICATION);
+    bm_wr_le32(req + 12, 0U);
+    bm_wr_le32(req + 16, 0U);
+    bm_wr_le32(req + 20, 1U);
+    bm_wr_le32(req + 24, 100U);
     if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) != 0) return -3;
     cli->bm_inflight             = 1;
     cli->bm_inflight_task        = BM_TASK_ENABLE_NOTIF;
@@ -1053,6 +1168,12 @@ static int bm_send_enable_notif(BM_CLIENT *cli, uint64_t now_ms) {
 static int bm_send_prop_req(BM_CLIENT *cli, BM_REQ_OWNER_TASK task,
                             uint32_t opcode, uint32_t prop, uint32_t value, uint64_t now_ms) {
     if (!cli || !cli->ops.send_pkt) return -1;
+    /* UniXNU-sheng#174 iron safety guard: XM_BATT_INPUT_SUSPEND (0x2a) is STRICTLY
+     * READ-ONLY on SM8550 PMIC hardware (writing 1 cuts USB VBUS and drops UsbOnline to 0). */
+    if (opcode == BATTMGR_XM_PROPERTY_SET && prop == XM_BATT_INPUT_SUSPEND) {
+        bm_log(cli, "[BATTMGR] BLOCKED write to read-only XM_BATT_INPUT_SUSPEND (0x2a)\r\n");
+        return -2;
+    }
     uint8_t req[24];
     bm_write_hdr(req, opcode);
     bm_wr_le32(req + 12, 0U);
@@ -1146,6 +1267,8 @@ static const BM_REFRESH_ITEM kRefreshItems[] = {
     { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CHG_FULL_DESIGN,   BM_TIER_SLOW },
     { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CHG_FULL,          BM_TIER_SLOW },
     { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_CYCLE_COUNT,       BM_TIER_SLOW },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_HEALTH,            BM_TIER_SLOW },
+    { BATTMGR_BAT_PROPERTY_GET, XM_WIRE_BATT_SOH,               BM_TIER_SLOW },
     /* USB supply */
     { BATTMGR_USB_PROPERTY_GET, BM_USB_ONLINE,                  BM_TIER_FAST },
     { BATTMGR_USB_PROPERTY_GET, BM_USB_TYPE,                    BM_TIER_FAST },
@@ -1156,7 +1279,7 @@ static const BM_REFRESH_ITEM kRefreshItems[] = {
     { BATTMGR_USB_PROPERTY_GET, BM_USB_INPUT_CURR_LIMIT,        BM_TIER_FAST },
     { BATTMGR_USB_PROPERTY_GET, BM_USB_MOISTURE_DET_EN,         BM_TIER_SLOW },
     { BATTMGR_USB_PROPERTY_GET, BM_USB_MOISTURE_DET_STS,        BM_TIER_SLOW },
-    /* Xiaomi fast-charge core */
+    /* Xiaomi fast-charge core + smart_chg (0x70) readback */
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_REAL_TYPE,              BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_POWER_MAX,              BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_QUICK_CHARGE_TYPE,      BM_TIER_FAST },
@@ -1164,6 +1287,7 @@ static const BM_REFRESH_ITEM kRefreshItems[] = {
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_SLAVE_AUTHENTIC,        BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_PD_VERIFED,             BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FASTCHGMODE,            BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET,  XM_PROP_SMART_CHG,              BM_TIER_FAST },
     /* Heavy diagnostics (throttled to 30s once authenticated) */
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_ADAPTER_ID,             BM_TIER_DIAG },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_ADAPTER_SVID,           BM_TIER_DIAG },
@@ -1244,6 +1368,16 @@ static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop
             cur->CycleCount = v;
             cur->ValidMask |= WINSHENG_BM_VALID_CYCLES;
             break;
+        case XM_WIRE_BATT_HEALTH:
+            cur->Health = v;
+            cur->ValidMask |= WINSHENG_BM_VALID_HEALTH;
+            break;
+        case XM_WIRE_BATT_SOH:
+            if (v >= 1U && v <= 100U) {
+                cur->SohPercent = v;
+                cur->ValidMask |= WINSHENG_BM_VALID_HEALTH;
+            }
+            break;
         default:
             break;
         }
@@ -1280,12 +1414,22 @@ static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop
             cur->RealType = v;
             cur->ValidMask |= WINSHENG_BM_VALID_XM_FASTCHG;
             break;
-        case XM_BATT_POWER_MAX:              cur->PowerMaxW       = v; break;
+        case XM_BATT_POWER_MAX:
+            cli->raw_power_max_w = v;
+            cur->PowerMaxW       = v;
+            break;
         case XM_BATT_QUICK_CHARGE_TYPE:      cur->QuickChargeType = v; break;
         case XM_BATT_AUTHENTIC:              cur->Authentic       = v; break;
         case XM_BATT_SLAVE_AUTHENTIC:        cur->SlaveAuthentic  = v; break;
         case XM_BATT_PD_VERIFED:             cur->PdVerified      = v; break;
         case XM_BATT_FASTCHGMODE:            cur->FastchgMode     = v; break;
+        case XM_PROP_SMART_CHG:
+            cli->smart_chg_raw           = v;
+            cli->smart_chg_valid         = 1;
+            cli->smart_chg_seen_in_cycle = 1U;
+            cur->SmartChgRaw             = v;
+            cur->ValidMask              |= WINSHENG_BM_VALID_SMART_CHG;
+            break;
         case XM_BATT_ADAPTER_ID:             cur->AdapterId       = v; break;
         case XM_BATT_ADAPTER_SVID:           cur->AdapterSvid     = v; break;
         case XM_BATT_PDO2:                   cur->Pdo2            = v; break;
@@ -1350,6 +1494,131 @@ static void bm_evaluate_sdp_cdp_icl(BM_CLIENT *cli, uint64_t now_ms) {
     }
 }
 
+static uint32_t bm_ac_debounce_step(BM_CLIENT *cli, uint32_t raw_online, uint64_t now_ms) {
+    /* UniXNU-sheng#174 AC dropout debounce:
+     * - 0 -> 1 applies immediately.
+     * - 1 -> 0 with explicit UCSI disconnect applies immediately.
+     * - 1 -> 0 without explicit UCSI disconnect holds UsbOnline=1 across transient
+     *   PD/MiPPS renegotiation glitches until 2 spaced confirmations (>=450 ms apart). */
+    if (!cli->ac_debounced_known) {
+        cli->ac_debounced_known  = 1;
+        cli->ac_debounced_online = raw_online ? 1 : 0;
+        cli->ac_zero_streak      = 0U;
+        cli->ac_recheck_due_ms   = 0ULL;
+        return (uint32_t)cli->ac_debounced_online;
+    }
+    if (raw_online != 0U) {
+        cli->ac_debounced_online = 1;
+        cli->ac_zero_streak      = 0U;
+        cli->ac_recheck_due_ms   = 0ULL;
+        return 1U;
+    }
+    if (!cli->ac_debounced_online) {
+        cli->ac_zero_streak    = 0U;
+        cli->ac_recheck_due_ms = 0ULL;
+        return 0U;
+    }
+    if (cli->ucsi_ready && cli->ucsi_connected == 0U) {
+        cli->ac_debounced_online = 0;
+        cli->ac_zero_streak      = 0U;
+        cli->ac_recheck_due_ms   = 0ULL;
+        return 0U;
+    }
+    if (cli->ac_zero_streak == 0U) {
+        cli->ac_zero_streak    = 1U;
+        cli->ac_zero_first_ms  = now_ms;
+        cli->ac_zero_last_ms   = now_ms;
+        cli->ac_recheck_due_ms = now_ms + BM_AC_DEBOUNCE_RECHECK_MS;
+        return 1U;
+    }
+    if (now_ms >= cli->ac_zero_last_ms + BM_AC_DEBOUNCE_STEP_MS) {
+        cli->ac_zero_streak++;
+        cli->ac_zero_last_ms = now_ms;
+        if (cli->ac_zero_streak >= 2U) {
+            cli->ac_debounced_online = 0;
+            cli->ac_zero_streak      = 0U;
+            cli->ac_recheck_due_ms   = 0ULL;
+            return 0U;
+        }
+        cli->ac_recheck_due_ms = now_ms + BM_AC_DEBOUNCE_RECHECK_MS;
+    } else if (cli->ac_recheck_due_ms == 0ULL) {
+        cli->ac_recheck_due_ms = cli->ac_zero_last_ms + BM_AC_DEBOUNCE_RECHECK_MS;
+    }
+    return 1U;
+}
+
+static void bm_smart_chg_on_cycle_done(BM_CLIENT *cli) {
+    /* Opt-in SM8550 XM_PROP_SMART_CHG (0x70) verification (zero writes when charge_limit_pct == 0) */
+    if (cli->smart_chg_verify_pending == 2U) {
+        /* Write happened mid-cycle after XM_PROP_SMART_CHG was already read; wait for next fresh cycle */
+        cli->smart_chg_verify_pending = 1U;
+        cli->refresh_requested        = 1;
+        return;
+    }
+    if (cli->smart_chg_verify_pending == 1U && cli->smart_chg_valid) {
+        cli->smart_chg_verify_pending = 0U;
+        uint32_t rb = cli->smart_chg_raw;
+        if (cli->charge_limit_pct != 0U && !cli->smart_chg_faulted) {
+            if (rb != 0U) {
+                cli->smart_chg_active      = 1U;
+                cli->smart_chg_applied_pct = cli->charge_limit_pct;
+                cli->smart_chg_wanted      = -1;
+                cli->smart_chg_tries       = 0U;
+            } else if (cli->smart_chg_mode == 1U) {
+                /* NAV mode ignored -> auto-fallback once to GLOBAL (0x11) */
+                cli->smart_chg_mode   = 2U;
+                cli->smart_chg_tries  = 0U;
+                cli->smart_chg_wanted = 1;
+                bm_log(cli, "[SMART_CHG] NAV readback=0 -> falling back to GLOBAL (0x11)\r\n");
+            } else if (cli->smart_chg_tries < BM_SMART_CHG_MAX_TRIES) {
+                cli->smart_chg_wanted = 1;
+            } else {
+                cli->smart_chg_faulted     = 1U;
+                cli->smart_chg_active      = 0U;
+                cli->smart_chg_wanted      = 0;
+                cli->smart_chg_clear_stage = 1U;
+                cli->smart_chg_tries       = 0U;
+                bm_log(cli, "[SMART_CHG] enable readback stayed 0 -> faulting & disabling cleanly\r\n");
+            }
+        } else {
+            /* Verifying disable */
+            if (rb == 0U) {
+                cli->smart_chg_active      = 0U;
+                cli->smart_chg_applied_pct = 0U;
+                cli->smart_chg_mode        = 0U;
+                cli->smart_chg_clear_stage = 0U;
+                cli->smart_chg_wanted      = -1;
+                cli->smart_chg_tries       = 0U;
+            } else if (cli->smart_chg_clear_stage == 1U) {
+                /* Two-stage clean disable: mode-disable left rb!=0 -> follow up with 0x00 */
+                cli->smart_chg_clear_stage = 2U;
+                cli->smart_chg_tries       = 0U;
+                cli->smart_chg_wanted      = 0;
+            } else if (cli->smart_chg_tries < BM_SMART_CHG_MAX_TRIES) {
+                cli->smart_chg_wanted = 0;
+            } else {
+                cli->smart_chg_faulted     = 1U;
+                cli->smart_chg_active      = 0U;
+                cli->smart_chg_wanted      = -1;
+                cli->smart_chg_clear_stage = 0U;
+                bm_log(cli, "[SMART_CHG] disable readback stuck non-zero -> giving up\r\n");
+            }
+        }
+        return;
+    }
+
+    /* Steady-state check: if user enabled opt-in limit and ADSP reset 0x70 to 0 while online,
+     * re-apply once (never clears 0x70 across unplug/replug -> zero oscillation). */
+    if (cli->charge_limit_pct != 0U && !cli->smart_chg_faulted &&
+        cli->smart_chg_wanted < 0 && cli->smart_chg_in_flight < 0 &&
+        cli->work_snap.UsbOnline != 0U && cli->smart_chg_valid && cli->smart_chg_raw == 0U) {
+        if (cli->smart_chg_mode == 0U) cli->smart_chg_mode = 1U;
+        cli->smart_chg_active = 0U;
+        cli->smart_chg_tries  = 0U;
+        cli->smart_chg_wanted = 1;
+    }
+}
+
 static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_snap,
                               uint64_t now_ms, int display_off, int *out_snap_updated) {
     WINSHENG_BATTMGR_SNAPSHOT *cur = &cli->work_snap;
@@ -1374,6 +1643,24 @@ static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_sna
             cur->Present = 1U;
         }
 
+        /* Apply UniXNU-sheng#174 AC dropout debounce when USB online was read */
+        if (cur->ValidMask & WINSHENG_BM_VALID_USB) {
+            cur->UsbOnline = bm_ac_debounce_step(cli, cur->UsbOnline, now_ms);
+        }
+
+        /* Apply UniXNU-sheng#147 non-PD wattage sanity (avoid stale 33W on 5V USB ports) */
+        cur->PowerMaxW = bm_compute_adapter_watts(cur, cli->raw_power_max_w);
+
+        /* Verify / maintain opt-in SM8550 smart_chg (0x70) bypass */
+        bm_smart_chg_on_cycle_done(cli);
+        if (cli->smart_chg_active && cur->UsbOnline != 0U &&
+            cli->charge_limit_pct != 0U && cur->Percent >= cli->charge_limit_pct &&
+            (!(cur->ValidMask & WINSHENG_BM_VALID_CURR) || cur->CurrentMa <= 150)) {
+            cur->ChargeInhibited = 1U;
+        } else {
+            cur->ChargeInhibited = 0U;
+        }
+
         /* Track USB online transitions when UCSI isn't driving attach_gen */
         if (cur->UsbOnline != cli->last_usb_online) {
             uint32_t prev = cli->last_usb_online;
@@ -1387,6 +1674,10 @@ static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_sna
                                          cli->ucsi_step != UCSI_STEP_FAILED);
                 if (!ucsi_initializing && (cli->attach_gen == 0U || !cli->ucsi_ready || !cli->ucsi_connected)) {
                     cli->attach_gen++;
+                }
+                /* If FG1 failed at boot, allow one clean retry upon charger attach */
+                if (cli->fg_failed[0] && !cli->fg1_late_retry_done && cli->fg1_late_retry_at_ms > now_ms) {
+                    cli->fg1_late_retry_at_ms = now_ms;
                 }
             }
         }
@@ -1470,12 +1761,16 @@ static void bm_auth_schedule_mipps_retry_or_giveup(BM_CLIENT *cli, uint64_t now_
 }
 
 static void bm_auth_advance_fg_next(BM_CLIENT *cli, uint64_t now_ms) {
-    if (cli->fg_slave == 0U) {
-        cli->fg_slave   = 1U;
-        cli->fg_attempt = 0U;
-        cli->auth_state = AUTH_ST_FG_CHECK;
-        cli->auth_next_ms = now_ms;
+    if (cli->fg_slave == 0U && !cli->fg_verified[1] && !cli->fg_failed[1]) {
+        cli->fg_slave     = 1U;
+        cli->fg_attempt   = 0U;
+        cli->auth_state   = AUTH_ST_FG_CHECK;
+        /* Match UniXNU ShengChargeAuth.c gauge_done: 500 ms settle before starting FG2 */
+        cli->auth_next_ms = now_ms + BM_FG_POST_SETTLE_MS;
     } else {
+        if (cli->fg_failed[0] && !cli->fg_verified[0] && !cli->fg1_late_retry_done) {
+            cli->fg1_late_retry_at_ms = now_ms + BM_FG_LATE_RETRY_DELAY_MS;
+        }
         if (cli->fg_newly_verified) {
             cli->auth_state   = AUTH_ST_FG_POST_SETTLE;
             cli->auth_next_ms = now_ms + BM_FG_POST_SETTLE_MS;
@@ -1528,20 +1823,53 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
 
     case AUTH_ST_FG_READ_DIGEST: {
         int match = 0;
+        uint8_t exp0[32], exp1[32];
+        memset(exp0, 0, sizeof(exp0));
+        memset(exp1, 0, sizeof(exp1));
         if (ok && blob && blob_len >= 32U) {
-            uint8_t exp0[32], exp1[32];
             bm_hmac_sha256(kFgKeys[0], 32U, cli->fg_challenge, 32U, exp0);
             bm_hmac_sha256(kFgKeys[1], 32U, cli->fg_challenge, 32U, exp1);
             match = (memcmp(blob, exp0, 32U) == 0) || (memcmp(blob, exp1, 32U) == 0);
         }
-        cli->fg_verified[cli->fg_slave] = match ? 1U : 0U;
-        cli->auth_state   = AUTH_ST_FG_MARK;
-        cli->auth_next_ms = now_ms;
+        if (match) {
+            cli->fg_verified[cli->fg_slave] = 1U;
+            cli->fg_failed[cli->fg_slave]   = 0U;
+            cli->auth_state   = AUTH_ST_FG_MARK;
+            cli->auth_next_ms = now_ms;
+        } else {
+            /* NEVER write XM_BATT_AUTHENTIC=0 on mismatch (matches UniXNU ShengChargeAuth.c);
+             * log diagnostic detail on attempt 1 and final attempt, then retry directly. */
+            if (cli->fg_attempt == 1U || cli->fg_attempt >= 10U) {
+                uint32_t got0 = (blob && blob_len >= 4U) ? bm_rd_be32(blob) : 0U;
+                uint32_t e0   = bm_rd_be32(exp0);
+                uint32_t e1   = bm_rd_be32(exp1);
+                char msg[160];
+                bm_snprintf(msg, sizeof(msg) - 1U,
+                            "[MIPPS] FG%u digest mismatch try=%u/10 ok=%d len=%u got=%08x exp0=%08x exp1=%08x\r\n",
+                            (unsigned)(cli->fg_slave + 1U), (unsigned)cli->fg_attempt,
+                            ok, (unsigned)blob_len, (unsigned)got0, (unsigned)e0, (unsigned)e1);
+                msg[sizeof(msg) - 1U] = 0;
+                bm_log(cli, msg);
+            }
+            if (cli->fg_attempt < 10U) {
+                cli->fg_attempt++;
+                cli->auth_state   = AUTH_ST_FG_SEND_CHALLENGE;
+                cli->auth_next_ms = now_ms + BM_FG_RETRY_MS;
+            } else {
+                char msg[96];
+                bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] FG%u digest FAILED after 10 attempts\r\n",
+                            (unsigned)(cli->fg_slave + 1U));
+                msg[sizeof(msg) - 1U] = 0;
+                bm_log(cli, msg);
+                cli->fg_failed[cli->fg_slave] = 1U;
+                bm_auth_advance_fg_next(cli, now_ms);
+            }
+        }
         return;
     }
 
     case AUTH_ST_FG_MARK:
-        if (cli->fg_verified[cli->fg_slave]) {
+        if (ok && cli->fg_verified[cli->fg_slave]) {
             cli->fg_newly_verified = 1;
             char msg[96];
             bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] FG%u digest verified OK (attempt %u)\r\n",
@@ -1554,11 +1882,6 @@ static void bm_auth_on_resp(BM_CLIENT *cli, int ok, uint32_t val,
             cli->auth_state   = AUTH_ST_FG_SEND_CHALLENGE;
             cli->auth_next_ms = now_ms + BM_FG_RETRY_MS;
         } else {
-            char msg[96];
-            bm_snprintf(msg, sizeof(msg) - 1U, "[MIPPS] FG%u digest FAILED after 10 attempts\r\n",
-                        (unsigned)(cli->fg_slave + 1U));
-            msg[sizeof(msg) - 1U] = 0;
-            bm_log(cli, msg);
             cli->fg_failed[cli->fg_slave] = 1U;
             bm_auth_advance_fg_next(cli, now_ms);
         }
@@ -1871,11 +2194,27 @@ static int bm_auth_should_start_mipps(const BM_CLIENT *cli, uint64_t now_ms) {
 static int bm_auth_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     if (cli->auth_state == AUTH_ST_IDLE) {
         if (!cli->fg_auth_done) {
+            if (now_ms < cli->fg_start_at_ms) {
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->fg_start_at_ms);
+                return 0;
+            }
             cli->fg_slave          = 0U;
             cli->fg_attempt        = 0U;
             cli->fg_newly_verified = 0;
             cli->auth_state        = AUTH_ST_FG_CHECK;
             cli->auth_next_ms      = now_ms;
+        } else if (cli->fg_failed[0] && !cli->fg_verified[0] &&
+                   !cli->fg1_late_retry_done && cli->fg1_late_retry_at_ms != 0ULL &&
+                   now_ms >= cli->fg1_late_retry_at_ms) {
+            cli->fg1_late_retry_done = 1;
+            cli->fg_failed[0]        = 0U;
+            cli->fg_slave            = 0U;
+            cli->fg_attempt          = 0U;
+            cli->fg_newly_verified   = 0;
+            cli->fg_auth_done        = 0;
+            cli->auth_state          = AUTH_ST_FG_CHECK;
+            cli->auth_next_ms        = now_ms;
+            bm_log(cli, "[MIPPS] scheduling one late FG1 digest retry\r\n");
         } else if (bm_auth_should_start_mipps(cli, now_ms)) {
             cli->auth_active_gen = cli->attach_gen;
             cli->auth_attempt    = 0U;
@@ -1883,6 +2222,10 @@ static int bm_auth_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
             cli->auth_state      = AUTH_ST_CHECK_PD_VERIFIED;
             cli->auth_next_ms    = now_ms;
         } else {
+            if (cli->fg_failed[0] && !cli->fg_verified[0] &&
+                !cli->fg1_late_retry_done && cli->fg1_late_retry_at_ms > now_ms) {
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->fg1_late_retry_at_ms);
+            }
             return 0;
         }
     }
@@ -2082,6 +2425,40 @@ static void bm_complete_battmgr_req(BM_CLIENT *cli, int ok, uint32_t val,
     case BM_TASK_KEYBOARD_PLUGIN:
         break;
 
+    case BM_TASK_SMART_CHG: {
+        int8_t was = cli->smart_chg_in_flight;
+        uint32_t sent_val = cli->smart_chg_in_flight_val;
+        cli->smart_chg_in_flight     = -1;
+        cli->smart_chg_in_flight_val = 0U;
+        if (ok) {
+            uint32_t cur_wanted_val = (cli->smart_chg_wanted >= 0)
+                                    ? bm_smart_chg_encode_write(cli, cli->smart_chg_wanted)
+                                    : sent_val;
+            if (cli->smart_chg_wanted == was && cur_wanted_val == sent_val) {
+                /* No newer threshold superseded this write while in flight */
+                cli->smart_chg_wanted = -1;
+                cli->smart_chg_verify_pending = (cli->refresh_active && cli->smart_chg_seen_in_cycle) ? 2U : 1U;
+                cli->refresh_requested = 1;
+            }
+            /* Otherwise leave smart_chg_wanted queued so the newer value is sent immediately! */
+        } else {
+            if (cli->smart_chg_tries >= BM_SMART_CHG_MAX_TRIES) {
+                cli->smart_chg_faulted = 1U;
+                if (was == 1 && (cli->smart_chg_active || cli->smart_chg_applied_pct != 0U || cli->smart_chg_raw != 0U)) {
+                    cli->smart_chg_wanted      = 0;
+                    cli->smart_chg_clear_stage = 1U;
+                    cli->smart_chg_tries       = 0U;
+                } else {
+                    cli->smart_chg_active      = 0U;
+                    cli->smart_chg_wanted      = -1;
+                    cli->smart_chg_clear_stage = 0U;
+                }
+                bm_log(cli, "[SMART_CHG] write failed after 3 tries -> faulted\r\n");
+            }
+        }
+        break;
+    }
+
     case BM_TASK_SDP_CDP_ICL:
         cli->icl_attempts++;
         cli->icl_pending_ua = 0U;
@@ -2267,13 +2644,21 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
         }
     }
 
-    /* 5. Convert debounced BATTMGR_NOTIFICATION into a refresh request */
+    /* 5. Convert debounced BATTMGR_NOTIFICATION & AC dropout recheck into refresh requests */
     if (cli->notif_pending) {
         if (now_ms >= cli->notif_debounce_ms) {
             cli->notif_pending = 0;
             cli->refresh_requested = 1;
         } else {
             wait_ms = bm_min_wait(wait_ms, now_ms, cli->notif_debounce_ms);
+        }
+    }
+    if (cli->ac_recheck_due_ms != 0ULL) {
+        if (now_ms >= cli->ac_recheck_due_ms) {
+            cli->ac_recheck_due_ms = 0ULL;
+            cli->refresh_requested = 1;
+        } else {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->ac_recheck_due_ms);
         }
     }
 
@@ -2292,6 +2677,21 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
         cli->kbd_pending = 0;
         if (bm_send_prop_req(cli, BM_TASK_KEYBOARD_PLUGIN, BATTMGR_XM_PROPERTY_SET,
                              XM_BATT_KEYBOARD_PLUGIN, cli->kbd_attached ? 1U : 0U, now_ms) == 0) {
+            wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+            return wait_ms;
+        }
+    }
+
+    /* Priority 2b: opt-in SM8550 XM_PROP_SMART_CHG (0x70) bypass write (NEVER writes 0x2a!) */
+    if (cli->smart_chg_wanted >= 0 && cli->smart_chg_in_flight < 0 &&
+        cli->smart_chg_tries < BM_SMART_CHG_MAX_TRIES) {
+        uint32_t wval = bm_smart_chg_encode_write(cli, cli->smart_chg_wanted);
+        if (bm_send_prop_req(cli, BM_TASK_SMART_CHG, BATTMGR_XM_PROPERTY_SET,
+                             XM_PROP_SMART_CHG, wval, now_ms) == 0) {
+            cli->smart_chg_in_flight     = cli->smart_chg_wanted;
+            cli->smart_chg_in_flight_val = wval;
+            cli->smart_chg_tries++;
+            cli->smart_chg_writes++;
             wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
             return wait_ms;
         }
@@ -2328,6 +2728,7 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
             cli->refresh_got_any   = 0;
             cli->refresh_fg_mask   = 0U;
             cli->refresh_cap_ok    = 0;
+            cli->smart_chg_seen_in_cycle = 0U;
             if (now_ms >= cli->next_slow_ms || !(cli->work_snap.ValidMask & WINSHENG_BM_VALID_DESIGN_FULL)) {
                 cli->refresh_include_slow = 1;
             }

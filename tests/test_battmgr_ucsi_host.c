@@ -116,6 +116,27 @@ typedef struct MockEnv {
     /* Event injection hooks */
     int      inject_ind_on_vdm4;
     int      inject_disconnect_on_vdm4;
+    /* v2.2.8 / UniXNU-sheng#174 + FG1 + UCSI delay/latch test hooks */
+    int      notif_req_count;
+    int      notif_req_bad;
+    int      input_suspend_write_count;
+    int      fg_auth_zero_writes;
+    int      fg1_corrupt_left;
+    uint64_t fg1_first_digest_ms;
+    uint64_t ucsi_first_read_ms;
+    int      keep_conn_change_until_ack;
+    int      batt_curr_override_en;
+    int32_t  batt_curr_override_ua;
+    uint32_t usb_volt_override_uv;
+    uint32_t usb_curr_override_ua;
+    uint32_t batt_health;
+    uint32_t batt_soh;
+    uint32_t fg1_rm_override;
+    uint32_t fg2_rm_override;
+    uint32_t smart_chg_val;
+    int      smart_chg_nav_unsupported;
+    int      smart_chg_writes;
+    uint32_t smart_chg_write_log[16];
 } MockEnv;
 
 static void mock_push_rx(MockEnv *m, const uint8_t *pkt, uint32_t len) {
@@ -166,10 +187,17 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
 
     if (owner == PMIC_GLINK_OWNER_BATTMGR) {
         if (opcode == BATTMGR_REQUEST_NOTIFICATION) {
+            m->notif_req_count++;
+            uint32_t msg_type = rd_le32(buf + 4);
+            if (len != 28U || msg_type != PMIC_GLINK_REQ_RESP ||
+                rd_le32(buf + 12) != 0U || rd_le32(buf + 16) != 0U ||
+                rd_le32(buf + 20) != 1U || rd_le32(buf + 24) != 100U) {
+                m->notif_req_bad = 1;
+            }
             uint8_t rsp[16];
             memset(rsp, 0, sizeof(rsp));
             wr_le32(rsp + 0, PMIC_GLINK_OWNER_BATTMGR);
-            wr_le32(rsp + 4, PMIC_GLINK_NOTIFY);
+            wr_le32(rsp + 4, PMIC_GLINK_REQ_RESP);
             wr_le32(rsp + 8, BATTMGR_REQUEST_NOTIFICATION);
             mock_push_rx(m, rsp, sizeof(rsp));
             return 0;
@@ -179,6 +207,9 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             len == 52U && rd_le32(buf + 12) == XM_BATT_VERIFY_DIGEST) {
             uint8_t slave = buf[48] ? 1U : 0U;
             if (opcode == BATTMGR_XM_PROPERTY_SET) {
+                if (slave == 0U && m->fg1_first_digest_ms == 0ULL) {
+                    m->fg1_first_digest_ms = m->now_ms;
+                }
                 memcpy(m->fg_challenge[slave], buf + 16, 32U);
                 uint8_t rsp[24];
                 memset(rsp, 0, sizeof(rsp));
@@ -195,6 +226,10 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
                 wr_le32(rsp + 8, opcode);
                 wr_le32(rsp + 12, XM_BATT_VERIFY_DIGEST);
                 bm_hmac_sha256(kTestFgKey0, 32U, m->fg_challenge[slave], 32U, rsp + 16);
+                if (slave == 0U && m->fg1_corrupt_left > 0) {
+                    m->fg1_corrupt_left--;
+                    rsp[16] ^= 0xFFU;
+                }
                 mock_push_rx(m, rsp, sizeof(rsp));
             }
             return 0;
@@ -274,10 +309,14 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
                 res = 5U; /* simulate firmware error */
             }
             if (prop == XM_WIRE_BATT_STATUS) val = WINSHENG_PSY_STATUS_CHARGING;
+            else if (prop == XM_WIRE_BATT_HEALTH) val = m->batt_health ? m->batt_health : 1U;
             else if (prop == XM_WIRE_BATT_PRESENT) val = 1U;
+            else if (prop == XM_WIRE_BATT_SOH) val = m->batt_soh ? m->batt_soh : 96U;
             else if (prop == XM_WIRE_BATT_CAPACITY) val = 6500U;
             else if (prop == XM_WIRE_BATT_VOLT_NOW) val = 4120000U;
-            else if (prop == XM_WIRE_BATT_CURR_NOW) val = (uint32_t)(-1500000);
+            else if (prop == XM_WIRE_BATT_CURR_NOW) {
+                val = m->batt_curr_override_en ? (uint32_t)m->batt_curr_override_ua : (uint32_t)(-1500000);
+            }
             else if (prop == XM_WIRE_BATT_TEMP) val = 2850U;
             else if (prop == XM_WIRE_BATT_CHG_FULL_DESIGN) val = 9800000U;
             else if (prop == XM_WIRE_BATT_CHG_FULL) val = 9301000U;
@@ -285,7 +324,10 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             if (prop == BM_USB_ONLINE) val = m->usb_online;
             else if (prop == BM_USB_TYPE) val = m->usb_type;
             else if (prop == BM_USB_ADAP_TYPE) val = m->usb_adap_type;
-            else if (prop == BM_USB_VOLT_NOW) val = m->usb_online ? 5000000U : 0U;
+            else if (prop == BM_USB_VOLT_NOW) {
+                val = m->usb_volt_override_uv ? m->usb_volt_override_uv : (m->usb_online ? 5000000U : 0U);
+            }
+            else if (prop == BM_USB_CURR_NOW) val = m->usb_curr_override_ua;
             else if (prop == BM_USB_INPUT_CURR_LIMIT) val = m->usb_ulim_ua;
         } else if (opcode == BATTMGR_USB_PROPERTY_SET) {
             if (prop == BM_USB_INPUT_CURR_LIMIT) {
@@ -294,9 +336,9 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
                 if (m->icl_reflect_write) m->usb_ulim_ua = inval;
             }
         } else if (opcode == BATTMGR_XM_PROPERTY_GET) {
-            if (prop == XM_BATT_FG1_RM) val = 3000000U;
+            if (prop == XM_BATT_FG1_RM) val = m->fg1_rm_override ? m->fg1_rm_override : 3000000U;
             else if (prop == XM_BATT_FG1_FCC) val = 4627000U;
-            else if (prop == XM_BATT_FG2_RM) val = 3050000U;
+            else if (prop == XM_BATT_FG2_RM) val = m->fg2_rm_override ? m->fg2_rm_override : 3050000U;
             else if (prop == XM_BATT_FG2_FCC) val = 4674000U;
             else if (prop == XM_BATT_REAL_TYPE) val = m->real_type;
             else if (prop == XM_BATT_AUTHENTIC) val = m->fg_auth[0];
@@ -315,9 +357,31 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             else if (prop == XM_BATT_FASTCHGMODE) val = m->fastchg_mode;
             else if (prop == XM_BATT_POWER_MAX) val = m->power_max;
             else if (prop == XM_BATT_INPUT_SUSPEND) val = m->input_suspend;
+            else if (prop == XM_PROP_SMART_CHG) val = m->smart_chg_val;
         } else if (opcode == BATTMGR_XM_PROPERTY_SET) {
-            if (prop == XM_BATT_AUTHENTIC) m->fg_auth[0] = inval;
-            else if (prop == XM_BATT_SLAVE_AUTHENTIC) m->fg_auth[1] = inval;
+            if (prop == XM_BATT_INPUT_SUSPEND) {
+                m->input_suspend_write_count++;
+                assert(0 && "XM_BATT_INPUT_SUSPEND (0x2a) MUST NEVER BE WRITTEN!");
+            }
+            if (prop == XM_BATT_AUTHENTIC) {
+                if (inval == 0U) m->fg_auth_zero_writes++;
+                m->fg_auth[0] = inval;
+            }
+            else if (prop == XM_BATT_SLAVE_AUTHENTIC) {
+                if (inval == 0U) m->fg_auth_zero_writes++;
+                m->fg_auth[1] = inval;
+            }
+            else if (prop == XM_PROP_SMART_CHG) {
+                if (m->smart_chg_writes < 16) m->smart_chg_write_log[m->smart_chg_writes] = inval;
+                m->smart_chg_writes++;
+                /* Simulate SM8550 ADSP: if NAV unsupported, 0x03 stays 0 while GLOBAL 0x11 sticks */
+                uint32_t lo = inval & 0xFFFFU;
+                if (m->smart_chg_nav_unsupported && (lo == 0x03U || lo == 0x02U)) {
+                    /* firmware ignores NAV write */
+                } else {
+                    m->smart_chg_val = inval;
+                }
+            }
             else if (prop == XM_BATT_VDM_CMD_CHARGER_VERSION) { m->vdm_write_count++; m->uvdm_state = 1U; }
             else if (prop == XM_BATT_VDM_CMD_CHARGER_VOLTAGE) { m->vdm_write_count++; m->uvdm_state = 2U; }
             else if (prop == XM_BATT_VDM_CMD_CHARGER_TEMP)    { m->vdm_write_count++; m->uvdm_state = 3U; }
@@ -358,6 +422,9 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
     }
 
     if (owner == PMIC_GLINK_OWNER_USBC && opcode == UC_UCSI_READ_BUF_REQ) {
+        if (m->ucsi_first_read_ms == 0ULL) {
+            m->ucsi_first_read_ms = m->now_ms;
+        }
         uint32_t blen = m->buf_len ? m->buf_len : UCSI_BUF_V1_SIZE;
         uint32_t cci_out = m->cci;
         if ((cci_out & UCSI_CCI_BUSY) == 0U && m->pending_conn_change) {
@@ -411,6 +478,9 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             } else {
                 m->ack_ci_count++;
                 m->pending_conn_change = 0;
+                if (m->keep_conn_change_until_ack) {
+                    m->conn_status &= 0xFFFF0000U;
+                }
                 m->cci = UCSI_CCI_ACK_COMPLETE;
             }
         } else if (cmd_id == UCSI_CMD_SET_NTFY_ENABLE) {
@@ -436,7 +506,9 @@ static int mock_send(void *ctx, const uint8_t *buf, uint32_t len) {
             m->awaiting_ack = 1;
             memset(m->msg_in, 0, sizeof(m->msg_in));
             wr_le32(m->msg_in + 0, m->conn_status);
-            m->conn_status &= 0xFFFF0000U; /* clear status-change bits on read */
+            if (!m->keep_conn_change_until_ack) {
+                m->conn_status &= 0xFFFF0000U; /* clear status-change bits on read */
+            }
             m->cci = UCSI_CCI_COMMAND_COMPLETE | (9U << 8);
         } else if (cmd_id == UCSI_CMD_SET_UOR) {
             assert(ctrl == UCSI_CMD_SET_UOR_DFP(1U));
@@ -883,6 +955,289 @@ static void test_dual_fg_and_vdm_crypto(void) {
     assert(memcmp(dig, exp, 32) == 0);
 }
 
+/* ============================================================================
+ * Test 7: UniXNU-sheng#174 AC Debounce, Non-PD Wattage, Health/SOH, NOTIF format
+ * ========================================================================== */
+static void test_pr174_ac_debounce_nonpd_watts_health_soh(void) {
+    /* 1. Direct unit check of non-PD wattage sanity (UniXNU-sheng#147) */
+    {
+        WINSHENG_BATTMGR_SNAPSHOT ws;
+        memset(&ws, 0, sizeof(ws));
+        ws.UsbOnline = 1U;
+        ws.RealType = WINSHENG_USB_TYPE_SDP; ws.UsbVoltageMv = 5000U; ws.UsbCurrentMa = 900U; ws.UsbInputLimitMa = 900U;
+        assert(bm_compute_adapter_watts(&ws, 33U) == 5U);
+        ws.RealType = WINSHENG_USB_TYPE_DCP; ws.UsbVoltageMv = 5000U; ws.UsbCurrentMa = 0U; ws.UsbInputLimitMa = 2000U;
+        assert(bm_compute_adapter_watts(&ws, 33U) == 10U);
+        ws.RealType = WINSHENG_USB_TYPE_PD_PPS; ws.UsbVoltageMv = 9000U; ws.UsbCurrentMa = 1000U; ws.UsbInputLimitMa = 3000U;
+        assert(bm_compute_adapter_watts(&ws, 120U) == 120U);
+        ws.RealType = WINSHENG_USB_TYPE_PD; ws.UsbVoltageMv = 9000U; ws.UsbCurrentMa = 2000U; ws.UsbInputLimitMa = 3000U;
+        assert(bm_compute_adapter_watts(&ws, 0U) == 27U);
+        ws.UsbInputLimitMa = 0U;
+        assert(bm_compute_adapter_watts(&ws, 0U) == 18U);
+    }
+
+    /* 2. Live reactor test: NOTIF wire format, Health/SOH, Non-PD wattage, AC debounce */
+    MockEnv m;
+    memset(&m, 0, sizeof(m));
+    m.version = 0x0200U;
+    m.buf_len = UCSI_BUF_V2_SIZE;
+    m.usb_online = 1U;
+    m.usb_type = WINSHENG_USB_TYPE_SDP;
+    m.usb_adap_type = WINSHENG_USB_TYPE_SDP;
+    m.real_type = WINSHENG_USB_TYPE_SDP;
+    m.usb_volt_override_uv = 5000000U;
+    m.usb_curr_override_ua = 900000U;
+    m.usb_ulim_ua = 900000U;
+    m.power_max = 33U; /* stale firmware 33W on 5V Mac USB */
+    m.batt_health = 1U; /* Good */
+    m.batt_soh = 94U;
+    m.fg_auth[0] = 1U;
+    m.fg_auth[1] = 1U;
+    m.conn_status = make_conn_status(UCSI_PWR_OPMODE_DEFAULT, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+
+    BM_IO_OPS ops;
+    init_ops(&ops, &m);
+    BM_CLIENT cli;
+    bm_client_init(&cli, &ops);
+    bm_reactor_start(&cli, m.now_ms);
+    WINSHENG_BATTMGR_SNAPSHOT snap;
+    memset(&snap, 0, sizeof(snap));
+
+    pump_reactor(&cli, &m, &snap, 2000ULL, NULL);
+    assert(m.notif_req_count >= 1);
+    assert(m.notif_req_bad == 0);
+    assert(m.input_suspend_write_count == 0);
+    assert(snap.Version == WINSHENG_BATTMGR_VERSION);
+    assert(snap.UsbOnline == 1U);
+    assert(snap.PowerMaxW == 5U); /* 5V * 0.9A = 4.5W -> 5W, overriding stale 33W */
+    assert((snap.ValidMask & WINSHENG_BM_VALID_HEALTH) != 0U);
+    assert(snap.Health == 1U);
+    assert(snap.SohPercent == 94U);
+
+    /* Transient 1->0 glitch without UCSI disconnect: first read MUST hold UsbOnline==1 */
+    m.usb_online = 0U;
+    bm_reactor_request_refresh(&cli, 0);
+    pump_reactor(&cli, &m, &snap, 200ULL, NULL);
+    assert(snap.UsbOnline == 1U);
+    assert(cli.ac_zero_streak == 1U);
+
+    /* Recovers before 2nd confirmation -> clears debounce, stays online */
+    m.usb_online = 1U;
+    pump_reactor(&cli, &m, &snap, 600ULL, NULL);
+    assert(snap.UsbOnline == 1U);
+    assert(cli.ac_zero_streak == 0U);
+
+    /* Real dropout without UCSI disconnect -> confirmed after 2 spaced (>=450ms) reads */
+    m.usb_online = 0U;
+    bm_reactor_request_refresh(&cli, 0);
+    pump_reactor(&cli, &m, &snap, 200ULL, NULL);
+    assert(snap.UsbOnline == 1U);
+    pump_reactor(&cli, &m, &snap, 650ULL, NULL);
+    assert(snap.UsbOnline == 0U);
+
+    /* Immediate 0->1 recovery on next refresh */
+    m.usb_online = 1U;
+    bm_reactor_request_refresh(&cli, 0);
+    pump_reactor(&cli, &m, &snap, 200ULL, NULL);
+    assert(snap.UsbOnline == 1U);
+
+    /* Explicit UCSI disconnect bypasses debounce immediately */
+    m.usb_online = 0U;
+    m.conn_status = make_conn_status(0, 0, 0, 0, 0, UCSI_CONSTAT_CHANGE_CONNECT);
+    m.pending_conn_change = 1;
+    mock_push_ucsi_ind(&m);
+    pump_reactor(&cli, &m, &snap, 200ULL, NULL);
+    assert(cli.ucsi_connected == 0U);
+    assert(snap.UsbOnline == 0U);
+}
+
+/* ============================================================================
+ * Test 8: UniXNU-sheng#174 SM8550 smart_chg (0x70) Opt-In Bypass State Machine
+ * ========================================================================== */
+static void test_pr174_smart_chg_bypass_state_machine(void) {
+    /* Case A: Default (charge_limit_pct == 0) -> ZERO writes to 0x70 */
+    {
+        MockEnv m;
+        memset(&m, 0, sizeof(m));
+        m.version = 0x0200U;
+        m.buf_len = UCSI_BUF_V2_SIZE;
+        m.usb_online = 1U;
+        m.fg_auth[0] = 1U;
+        m.fg_auth[1] = 1U;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+
+        BM_IO_OPS ops;
+        init_ops(&ops, &m);
+        BM_CLIENT cli;
+        bm_client_init(&cli, &ops);
+        bm_reactor_start(&cli, m.now_ms);
+        WINSHENG_BATTMGR_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+        pump_reactor(&cli, &m, &snap, 3000ULL, NULL);
+        assert(m.smart_chg_writes == 0);
+        assert(snap.ChargeInhibited == 0U);
+    }
+
+    /* Case B: NAV unsupported -> auto-fallback to GLOBAL (0x11), ChargeInhibited honest,
+     *         zero writes across unplug/replug, re-apply on ADSP reset, supersede 80->85, two-stage disable */
+    {
+        MockEnv m;
+        memset(&m, 0, sizeof(m));
+        m.version = 0x0200U;
+        m.buf_len = UCSI_BUF_V2_SIZE;
+        m.usb_online = 1U;
+        m.fg_auth[0] = 1U;
+        m.fg_auth[1] = 1U;
+        m.smart_chg_nav_unsupported = 1;
+        m.batt_curr_override_en = 1;
+        m.batt_curr_override_ua = -50000; /* +50mA <= 150mA => ChargeInhibited = 1 */
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, 0);
+
+        BM_IO_OPS ops;
+        init_ops(&ops, &m);
+        BM_CLIENT cli;
+        bm_client_init(&cli, &ops);
+        bm_reactor_set_charge_limit(&cli, 80U);
+        bm_reactor_start(&cli, m.now_ms);
+        WINSHENG_BATTMGR_SNAPSHOT snap;
+        memset(&snap, 0, sizeof(snap));
+
+        pump_reactor(&cli, &m, &snap, 4000ULL, NULL);
+        /* Tried NAV (80<<16)|0x03 first, read back 0, fell back to GLOBAL (80<<16)|0x11 */
+        assert(m.smart_chg_writes == 2);
+        assert(m.smart_chg_write_log[0] == ((80U << 16) | 0x03U));
+        assert(m.smart_chg_write_log[1] == ((80U << 16) | 0x11U));
+        assert(m.smart_chg_val == ((80U << 16) | 0x11U));
+        assert(snap.SmartChgRaw == ((80U << 16) | 0x11U));
+        /* Below threshold (65% < 80%): ChargeInhibited must stay 0 even at +50mA */
+        assert(snap.Percent < 80U);
+        assert(snap.ChargeInhibited == 0U);
+
+        /* At/above threshold (82% >= 80%) and <= 150mA -> ChargeInhibited == 1 */
+        m.fg1_rm_override = 3800000U;
+        m.fg2_rm_override = 3850000U;
+        bm_reactor_request_refresh(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 500ULL, NULL);
+        assert(snap.Percent >= 80U);
+        assert(snap.ChargeInhibited == 1U);
+
+        /* When actively charging (+1500mA > 150mA), ChargeInhibited must be 0 even >= 80% */
+        m.batt_curr_override_ua = -1500000;
+        bm_reactor_request_refresh(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 500ULL, NULL);
+        assert(snap.ChargeInhibited == 0U);
+        assert(m.smart_chg_writes == 2);
+
+        /* Unplug & replug: ZERO extra smart_chg writes! */
+        m.usb_online = 0U;
+        m.conn_status = make_conn_status(0, 0, 0, 0, 0, UCSI_CONSTAT_CHANGE_CONNECT);
+        m.pending_conn_change = 1;
+        mock_push_ucsi_ind(&m);
+        pump_reactor(&cli, &m, &snap, 1000ULL, NULL);
+        assert(snap.UsbOnline == 0U);
+        assert(m.smart_chg_writes == 2);
+
+        m.usb_online = 1U;
+        m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, UCSI_CONSTAT_CHANGE_CONNECT);
+        m.pending_conn_change = 1;
+        mock_push_ucsi_ind(&m);
+        pump_reactor(&cli, &m, &snap, 1000ULL, NULL);
+        assert(snap.UsbOnline == 1U);
+        assert(m.smart_chg_writes == 2);
+
+        /* ADSP resets smart_chg to 0 while online -> re-applies once (using cached GLOBAL mode) */
+        m.smart_chg_val = 0U;
+        bm_reactor_request_refresh(&cli, 0);
+        pump_reactor(&cli, &m, &snap, 2000ULL, NULL);
+        assert(m.smart_chg_writes == 3);
+        assert(m.smart_chg_write_log[2] == ((80U << 16) | 0x11U));
+        assert(m.smart_chg_val == ((80U << 16) | 0x11U));
+
+        /* Update threshold 80 -> 85 */
+        bm_reactor_set_charge_limit(&cli, 85U);
+        pump_reactor(&cli, &m, &snap, 2000ULL, NULL);
+        assert(m.smart_chg_writes == 4);
+        assert(m.smart_chg_write_log[3] == ((85U << 16) | 0x11U));
+
+        /* Two-stage disable: 0x10 (GLOBAL disable) then 0x00 (clear) */
+        bm_reactor_set_charge_limit(&cli, 0U);
+        pump_reactor(&cli, &m, &snap, 2500ULL, NULL);
+        assert(m.smart_chg_writes == 6);
+        assert(m.smart_chg_write_log[4] == 0x10U);
+        assert(m.smart_chg_write_log[5] == 0x00U);
+        assert(m.smart_chg_val == 0U);
+        assert(snap.ChargeInhibited == 0U);
+    }
+}
+
+/* ============================================================================
+ * Test 9: FG1 Delay / Never-Write-0 / Late Retry + UCSI Delay + Latch Dedup
+ * ========================================================================== */
+static void test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch(void) {
+    /* 1. UCSI 1.10 with features==0 preserves full base notification mask (UniXNU QcomUcsi.h) */
+    assert(bm_ucsi_supported_ntfy(0x0110U, 0x0000U) == 0xdbe70000ULL);
+    assert(bm_ucsi_supported_ntfy(0x0200U, 0x0000U) == (0xdbe70000ULL | UCSI_NTFY_SINK_PATH_STS_CHANGE));
+
+    /* 2. Delayed UCSI start (1500ms), delayed FG1 start (2500ms), FG1 mismatch never writes 0,
+     *    late retry recovers FG1 cleanly, and connect_change_latched deduplicates attach_gen. */
+    MockEnv m;
+    memset(&m, 0, sizeof(m));
+    m.now_ms = 100ULL;
+    m.version = 0x0200U;
+    m.buf_len = UCSI_BUF_V2_SIZE;
+    m.usb_online = 0U;
+    m.fg_auth[0] = 0U;
+    m.fg_auth[1] = 0U;
+    m.fg1_corrupt_left = 10; /* Fail all 10 boot-time FG1 attempts; 11th (late retry) succeeds */
+    m.keep_conn_change_until_ack = 1;
+    m.conn_status = make_conn_status(0, 0, 0, 0, 0, 0);
+
+    BM_IO_OPS ops;
+    init_ops(&ops, &m);
+    BM_CLIENT cli;
+    bm_client_init(&cli, &ops);
+    bm_reactor_set_fixed_seed(&cli, 7);
+    bm_reactor_set_ucsi_delay(&cli, 1500U);
+    bm_reactor_set_fg_init_delay(&cli, 2500U);
+    bm_reactor_start(&cli, m.now_ms);
+    WINSHENG_BATTMGR_SNAPSHOT snap;
+    memset(&snap, 0, sizeof(snap));
+
+    /* At +1200ms: battmgr refresh has already run, UCSI has NOT started yet, FG1 has NOT started yet */
+    pump_reactor(&cli, &m, &snap, 1200ULL, NULL);
+    assert(m.ucsi_first_read_ms == 0ULL);
+    assert(m.fg1_first_digest_ms == 0ULL);
+    assert(snap.Percent == 65U);
+
+    /* Advance past 1500ms and 2500ms (10 failed FG1 tries x 1600ms + 500ms settle + 1400ms FG2 = ~20.4s):
+     * UCSI starts >= 1600ms, FG1 starts >= 2600ms, NEVER writes 0, and FG2 still succeeds! */
+    pump_reactor(&cli, &m, &snap, 21000ULL, NULL);
+    assert(m.ucsi_first_read_ms >= 1600ULL);
+    assert(m.fg1_first_digest_ms >= 2600ULL);
+    assert(m.fg_auth_zero_writes == 0);
+    assert(m.fg_auth[0] == 0U);
+    assert(m.fg_auth[1] == 1U);
+    assert(cli.fg_failed[0] == 1U);
+
+    /* Attach charger with persistent CONNECT_CHANGE until ACK_CI:
+     *  - attach_gen bumps by EXACTLY 1 (not 2!)
+     *  - late FG1 retry fires and recovers FG1 (fg1_corrupt_left == 0 now)! */
+    uint32_t gen_before = cli.attach_gen;
+    m.usb_online = 1U;
+    m.conn_status = make_conn_status(UCSI_PWR_OPMODE_PD, 1, 0, 1, UCSI_PARTNER_DFP, UCSI_CONSTAT_CHANGE_CONNECT);
+    m.pending_conn_change = 1;
+    mock_push_ucsi_ind(&m);
+
+    pump_reactor(&cli, &m, &snap, 5000ULL, NULL);
+    assert(m.strict_ack_violation == 0);
+    assert(cli.attach_gen == gen_before + 1U);
+    assert(m.fg_auth_zero_writes == 0);
+    assert(m.fg_auth[0] == 1U);
+    assert(m.fg_auth[1] == 1U);
+    assert(snap.Authentic == 1U);
+    assert(snap.SlaveAuthentic == 1U);
+}
+
 int main(void) {
     test_ucsi_strict_654_and_no_pan_en();
     test_mipps_120w_full_ordering_and_concurrent_ucsi();
@@ -890,6 +1245,9 @@ int main(void) {
     test_disconnect_cancellation_and_replug();
     test_sdp_cdp_icl_stale_retention_and_kbd();
     test_dual_fg_and_vdm_crypto();
-    printf("PASS: test_battmgr_ucsi_host (Non-blocking UCSI 6.5.4 + SET_UOR + MiPPS 120W + Guards + Cancel + SDP/CDP ICL + Stale Retention)\n");
+    test_pr174_ac_debounce_nonpd_watts_health_soh();
+    test_pr174_smart_chg_bypass_state_machine();
+    test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch();
+    printf("PASS: test_battmgr_ucsi_host (All 9 suites: UCSI 6.5.4 + SET_UOR + MiPPS 120W + PR#174 AC Debounce/Non-PD/Health/SmartChg + FG1 Delay/LateRetry + UCSI Delay/Latch)\n");
     return 0;
 }
