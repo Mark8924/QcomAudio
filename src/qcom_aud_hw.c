@@ -3427,6 +3427,8 @@ static VOID DumpPm8550bChargerSpmi(const char *tag) {
     static const uint8_t kPm8550bPages[8] = { 0x26U, 0x27U, 0x28U, 0x29U, 0x2bU, 0x2cU, 0x2dU, 0x90U };
     static const uint8_t kStdRegs[4]      = { 0x06U, 0x0aU, 0x40U, 0x44U };
     static const uint8_t kTypecCidRegs[4] = { 0x0eU, 0x48U, 0x80U, 0x84U };
+    static const uint8_t kTypecIrqRegs[4] = { 0x10U, 0x14U, 0x18U, 0x1cU };
+    static const uint8_t kTypecExtRegs[4] = { 0x4cU, 0x50U, 0x5eU, 0x62U };
     static const uint8_t kTypecLpdRegs[4] = { 0x68U, 0x6cU, 0x70U, 0x74U };
     static const uint8_t kSdamRegs[4]     = { 0x40U, 0x44U, 0x5cU, 0x60U };
 
@@ -3486,8 +3488,10 @@ static VOID DumpPm8550bChargerSpmi(const char *tag) {
     for (uint32_t k = 0; k < 8U; k++) {
         DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, kPm8550bPages[k], kStdRegs);
     }
-    /* Extra Type-C CID/status + LPD/Water/SBU regs (0x2b0e, 0x2b48, 0x2b68..0x2b77, 0x2b80..0x2b87) */
+    /* Extra Type-C CID/status + IRQ + ExitState/LPD/Water/SBU regs (0x2b0e..0x2b87) */
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecCidRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecIrqRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecExtRegs);
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecLpdRegs);
 
     /* PMIC2 (sid=2) GPIO2 (0x89 usb-switch) and GPIO3 (0x8a wls-load-switch) from adsp_dtb wls_chg_cfg */
@@ -3812,6 +3816,9 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
     ULONG initUlogAttempts = 0U;
     ULONG initUlogLastTick = 0U;
     ULONG pmicObsDumps = 0U;
+    uint64_t reactorStartMs = 0ULL;
+    BOOLEAN periodic25Done = FALSE;
+    BOOLEAN periodic55Done = FALSE;
     uint32_t prevPct = 0xFFFFFFFFU, prevUsb = 0xFFFFFFFFU, prevSt = 0xFFFFFFFFU;
     uint32_t prevPdVer = 0xFFFFFFFFU, prevFast = 0xFFFFFFFFU, prevPmax = 0xFFFFFFFFU;
 
@@ -3883,11 +3890,14 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             initUlogLastTick = 0U;
             pmicObsDumps = 0U;
             pollTicks = 0U;
+            reactorStartMs = BmIoNowMs(Hw);
+            periodic25Done = FALSE;
+            periodic55Done = FALSE;
             prevPct = 0xFFFFFFFFU; prevUsb = 0xFFFFFFFFU; prevSt = 0xFFFFFFFFU;
             prevPdVer = 0xFFFFFFFFU; prevFast = 0xFFFFFFFFU; prevPmax = 0xFFFFFFFFU;
             RtlZeroMemory(&snap, sizeof(snap));
             bm_client_init(&cli, &ops);
-            bm_reactor_start(&cli, BmIoNowMs(Hw));
+            bm_reactor_start(&cli, reactorStartMs);
             QcomAudLogFmt("[BATTMGR] gen=%ld reactor started (pmic_rcid=%u ri=%u ulog=%d/%d)\r\n",
                           curGen, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt,
                           Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0);
@@ -3965,7 +3975,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 }
 
                 /* Capture initial ADSP charger_pd ULOG once PMIC_LOGS_ADSP_APPS opens */
-                if (!initUlogDone && ulogDumps < 4U && initUlogAttempts < 12U) {
+                if (!initUlogDone && ulogDumps < 8U && initUlogAttempts < 12U) {
                     if (Hw->Glink.ulog_opened_local && Hw->Glink.ulog_opened_remote) {
                         if (initUlogLastTick == 0U || (pollTicks - initUlogLastTick) >= 2U) {
                             initUlogLastTick = pollTicks;
@@ -3984,9 +3994,20 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                                       Hw->Glink.ulog_riid_cnt);
                         QcomAudLogFlush();
                     }
-                } else if (initUlogDone && snap.UsbOnline == 0U && pollTicks == 6U && ulogDumps < 4U) {
-                    if (DumpAdspChargerUlogOp(Hw, "LATER_USB0", PMIC_ULOG_GET_REQ, 160U) > 0U) {
-                        ulogDumps++;
+                } else if (initUlogDone && snap.UsbOnline == 0U && ulogDumps < 8U) {
+                    uint64_t elapsedMs = (nowMs >= reactorStartMs) ? (nowMs - reactorStartMs) : 0ULL;
+                    if (!periodic25Done && elapsedMs >= 25000ULL) {
+                        periodic25Done = TRUE;
+                        DumpPm8550bChargerSpmi("PERIODIC_25");
+                        if (DumpAdspChargerUlogOp(Hw, "PERIODIC_25", PMIC_ULOG_GET_REQ, 200U) > 0U) {
+                            ulogDumps++;
+                        }
+                    } else if (!periodic55Done && elapsedMs >= 55000ULL) {
+                        periodic55Done = TRUE;
+                        DumpPm8550bChargerSpmi("PERIODIC_55");
+                        if (DumpAdspChargerUlogOp(Hw, "PERIODIC_55", PMIC_ULOG_GET_REQ, 200U) > 0U) {
+                            ulogDumps++;
+                        }
                     }
                 }
             }
