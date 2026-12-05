@@ -82,21 +82,28 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define SZ_APPS_SMMU            0x00100000U
 #define AUDIO_SMMU_SID_BITS     (1ULL << 32)
 
-/* SM8550 SPMI PMIC Arbiter v7 (STRICTLY READ-ONLY Observer diagnostic dump;
- * NEVER map PA_SPMI_CHNLS 0x0C500000 so zero SPMI writes are possible) */
+/* SM8550 SPMI PMIC Arbiter v7:
+ *  - Read-only Observer for PM8550B diagnostics (PA_SPMI_OBSRVR 0x0C440000).
+ *  - Narrow single-page APPS EE=0 channel write ONLY for PMK8550 SDAM32 (s0 p7f reg 0x5e)
+ *    before ADSP PAS reset so charger_pd takes warm-boot chgpd_boot_reason=2 instead of
+ *    running HW_Init's destructive LegacyCable SetPortRole(3) Type-C disable (0V deadlock). */
 #define PA_SPMI_CORE            0x0C400000ULL
 #define SZ_SPMI_CORE            0x00003000U
 #define PA_SPMI_CNFG            0x0C42D000ULL
 #define SZ_SPMI_CNFG            0x00004000U
 #define PA_SPMI_OBSRVR          0x0C440000ULL
+#define PA_SPMI_CHNLS           0x0C500000ULL
 #define SPMI_ARB_V7_MIN         0x70000000U
 #define SPMI_ARB_V8_MIN         0x80000000U
 #define SPMI_FEATURES_OFF       0x0004U
 #define SPMI_APID_MAP_OFF       0x2000U
 #define SPMI_OBS_STRIDE         0x0020U
+#define SPMI_CHNL_STRIDE        0x1000U
 #define SPMI_OBS_CMD_OFF        0x0000U
 #define SPMI_OBS_STATUS_OFF     0x0008U
+#define SPMI_CHNL_WDATA0_OFF    0x0010U
 #define SPMI_OBS_RDATA0_OFF     0x0018U
+#define SPMI_OP_EXT_WRITEL      0U
 #define SPMI_OP_EXT_READL       1U
 
 /* sheng 6x CS35L43: QUP2 SE0 (0x00880000, bot @0x40..0x42) & QUP1 SE5 (0x00A94000, top @0x40..0x42) */
@@ -1402,6 +1409,7 @@ static VOID NotifyAdspOwnerHandover(VOID) {
 }
 
 static VOID DumpPm8550bChargerSpmi(const char *tag);
+static VOID PrepareSdamBootReasonForAdsp(VOID);
 
 static BOOLEAN BootAdspFresh(VOID) {
     static const PCWSTR kFwDirs[] = {
@@ -1549,6 +1557,10 @@ static BOOLEAN BootAdspFresh(VOID) {
     }
     /* Strictly READ-ONLY SPMI snapshot right BEFORE ADSP charger_pd boots (while still charging!) */
     DumpPm8550bChargerSpmi("PRE-ADSP");
+    /* Advance APPS-owned PMK8550 SDAM32 0x7f5e (0x01 -> 0x11) while ADSP is still in reset so
+     * battman_update_boot_reason advances chgpd_boot_reason 1 -> 2 and HW_Init skips
+     * PmSchgTypec_SetPortRole(3) (TYPEC_DISABLE_CMD) that deadlocks PM8550B Type-C at 0V. */
+    PrepareSdamBootReasonForAdsp();
 
     (void)ScmCall64(0x42000205ULL, 1ULL, PAS_ID_ADSP, 0ULL, 0ULL, 0ULL, &r0, &r1);
     QcomAudLogFmt("[PIL] PAS_AUTH_AND_RESET(1) r0=0x%llx r1=0x%llx\r\n", r0, r1);
@@ -3744,6 +3756,81 @@ out:
     QcomAudLogFlush();
 }
 
+/* Advance APPS-owned PMK8550 SDAM32 reg 0x5e (s0 0x7f5e) from 0x01 -> 0x11 while ADSP is in reset.
+ * Maps ONLY the single 4 KiB EE=0 channel page for s0 p7f after verifying owner==0 and SDAM type 0x2e/0x01. */
+static VOID PrepareSdamBootReasonForAdsp(VOID) {
+    volatile uint8_t *core = MapIo(PA_SPMI_CORE, SZ_SPMI_CORE);
+    volatile uint8_t *cnfg = MapIo(PA_SPMI_CNFG, SZ_SPMI_CNFG);
+    volatile uint8_t *obs  = NULL;
+    volatile uint8_t *chn  = NULL;
+    SIZE_T obsSz = 0U;
+
+    if (!core || !cnfg) goto out;
+
+    uint32_t ver   = Rd32(core, 0x0000U);
+    uint32_t apids = Rd32(core, SPMI_FEATURES_OFF) & 0x7FFU;
+    if (ver < SPMI_ARB_V7_MIN || ver >= SPMI_ARB_V8_MIN || apids == 0U || apids > 1024U) goto out;
+
+    obsSz = ((SIZE_T)SPMI_OBS_STRIDE * (SIZE_T)apids + 0xFFFU) & ~(SIZE_T)0xFFFU;
+    obs = MapIo(PA_SPMI_OBSRVR, obsSz);
+    if (!obs) goto out;
+
+    int apid = SpmiObsFindApid(core, cnfg, apids, (0U << 8) | 0x7fU);
+    if (apid < 0) {
+        QcomAudLogFmt("[PMIC-FIX] s0 p7f APID not found\r\n");
+        goto out;
+    }
+    uint32_t owner = Rd32(cnfg, 4U * (uint32_t)apid) & 7U;
+    uint8_t ptype = 0U, psub = 0U, cur = 0U;
+    if (!SpmiObsRead8(obs, obsSz, apid, 0x04U, &ptype) ||
+        !SpmiObsRead8(obs, obsSz, apid, 0x05U, &psub) ||
+        !SpmiObsRead8(obs, obsSz, apid, 0x5eU, &cur)) {
+        QcomAudLogFmt("[PMIC-FIX] s0 p7f apid=%d observer read failed\r\n", apid);
+        goto out;
+    }
+    if (owner != 0U || ptype != 0x2eU || psub != 0x01U) {
+        QcomAudLogFmt("[PMIC-FIX] s0 p7f apid=%d skipped (owner=%u t=%02x/%02x val=0x%02x)\r\n",
+                      apid, owner, (uint32_t)ptype, (uint32_t)psub, (uint32_t)cur);
+        goto out;
+    }
+    if (cur != 0x01U) {
+        QcomAudLogFmt("[PMIC-FIX] s0 p7f apid=%d 0x7f5e already 0x%02x (no write needed)\r\n",
+                      apid, (uint32_t)cur);
+        goto out;
+    }
+
+    chn = MapIo(PA_SPMI_CHNLS + (uint64_t)(uint32_t)apid * (uint64_t)SPMI_CHNL_STRIDE, SPMI_CHNL_STRIDE);
+    if (!chn) {
+        QcomAudLogFmt("[PMIC-FIX] s0 p7f apid=%d MapIo chnl failed\r\n", apid);
+        goto out;
+    }
+    Wr32(chn, SPMI_CHNL_WDATA0_OFF, 0x11U);
+    Wr32(chn, SPMI_OBS_CMD_OFF, (SPMI_OP_EXT_WRITEL << 27) | (0x5eU << 4));
+    uint32_t st = 0U;
+    BOOLEAN wrOk = FALSE;
+    for (uint32_t t = 0; t < 1000U; t++) {
+        st = Rd32(chn, SPMI_OBS_STATUS_OFF);
+        if ((st & 1U) != 0U) {
+            wrOk = ((st & 0xFEU) == 0U);
+            break;
+        }
+        KeStallExecutionProcessor(5U);
+    }
+    UnmapIo(&chn, SPMI_CHNL_STRIDE);
+
+    uint8_t after = 0xEEU;
+    (void)SpmiObsRead8(obs, obsSz, apid, 0x5eU, &after);
+    QcomAudLogFmt("[PMIC-FIX] s0 p7f apid=%d 0x7f5e: 0x%02x -> 0x%02x (wrOk=%u st=0x%x)\r\n",
+                  apid, (uint32_t)cur, (uint32_t)after, wrOk ? 1U : 0U, st);
+
+out:
+    UnmapIo(&chn, SPMI_CHNL_STRIDE);
+    UnmapIo(&obs, obsSz);
+    UnmapIo(&cnfg, SZ_SPMI_CNFG);
+    UnmapIo(&core, SZ_SPMI_CORE);
+    QcomAudLogFlush();
+}
+
 /* Send a request on PMIC_LOGS_ADSP_APPS and wait for one reply into outBuf (<= outCap). */
 static uint32_t UlogTransact(QCOM_AUD_HW *Hw, const uint8_t *req, uint32_t reqLen,
                              uint8_t *outBuf, uint32_t outCap) {
@@ -4419,7 +4506,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.9.0 starting (AudioReach + SMP2P master-kernel + TWRP/UniXNU RPMh USB PHY rails + IPCRTR/PD-Mapper + Immediate UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W Reactor) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.10.0 starting (SDAM32 0x7f5e Type-C 0V fix + AudioReach + SMP2P + RPMh USB PHY rails + IPCRTR/PD-Mapper + UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
