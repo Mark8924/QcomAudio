@@ -1557,9 +1557,9 @@ static BOOLEAN BootAdspFresh(VOID) {
     }
     /* Strictly READ-ONLY SPMI snapshot right BEFORE ADSP charger_pd boots (while still charging!) */
     DumpPm8550bChargerSpmi("PRE-ADSP");
-    /* Advance APPS-owned PMK8550 SDAM32 0x7f5e (0x01 -> 0x11) while ADSP is still in reset so
-     * battman_update_boot_reason advances chgpd_boot_reason 1 -> 2 and HW_Init skips
-     * PmSchgTypec_SetPortRole(3) (TYPEC_DISABLE_CMD) that deadlocks PM8550B Type-C at 0V. */
+    /* Set APPS-owned PMK8550 SDAM32 0x7f5e -> 0x31 (os_type=1, chgpd_boot_reason=3) while ADSP is in reset:
+     *  - Skips HW_Init's destructive LegacyCable SetPortRole(3) (requires br==1) that deadlocks Type-C at 0V.
+     *  - Avoids LPM/PE SSR/PDR forced PD Hard Reset (requires br==2) that drops VBUS during PD attach. */
     PrepareSdamBootReasonForAdsp();
 
     (void)ScmCall64(0x42000205ULL, 1ULL, PAS_ID_ADSP, 0ULL, 0ULL, 0ULL, &r0, &r1);
@@ -3793,7 +3793,7 @@ static VOID PrepareSdamBootReasonForAdsp(VOID) {
                       apid, owner, (uint32_t)ptype, (uint32_t)psub, (uint32_t)cur);
         goto out;
     }
-    if (cur != 0x01U) {
+    if (cur != 0x01U && cur != 0x11U && cur != 0x21U) {
         QcomAudLogFmt("[PMIC-FIX] s0 p7f apid=%d 0x7f5e already 0x%02x (no write needed)\r\n",
                       apid, (uint32_t)cur);
         goto out;
@@ -3804,7 +3804,7 @@ static VOID PrepareSdamBootReasonForAdsp(VOID) {
         QcomAudLogFmt("[PMIC-FIX] s0 p7f apid=%d MapIo chnl failed\r\n", apid);
         goto out;
     }
-    Wr32(chn, SPMI_CHNL_WDATA0_OFF, 0x11U);
+    Wr32(chn, SPMI_CHNL_WDATA0_OFF, 0x31U);
     Wr32(chn, SPMI_OBS_CMD_OFF, (SPMI_OP_EXT_WRITEL << 27) | (0x5eU << 4));
     uint32_t st = 0U;
     BOOLEAN wrOk = FALSE;
@@ -4506,7 +4506,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.10.0 starting (SDAM32 0x7f5e Type-C 0V fix + AudioReach + SMP2P + RPMh USB PHY rails + IPCRTR/PD-Mapper + UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.11.0 starting (SDAM32 0x7f5e=0x31 Type-C 0V & PD-HardReset fix + AudioReach + SMP2P + RPMh USB PHY rails + IPCRTR/PD-Mapper + UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -4552,7 +4552,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     hw->Muted[1]      = FALSE;
     hw->CaptureProbeMode = QcomAudReadRegDword(L"CaptureProbeMode", 0U);
     hw->InspectSpkProtFw = QcomAudReadRegDword(L"InspectSpkProtFw", 0U);
-    hw->UcsiStartDelayMs = QcomAudReadRegDword(L"UcsiStartDelayMs", 0U);
+    hw->UcsiStartDelayMs = QcomAudReadRegDword(L"UcsiStartDelayMs", 1500U);
     hw->FgInitDelayMs    = QcomAudReadRegDword(L"FgInitDelayMs", 2500U);
     hw->ChargeLimitPct   = QcomAudReadRegDword(L"ChargeLimitPct", 0U);
     QcomAudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u UcsiStartDelayMs=%u FgInitDelayMs=%u ChargeLimitPct=%u\r\n",
