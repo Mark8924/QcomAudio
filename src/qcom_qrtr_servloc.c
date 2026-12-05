@@ -215,6 +215,23 @@ void qaud_qrtr_init(QAUD_QRTR *q, QAUD_QRTR_SEND_FN send_fn, QAUD_QRTR_LOG_FN lo
     q->local_count       = 1U;
 }
 
+int qaud_qrtr_add_local(QAUD_QRTR *q, uint32_t service, uint32_t instance, uint32_t port) {
+    if (!q || q->local_count >= QAUD_QRTR_MAX_LOCAL) return -1;
+    uint32_t idx = q->local_count++;
+    q->local[idx].service  = service;
+    q->local[idx].instance = instance;
+    q->local[idx].port     = port;
+    if (q->hello_received && service != 0U) {
+        qr_announce(q, idx);
+    }
+    return 0;
+}
+
+int qaud_qrtr_send_data(QAUD_QRTR *q, uint32_t from_port, uint32_t dst_node, uint32_t dst_port,
+                        const uint8_t *data, uint32_t length) {
+    return qr_emit(q, QAUD_QRTR_DATA, from_port, dst_node, dst_port, data, length);
+}
+
 void qaud_qrtr_start(QAUD_QRTR *q) {
     if (!q || q->hello_sent) return;
     if (qr_control(q, QAUD_QRTR_HELLO, NULL) == 0) {
@@ -252,6 +269,8 @@ int qaud_qrtr_receive(QAUD_QRTR *q, const uint8_t *packet, uint32_t length) {
                     q->log_fn(q->ctx, msg);
                 }
             }
+        } else if (q->data_fn) {
+            q->data_fn(q->ctx, dst_port, src_node, src_port, data, size);
         }
         if (confirm != 0U) {
             uint32_t words[4];
@@ -289,6 +308,16 @@ int qaud_qrtr_receive(QAUD_QRTR *q, const uint8_t *packet, uint32_t length) {
                 q->remote[q->remote_count].node     = nd;
                 q->remote[q->remote_count].port     = pt;
                 q->remote_count++;
+                if (q->log_fn && q->remote_count <= 24U) {
+                    char msg[112];
+                    qr_snprintf(msg, sizeof(msg) - 1U, "[QRTR] REMOTE #%u svc=%u ins=0x%x node=%u port=%u\r\n",
+                                (unsigned)q->remote_count, (unsigned)svc, (unsigned)ins, (unsigned)nd, (unsigned)pt);
+                    msg[sizeof(msg) - 1U] = 0;
+                    q->log_fn(q->ctx, msg);
+                }
+                if (q->new_svc_fn) {
+                    q->new_svc_fn(q->ctx, svc, ins, nd, pt);
+                }
             }
         }
         break;

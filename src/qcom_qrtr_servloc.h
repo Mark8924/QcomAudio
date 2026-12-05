@@ -16,7 +16,7 @@ extern "C" {
 #define QAUD_QRTR_HEADER          32U
 #define QAUD_QRTR_PORT_CTRL       0xFFFFFFFEU
 #define QAUD_QRTR_NODE_BROADCAST  0xFFFFFFFFU
-#define QAUD_QRTR_MAX_LOCAL       8U
+#define QAUD_QRTR_MAX_LOCAL       16U
 #define QAUD_QRTR_MAX_REMOTE      64U
 
 #define QAUD_QRTR_DATA            1U
@@ -39,6 +39,10 @@ extern "C" {
 typedef struct _QAUD_QRTR QAUD_QRTR;
 typedef int  (*QAUD_QRTR_SEND_FN)(void *ctx, const uint8_t *pkt, uint32_t len);
 typedef void (*QAUD_QRTR_LOG_FN)(void *ctx, const char *line);
+typedef void (*QAUD_QRTR_DATA_FN)(void *ctx, uint32_t dst_port, uint32_t src_node,
+                                  uint32_t src_port, const uint8_t *data, uint32_t len);
+typedef void (*QAUD_QRTR_NEW_SVC_FN)(void *ctx, uint32_t svc, uint32_t ins,
+                                     uint32_t node, uint32_t port);
 
 typedef struct _QAUD_QRTR_LOCAL_SVC {
     uint32_t service;
@@ -58,9 +62,11 @@ struct _QAUD_QRTR {
     uint32_t remote_node;
     uint8_t  hello_sent;
     uint8_t  hello_received;
-    QAUD_QRTR_SEND_FN send_fn;
-    QAUD_QRTR_LOG_FN  log_fn;
-    void             *ctx;
+    QAUD_QRTR_SEND_FN    send_fn;
+    QAUD_QRTR_LOG_FN     log_fn;
+    QAUD_QRTR_DATA_FN    data_fn;
+    QAUD_QRTR_NEW_SVC_FN new_svc_fn;
+    void                *ctx;
     QAUD_QRTR_LOCAL_SVC  local[QAUD_QRTR_MAX_LOCAL];
     uint32_t local_count;
     QAUD_QRTR_REMOTE_SVC remote[QAUD_QRTR_MAX_REMOTE];
@@ -72,6 +78,9 @@ struct _QAUD_QRTR {
 };
 
 void qaud_qrtr_init(QAUD_QRTR *q, QAUD_QRTR_SEND_FN send_fn, QAUD_QRTR_LOG_FN log_fn, void *ctx);
+int  qaud_qrtr_add_local(QAUD_QRTR *q, uint32_t service, uint32_t instance, uint32_t port);
+int  qaud_qrtr_send_data(QAUD_QRTR *q, uint32_t from_port, uint32_t dst_node, uint32_t dst_port,
+                         const uint8_t *data, uint32_t length);
 void qaud_qrtr_start(QAUD_QRTR *q);
 int  qaud_qrtr_receive(QAUD_QRTR *q, const uint8_t *packet, uint32_t length);
 

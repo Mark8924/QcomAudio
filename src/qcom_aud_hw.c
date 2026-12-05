@@ -14,21 +14,16 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
-
-#ifndef _STDINT
-#define _STDINT
-typedef UINT8   uint8_t;
-typedef UINT16  uint16_t;
-typedef UINT32  uint32_t;
-typedef UINT64  uint64_t;
-typedef INT16   int16_t;
-typedef INT32   int32_t;
-#endif
+#include <stdint.h>
 
 #include "qcom_lpass_proto.h"
 #include "cirrus_fw.h"
 #include "qcom_battmgr_mipps.h"
 #include "qcom_qrtr_servloc.h"
+#include "qcom_tftp_qrtr.h"
+#include "qsh_als_proto.h"
+#include "qcom_fastrpc_proto.h"
+#include "qcom_fastrpc_listener.h"
 
 extern VOID  QcomSmcCall(ULONGLONG Regs[8]);
 extern ULONG QcomMmioRd32(const volatile VOID *Addr);
@@ -567,6 +562,11 @@ static BOOLEAN ScmCall64(ULONGLONG fid, ULONGLONG arginfo,
 #define MAX_ULOG_LOCAL_INTENTS    2U
 #define MAX_ULOG_REMOTE_INTENTS   8U
 #define ULOG_RX_PKT_MAX          8256U
+#define MAX_FRPC_LOCAL_INTENTS    4U
+#define MAX_FRPC_REMOTE_INTENTS   8U
+#define FRPC_RX_Q_CAP             8U
+#define FRPC_RX_PKT_MAX          256U
+#define FRPC_HEAP_BYTES          (256U * 1024U)
 
 /* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} */
 static const GUID kQcomAudGuidConsoleDisplayState = {
@@ -671,6 +671,28 @@ typedef struct _GLINK_CTX {
     uint8_t  ulog_rx_buf[ULOG_RX_PKT_MAX];
     uint32_t ulog_rx_len;
     BOOLEAN  ulog_rx_ready;
+
+    /* Logical channel 5: fastrpcglink-apps-dsp (SMMU-mapped compute-cb@3 sensorspd listener) */
+    BOOLEAN  frpc_open_sent;
+    BOOLEAN  frpc_opened_local;
+    BOOLEAN  frpc_opened_remote;
+    BOOLEAN  frpc_close_acked;
+    uint16_t frpc_lcid;
+    uint16_t frpc_rcid;
+
+    uint32_t frpc_riid_id[MAX_FRPC_REMOTE_INTENTS];
+    uint32_t frpc_riid_sz[MAX_FRPC_REMOTE_INTENTS];
+    BOOLEAN  frpc_riid_used[MAX_FRPC_REMOTE_INTENTS];
+    uint32_t frpc_riid_cnt;
+
+    uint8_t  frpc_liid_buf[MAX_FRPC_LOCAL_INTENTS][FRPC_RX_PKT_MAX];
+    uint32_t frpc_liid_off[MAX_FRPC_LOCAL_INTENTS];
+    uint32_t frpc_liid_cnt;
+
+    uint8_t  frpc_rx_q[FRPC_RX_Q_CAP][FRPC_RX_PKT_MAX];
+    uint32_t frpc_rx_len[FRPC_RX_Q_CAP];
+    uint32_t frpc_rx_head;
+    uint32_t frpc_rx_tail;
 
     BOOLEAN  awaiting_rsp;
     uint32_t expected_token;
@@ -797,6 +819,37 @@ struct _QCOM_AUD_HW {
     uint64_t            DrbgCounter;
     QAUD_QRTR           Qrtr;
     uint8_t             QrtrScratch[IPCRTR_RX_PKT_MAX];
+    QCOM_TFTP_SERVER    Tftp;
+    uint32_t            TftpLogs;
+    /* Shared ADSP QSH Ambient Light Sensor (SNS_CLIENT_SVC 400) -> \\Callback\\WinShengAlsLux */
+    PCALLBACK_OBJECT    AlsPubCb;
+    PCALLBACK_OBJECT    AlsReqCb;
+    PVOID               AlsReqReg;
+    uint32_t            AlsSvcNode;
+    uint32_t            AlsSvcPort;
+    uint16_t            AlsTxnId;
+    uint8_t             AlsSvcFound;
+    uint8_t             AlsSuidSent;
+    uint8_t             AlsSuidValid;
+    uint8_t             AlsEnabled;
+    QSH_SUID            AlsSuid;
+    uint32_t            AlsEvents;
+    uint32_t            AlsLastLux;
+    uint32_t            AlsLastAcc;
+    BOOLEAN             AlsHasLive;
+    /* SMMU-mapped FastRPC sensorspd listener (compute-cb@3 SID 0x1003/0x1063) */
+    APPS_SMMU_AUDIO_CTX FrpcSmmu;
+    uint8_t            *FrpcDmaVa;
+    uint64_t            FrpcDmaPa;
+    uint8_t            *FrpcHeapVa;
+    uint64_t            FrpcHeapPa;
+    uint8_t             FrpcStage; /* 0=idle,1=root,2=wait_sl,4=sns,6=init2,7=open_def,8=reg_def,9=next2,10=err */
+    uint8_t             FrpcTxPending;
+    uint32_t            FrpcOut0Off;
+    uint32_t            FrpcDefHandle;
+    QCOM_FASTRPC_MSG    FrpcMsg;
+    QCOM_FASTRPC_LISTENER FrpcLis;
+    uint32_t            FrpcLogs;
 };
 
 /* ============================================================================
@@ -1835,6 +1888,43 @@ static VOID OnIpcrtrPacketLocked(GLINK_CTX *g, const uint8_t *buf, uint32_t len)
     }
 }
 
+static uint32_t GlinkAdvertiseFrpcIntents(GLINK_CTX *g, uint32_t cnt) {
+    uint32_t added = 0U;
+    for (uint32_t i = 0; i < cnt && g->frpc_liid_cnt < MAX_FRPC_LOCAL_INTENTS; i++) {
+        uint32_t idx = g->frpc_liid_cnt++;
+        g->frpc_liid_off[idx] = 0U;
+        uint8_t pkt[16];
+        uint16_t cmd = GLINK_CMD_INTENT;
+        uint32_t c1 = 1U, sz = FRPC_RX_PKT_MAX, id = idx + 1U;
+        RtlCopyMemory(pkt + 0,  &cmd, 2);
+        RtlCopyMemory(pkt + 2,  &g->frpc_lcid, 2);
+        RtlCopyMemory(pkt + 4,  &c1, 4);
+        RtlCopyMemory(pkt + 8,  &sz, 4);
+        RtlCopyMemory(pkt + 12, &id, 4);
+        if (GlinkTxWriteRaw(g, pkt, 16U, NULL, 0U)) {
+            added++;
+        } else {
+            g->frpc_liid_cnt--;
+            break;
+        }
+    }
+    return added;
+}
+
+static VOID OnFrpcPacketLocked(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
+    if (!buf || len == 0U || len > FRPC_RX_PKT_MAX) return;
+    uint32_t nextTail = (g->frpc_rx_tail + 1U) % FRPC_RX_Q_CAP;
+    if (nextTail == g->frpc_rx_head) {
+        g->frpc_rx_head = (g->frpc_rx_head + 1U) % FRPC_RX_Q_CAP;
+    }
+    RtlCopyMemory(g->frpc_rx_q[g->frpc_rx_tail], buf, len);
+    g->frpc_rx_len[g->frpc_rx_tail] = len;
+    g->frpc_rx_tail = nextTail;
+    if (g->batt_wake_ev) {
+        KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 static VOID OnGprPacket(GLINK_CTX *g, const uint8_t *buf, uint32_t len) {
     if (len < 24U) return;
     uint32_t hdr0   = Le32(buf + 0);
@@ -1967,6 +2057,18 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                     (void)GlinkAdvertiseUlogIntents(g, MAX_ULOG_LOCAL_INTENTS);
                 }
                 if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
+            } else if (strcmp(cname, "fastrpcglink-apps-dsp") == 0) {
+                g->frpc_rcid = p1;
+                g->frpc_opened_remote = TRUE;
+                if (g->ver_acked && !g->frpc_open_sent) {
+                    if (GlinkSendOpenLocked(g, g->frpc_lcid, "fastrpcglink-apps-dsp")) {
+                        g->frpc_open_sent = TRUE;
+                    }
+                }
+                if (g->frpc_opened_local && g->frpc_liid_cnt == 0U) {
+                    (void)GlinkAdvertiseFrpcIntents(g, MAX_FRPC_LOCAL_INTENTS);
+                }
+                if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
             }
         } else if (cmd == GLINK_CMD_OPEN_ACK) {
             GlinkRxAdv(g, 8U);
@@ -1993,6 +2095,12 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                     (void)GlinkAdvertiseUlogIntents(g, MAX_ULOG_LOCAL_INTENTS);
                 }
                 if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
+            } else if (p1 == g->frpc_lcid) {
+                g->frpc_opened_local = TRUE;
+                if (g->frpc_opened_remote && g->frpc_liid_cnt == 0U) {
+                    (void)GlinkAdvertiseFrpcIntents(g, MAX_FRPC_LOCAL_INTENTS);
+                }
+                if (g->batt_wake_ev) KeSetEvent(g->batt_wake_ev, IO_NO_INCREMENT, FALSE);
             }
         } else if (cmd == GLINK_CMD_INTENT) {
             if (avail < 8U + p2 * 8U) break;
@@ -2011,6 +2119,9 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                 } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
                     GlinkStoreRemoteIntent(g->ulog_riid_id, g->ulog_riid_sz, g->ulog_riid_used, &g->ulog_riid_cnt,
                                            MAX_ULOG_REMOTE_INTENTS, iid, isz);
+                } else if (g->frpc_opened_remote && p1 == g->frpc_rcid) {
+                    GlinkStoreRemoteIntent(g->frpc_riid_id, g->frpc_riid_sz, g->frpc_riid_used, &g->frpc_riid_cnt,
+                                           MAX_FRPC_REMOTE_INTENTS, iid, isz);
                 }
             }
             GlinkRxAdv(g, 8U + p2 * 8U);
@@ -2028,6 +2139,9 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
                 uint32_t added = GlinkAdvertiseUlogIntents(g, 1U);
                 GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->ulog_lcid, (added > 0U) ? 1U : 0U);
+            } else if (g->frpc_opened_remote && p1 == g->frpc_rcid) {
+                uint32_t added = GlinkAdvertiseFrpcIntents(g, 1U);
+                GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ_ACK, g->frpc_lcid, (added > 0U) ? 1U : 0U);
             }
         } else if (cmd == GLINK_CMD_RX_DONE_W_REUSE) {
             GlinkRxAdv(g, 8U);
@@ -2046,6 +2160,10 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             } else if (g->ulog_opened_remote && p1 == g->ulog_rcid) {
                 for (uint32_t i = 0; i < g->ulog_riid_cnt; i++) {
                     if (g->ulog_riid_id[i] == p2) g->ulog_riid_used[i] = FALSE;
+                }
+            } else if (g->frpc_opened_remote && p1 == g->frpc_rcid) {
+                for (uint32_t i = 0; i < g->frpc_riid_cnt; i++) {
+                    if (g->frpc_riid_id[i] == p2) g->frpc_riid_used[i] = FALSE;
                 }
             }
         } else if (cmd == GLINK_CMD_RX_DONE) {
@@ -2076,6 +2194,13 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                     if (g->ulog_riid_id[i] == p2) {
                         g->ulog_riid_sz[i] = 0U;
                         g->ulog_riid_used[i] = TRUE;
+                    }
+                }
+            } else if (g->frpc_opened_remote && p1 == g->frpc_rcid) {
+                for (uint32_t i = 0; i < g->frpc_riid_cnt; i++) {
+                    if (g->frpc_riid_id[i] == p2) {
+                        g->frpc_riid_sz[i] = 0U;
+                        g->frpc_riid_used[i] = TRUE;
                     }
                 }
             }
@@ -2110,6 +2235,13 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                 g->ulog_open_sent     = FALSE;
                 g->ulog_liid_cnt      = 0U;
                 g->ulog_riid_cnt      = 0U;
+            } else if (g->frpc_opened_remote && p1 == g->frpc_rcid) {
+                if (g->frpc_opened_local) GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->frpc_lcid, 0U);
+                g->frpc_opened_remote = FALSE;
+                g->frpc_opened_local  = FALSE;
+                g->frpc_open_sent     = FALSE;
+                g->frpc_liid_cnt      = 0U;
+                g->frpc_riid_cnt      = 0U;
             }
         } else if (cmd == GLINK_CMD_CLOSE_ACK) {
             GlinkRxAdv(g, 8U);
@@ -2117,6 +2249,7 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
             else if (p1 == g->pmic_lcid) { g->pmic_close_acked = TRUE; g->pmic_opened_local = FALSE; }
             else if (p1 == g->ipcrtr_lcid) { g->ipcrtr_close_acked = TRUE; g->ipcrtr_opened_local = FALSE; }
             else if (p1 == g->ulog_lcid) { g->ulog_close_acked = TRUE; g->ulog_opened_local = FALSE; }
+            else if (p1 == g->frpc_lcid) { g->frpc_close_acked = TRUE; g->frpc_opened_local = FALSE; }
         } else if (cmd == GLINK_CMD_TX_DATA || cmd == GLINK_CMD_TX_DATA_CONT) {
             if (avail < 16U) break;
             uint8_t h16[16]; GlinkRxPeek(g, h16, 0U, 16U);
@@ -2195,6 +2328,24 @@ static VOID GlinkPollOnceLocked(GLINK_CTX *g) {
                         GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->ulog_lcid, liid);
                     }
                 }
+            } else if (g->frpc_opened_remote && p1 == g->frpc_rcid) {
+                uint32_t idx = (liid >= 1U && liid <= g->frpc_liid_cnt) ? (liid - 1U) : 0xFFFFFFFFU;
+                if (idx != 0xFFFFFFFFU && csz <= sizeof(g->frpc_liid_buf[idx]) - g->frpc_liid_off[idx]) {
+                    GlinkRxPeek(g, g->frpc_liid_buf[idx] + g->frpc_liid_off[idx], 16U, csz);
+                    g->frpc_liid_off[idx] += csz;
+                    GlinkRxAdv(g, 16U + csz);
+                    if (lsz == 0U) {
+                        OnFrpcPacketLocked(g, g->frpc_liid_buf[idx], g->frpc_liid_off[idx]);
+                        g->frpc_liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->frpc_lcid, liid);
+                    }
+                } else {
+                    GlinkRxAdv(g, 16U + csz);
+                    if (idx != 0xFFFFFFFFU && lsz == 0U) {
+                        g->frpc_liid_off[idx] = 0U;
+                        GlinkSendMsg8(g, GLINK_CMD_RX_DONE_W_REUSE, g->frpc_lcid, liid);
+                    }
+                }
             } else {
                 GlinkRxAdv(g, 16U + csz);
             }
@@ -2220,6 +2371,7 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv, PK
     g->pmic_lcid    = 2U;
     g->ipcrtr_lcid  = 3U;
     g->ulog_lcid    = 4U;
+    g->frpc_lcid    = 5U;
     g->smem = MapIo(PA_SMEM_BASE, SZ_SMEM);
     g->ipcc = MapIo(PA_IPCC_BASE, SZ_IPCC);
     if (!g->smem || !g->ipcc) {
@@ -2265,6 +2417,9 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv, PK
     if (g->ulog_opened_remote && !g->ulog_open_sent) {
         if (GlinkSendOpenLocked(g, g->ulog_lcid, "PMIC_LOGS_ADSP_APPS")) g->ulog_open_sent = TRUE;
     }
+    if (g->frpc_opened_remote && !g->frpc_open_sent) {
+        if (GlinkSendOpenLocked(g, g->frpc_lcid, "fastrpcglink-apps-dsp")) g->frpc_open_sent = TRUE;
+    }
     GlinkLockRelease(g);
 
     for (ULONG w = 0; w < 160U; w++) {
@@ -2279,17 +2434,23 @@ static BOOLEAN GlinkInitAndOpen(GLINK_CTX *g, PKMUTEX lock, PKEVENT pmicRxEv, PK
     }
     GlinkLockRelease(g);
 
-    QcomAudLogFmt("[GLINK] open(adsp_apps)=%d/%d rcid=%u ri=%u | open(PMIC_RTR)=%d/%d rcid=%u ri=%u | open(IPCRTR)=%d/%d rcid=%u ri=%u\r\n",
+    QcomAudLogFmt("[GLINK] open(adsp_apps)=%d/%d rcid=%u ri=%u | open(PMIC_RTR)=%d/%d rcid=%u ri=%u | open(IPCRTR)=%d/%d rcid=%u ri=%u | open(FRPC)=%d/%d rcid=%u ri=%u\r\n",
                   g->ch_opened_local ? 1 : 0, g->ch_opened_remote ? 1 : 0, g->rcid, g->riid_cnt,
                   g->pmic_opened_local ? 1 : 0, g->pmic_opened_remote ? 1 : 0, g->pmic_rcid, g->pmic_riid_cnt,
-                  g->ipcrtr_opened_local ? 1 : 0, g->ipcrtr_opened_remote ? 1 : 0, g->ipcrtr_rcid, g->ipcrtr_riid_cnt);
+                  g->ipcrtr_opened_local ? 1 : 0, g->ipcrtr_opened_remote ? 1 : 0, g->ipcrtr_rcid, g->ipcrtr_riid_cnt,
+                  g->frpc_opened_local ? 1 : 0, g->frpc_opened_remote ? 1 : 0, g->frpc_rcid, g->frpc_riid_cnt);
     return (g->ch_opened_local && g->ch_opened_remote && g->riid_cnt > 0U);
 }
 
 static VOID GlinkClose(GLINK_CTX *g) {
-    BOOLEAN doCloseAud = FALSE, doClosePmic = FALSE, doCloseIpc = FALSE, doCloseUlog = FALSE;
+    BOOLEAN doCloseAud = FALSE, doClosePmic = FALSE, doCloseIpc = FALSE, doCloseUlog = FALSE, doCloseFrpc = FALSE;
     GlinkLockAcquire(g);
     if (g->active && g->smem && g->ipcc) {
+        if (g->frpc_opened_local) {
+            g->frpc_close_acked = FALSE;
+            GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->frpc_lcid, 0U);
+            doCloseFrpc = TRUE;
+        }
         if (g->ulog_opened_local) {
             g->ulog_close_acked = FALSE;
             GlinkSendMsg8(g, GLINK_CMD_CLOSE, g->ulog_lcid, 0U);
@@ -2313,13 +2474,14 @@ static VOID GlinkClose(GLINK_CTX *g) {
     }
     GlinkLockRelease(g);
 
-    if (doCloseAud || doClosePmic || doCloseIpc || doCloseUlog) {
+    if (doCloseAud || doClosePmic || doCloseIpc || doCloseUlog || doCloseFrpc) {
         for (ULONG w = 0; w < 60U; w++) {
             BOOLEAN doneAud  = (!doCloseAud  || (g->close_acked && !g->ch_opened_remote));
             BOOLEAN donePmic = (!doClosePmic || (g->pmic_close_acked && !g->pmic_opened_remote));
             BOOLEAN doneIpc  = (!doCloseIpc  || (g->ipcrtr_close_acked && !g->ipcrtr_opened_remote));
             BOOLEAN doneUlog = (!doCloseUlog || (g->ulog_close_acked && !g->ulog_opened_remote));
-            if (doneAud && donePmic && doneIpc && doneUlog) break;
+            BOOLEAN doneFrpc = (!doCloseFrpc || (g->frpc_close_acked && !g->frpc_opened_remote));
+            if (doneAud && donePmic && doneIpc && doneUlog && doneFrpc) break;
             GlinkPollOnce(g);
             SleepMs(5U);
         }
@@ -2345,6 +2507,58 @@ static VOID GlinkCloseFast(GLINK_CTX *g) {
     g->pmic_rx_ev   = rxEv;
     g->batt_wake_ev = wkEv;
     if (lock) KeReleaseMutex(lock, FALSE);
+}
+
+static BOOLEAN GlinkSendFrpcData(GLINK_CTX *g, const void *buf, uint32_t len) {
+    GlinkLockAcquire(g);
+    if (!g->active || !g->frpc_opened_local || !g->frpc_opened_remote) {
+        GlinkLockRelease(g);
+        return FALSE;
+    }
+    GlinkPollOnceLocked(g);
+    uint32_t sel = 0xFFFFFFFFU, bestSz = 0xFFFFFFFFU;
+    for (uint32_t i = 0; i < g->frpc_riid_cnt; i++) {
+        if (!g->frpc_riid_used[i] && g->frpc_riid_sz[i] >= len && g->frpc_riid_sz[i] < bestSz) {
+            bestSz = g->frpc_riid_sz[i]; sel = i;
+        }
+    }
+    if (sel != 0xFFFFFFFFU) {
+        g->frpc_riid_used[sel] = TRUE;
+        uint8_t hdr16[16];
+        uint16_t cmd = GLINK_CMD_TX_DATA;
+        uint32_t left = 0U;
+        RtlCopyMemory(hdr16 + 0,  &cmd, 2);
+        RtlCopyMemory(hdr16 + 2,  &g->frpc_lcid, 2);
+        RtlCopyMemory(hdr16 + 4,  &g->frpc_riid_id[sel], 4);
+        RtlCopyMemory(hdr16 + 8,  &len, 4);
+        RtlCopyMemory(hdr16 + 12, &left, 4);
+        BOOLEAN ok = GlinkTxWriteRaw(g, hdr16, 16U, buf, len);
+        if (!ok) g->frpc_riid_used[sel] = FALSE;
+        GlinkLockRelease(g);
+        return ok;
+    }
+    static uint32_t reqCount = 0U;
+    if ((reqCount++ % 8U) == 0U) {
+        GlinkSendMsg8(g, GLINK_CMD_RX_INTENT_REQ, g->frpc_lcid, len);
+    }
+    GlinkLockRelease(g);
+    return FALSE;
+}
+
+static int GlinkPopFrpcPacket(GLINK_CTX *g, uint8_t *outBuf, uint32_t cap) {
+    GlinkLockAcquire(g);
+    if (!g->active) { GlinkLockRelease(g); return 0; }
+    GlinkPollOnceLocked(g);
+    if (g->frpc_rx_head != g->frpc_rx_tail) {
+        uint32_t len = g->frpc_rx_len[g->frpc_rx_head];
+        if (len > cap) len = cap;
+        RtlCopyMemory(outBuf, g->frpc_rx_q[g->frpc_rx_head], len);
+        g->frpc_rx_head = (g->frpc_rx_head + 1U) % FRPC_RX_Q_CAP;
+        GlinkLockRelease(g);
+        return (int)len;
+    }
+    GlinkLockRelease(g);
+    return 0;
 }
 
 static BOOLEAN GlinkSendIpcrtrData(GLINK_CTX *g, const void *buf, uint32_t len) {
@@ -2849,21 +3063,33 @@ static VOID ArStopAndCloseGraph(GLINK_CTX *g, uint32_t memHandle) {
 static VOID AppsSmmuUnmapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
     if (!ctx) return;
     if (ctx->active && ctx->smmu) {
-        SmmuWr32(ctx->smmu, 0x0800U + 4U * ctx->s0, 0U);
-        SmmuWr32(ctx->smmu, 0x0800U + 4U * ctx->s1, 0U);
-        SmmuWr32(ctx->smmu, 0x0C00U + 4U * ctx->s0, ctx->origS2cr0);
-        SmmuWr32(ctx->smmu, 0x0C00U + 4U * ctx->s1, ctx->origS2cr1);
-        uint32_t cbOff = ctx->cbBase + ctx->cbIdx * ctx->pgSize;
-        SmmuWr32(ctx->smmu, cbOff + 0x000U, 0U);
-        SmmuWr32(ctx->smmu, 0x070U, 0U);
-        (void)SmmuPollMaskMs(ctx->smmu, 0x074U, 1U, 0U, 10U);
+        if (ctx->s0 != 0xFFFFFFFFU) {
+            SmmuWr32(ctx->smmu, 0x0800U + 4U * ctx->s0, 0U);
+            SmmuWr32(ctx->smmu, 0x0C00U + 4U * ctx->s0, ctx->origS2cr0);
+        }
+        if (ctx->s1 != 0xFFFFFFFFU) {
+            SmmuWr32(ctx->smmu, 0x0800U + 4U * ctx->s1, 0U);
+            SmmuWr32(ctx->smmu, 0x0C00U + 4U * ctx->s1, ctx->origS2cr1);
+        }
+        if (ctx->cbIdx != 0xFFFFFFFFU) {
+            uint32_t cbOff = ctx->cbBase + ctx->cbIdx * ctx->pgSize;
+            SmmuWr32(ctx->smmu, cbOff + 0x000U, 0U);
+        }
+        if (ctx->s0 != 0xFFFFFFFFU || ctx->s1 != 0xFFFFFFFFU) {
+            SmmuWr32(ctx->smmu, 0x070U, 0U);
+            (void)SmmuPollMaskMs(ctx->smmu, 0x074U, 1U, 0U, 10U);
+        }
         ctx->active = FALSE;
     }
     UnmapIo(&ctx->smmu, SZ_APPS_SMMU);
 }
 
-static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
+static BOOLEAN AppsSmmuMapSids(APPS_SMMU_AUDIO_CTX *ctx, uint32_t sid0, uint32_t mask0,
+                               uint32_t sid1, const char *tag) {
     RtlZeroMemory(ctx, sizeof(*ctx));
+    ctx->s0 = 0xFFFFFFFFU;
+    ctx->s1 = 0xFFFFFFFFU;
+    ctx->cbIdx = 0xFFFFFFFFU;
     ctx->smmu = MapIo(PA_APPS_SMMU, SZ_APPS_SMMU);
     if (!ctx->smmu) return FALSE;
 
@@ -2880,16 +3106,30 @@ static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
 
     uint32_t cbUsedMask[8] = { 0 };
     uint32_t s0 = 0xFFFFFFFFU, s1 = 0xFFFFFFFFU;
+    BOOLEAN cov0 = FALSE, cov1 = FALSE, conflict = FALSE;
     for (uint32_t i = 0U; i < numSmr; i++) {
         uint32_t smr  = SmmuRd32(ctx->smmu, 0x0800U + 4U * i);
         uint32_t s2cr = SmmuRd32(ctx->smmu, 0x0C00U + 4U * i);
         if (smr & 0x80000000U) {
             uint32_t id   = smr & 0x7FFFU;
             uint32_t mask = (smr >> 16) & 0x7FFFU;
-            if (((0x1001U ^ id) & ~(mask | 0x0080U)) == 0U || ((0x1061U ^ id) & ~mask) == 0U) {
-                QcomAudLogFmt("[SMMU] SID 0x1001/0x1061 already mapped in SMR[%u]\r\n", i);
-                UnmapIo(&ctx->smmu, SZ_APPS_SMMU);
-                return FALSE;
+            BOOLEAN hit0 = (((sid0 ^ id) & ~(mask | mask0)) == 0U);
+            BOOLEAN hit1 = (((sid1 ^ id) & ~mask) == 0U);
+            if (hit0 || hit1) {
+                uint32_t s2type = (s2cr >> 16) & 3U;
+                uint32_t cb = s2cr & 0xFFU;
+                uint32_t sctlr = (s2type == 0U && cb < numCb) ? SmmuRd32(ctx->smmu, cbBase + cb * pgSize + 0x00U) : 0xFFFFFFFFU;
+                uint32_t cbar  = (s2type == 0U && cb < numCb) ? SmmuRd32(ctx->smmu, pgSize + 4U * cb) : 0xFFFFFFFFU;
+                uint32_t ttbr0 = (s2type == 0U && cb < numCb) ? SmmuRd32(ctx->smmu, cbBase + cb * pgSize + 0x20U) : 0xFFFFFFFFU;
+                QcomAudLogFmt("[SMMU] (%s) existing SMR[%u]=0x%08x (id=0x%x mask=0x%x hit=%u/%u) S2CR=0x%08x (type=%u cb=%u) SCTLR=0x%08x CBAR=0x%08x TTBR0L=0x%08x\r\n",
+                              tag, i, smr, id, mask, hit0 ? 1U : 0U, hit1 ? 1U : 0U, s2cr, s2type, cb, sctlr, cbar, ttbr0);
+                QcomAudLogFlush();
+                if (s2type == 1U || (s2type == 0U && (sctlr & 1U) == 0U)) {
+                    if (hit0) cov0 = TRUE;
+                    if (hit1) cov1 = TRUE;
+                } else {
+                    conflict = TRUE;
+                }
             }
             if (((s2cr >> 16) & 3U) == 0U) {
                 uint32_t cb = s2cr & 0xFFU;
@@ -2900,7 +3140,18 @@ static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
             else if (s1 == 0xFFFFFFFFU) s1 = i;
         }
     }
-    if (s0 == 0xFFFFFFFFU || s1 == 0xFFFFFFFFU) { UnmapIo(&ctx->smmu, SZ_APPS_SMMU); return FALSE; }
+    if (conflict) { UnmapIo(&ctx->smmu, SZ_APPS_SMMU); return FALSE; }
+    if (cov0 && cov1) {
+        ctx->active = TRUE;
+        QcomAudLogFmt("[SMMU] (%s) SID(0x%x/0x%x) already covered in bypass! sGFSR=0x%x\r\n",
+                      tag, sid0, sid1, SmmuRd32(ctx->smmu, 0x048U));
+        QcomAudLogFlush();
+        return TRUE;
+    }
+    if ((!cov0 && s0 == 0xFFFFFFFFU) || (!cov1 && ((cov0 ? s0 : s1) == 0xFFFFFFFFU))) {
+        UnmapIo(&ctx->smmu, SZ_APPS_SMMU);
+        return FALSE;
+    }
 
     uint32_t cbIdx = 0xFFFFFFFFU;
     for (INT32 c = (INT32)numCb - 2; c >= 8; c--) {
@@ -2921,7 +3172,6 @@ static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
 
     uint32_t cbOff = cbBase + cbIdx * pgSize;
     ctx->pgSize = pgSize; ctx->cbBase = cbBase; ctx->cbIdx = cbIdx;
-    ctx->s0 = s0; ctx->s1 = s1;
 
     SmmuWr32(ctx->smmu, cbOff + 0x000U, 0U);
     SmmuWr32(ctx->smmu, pgSize + 0x800U + 4U * cbIdx, 0x00000001U);
@@ -2933,18 +3183,34 @@ static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
     SmmuWr32(ctx->smmu, cbOff + 0x034U, 0U); SmmuWr32(ctx->smmu, cbOff + 0x038U, 0U); SmmuWr32(ctx->smmu, cbOff + 0x03CU, 0U);
     SmmuWr32(ctx->smmu, cbOff + 0x000U, 0x0A5F00E0U);
 
-    ctx->origS2cr0 = SmmuRd32(ctx->smmu, 0x0C00U + 4U * s0);
-    ctx->origS2cr1 = SmmuRd32(ctx->smmu, 0x0C00U + 4U * s1);
-    SmmuWr32(ctx->smmu, 0x0C00U + 4U * s0, cbIdx);
-    SmmuWr32(ctx->smmu, 0x0800U + 4U * s0, 0x80000000U | (0x0080U << 16) | 0x1001U);
-    SmmuWr32(ctx->smmu, 0x0C00U + 4U * s1, cbIdx);
-    SmmuWr32(ctx->smmu, 0x0800U + 4U * s1, 0x80000000U | 0x1061U);
+    if (!cov0) {
+        ctx->s0 = s0;
+        ctx->origS2cr0 = SmmuRd32(ctx->smmu, 0x0C00U + 4U * s0);
+        SmmuWr32(ctx->smmu, 0x0C00U + 4U * s0, cbIdx);
+        SmmuWr32(ctx->smmu, 0x0800U + 4U * s0, 0x80000000U | ((mask0 & 0x7FFFU) << 16) | (sid0 & 0x7FFFU));
+    }
+    if (!cov1) {
+        uint32_t useS1 = cov0 ? s0 : s1;
+        ctx->s1 = useS1;
+        ctx->origS2cr1 = SmmuRd32(ctx->smmu, 0x0C00U + 4U * useS1);
+        SmmuWr32(ctx->smmu, 0x0C00U + 4U * useS1, cbIdx);
+        SmmuWr32(ctx->smmu, 0x0800U + 4U * useS1, 0x80000000U | (sid1 & 0x7FFFU));
+    }
     SmmuWr32(ctx->smmu, 0x070U, 0U);
     (void)SmmuPollMaskMs(ctx->smmu, 0x074U, 1U, 0U, 10U);
     ctx->active = TRUE;
-    QcomAudLogFmt("[SMMU] Identity bypass CB[%u] SMR(%u,%u) ready sGFSR=0x%x\r\n",
-                 cbIdx, s0, s1, SmmuRd32(ctx->smmu, 0x048U));
+    QcomAudLogFmt("[SMMU] (%s) Identity bypass CB[%u] SMR(%u,%u) cov=(%u,%u) SID(0x%x/0x%x) ready sGFSR=0x%x\r\n",
+                 tag, cbIdx, ctx->s0, ctx->s1, cov0 ? 1U : 0U, cov1 ? 1U : 0U, sid0, sid1, SmmuRd32(ctx->smmu, 0x048U));
+    QcomAudLogFlush();
     return TRUE;
+}
+
+static BOOLEAN AppsSmmuMapAudio(APPS_SMMU_AUDIO_CTX *ctx) {
+    return AppsSmmuMapSids(ctx, 0x1001U, 0x0080U, 0x1061U, "Audio");
+}
+
+static BOOLEAN AppsSmmuMapFastrpc(APPS_SMMU_AUDIO_CTX *ctx) {
+    return AppsSmmuMapSids(ctx, 0x1003U, 0x0080U, 0x1063U, "FastRPC-cb3");
 }
 
 /* ============================================================================
@@ -3558,6 +3824,651 @@ static BOOLEAN EnsureAdspReadyLocked(QCOM_AUD_HW *Hw) {
 static int QrtrIoSend(void *ctx, const uint8_t *pkt, uint32_t len) {
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
     return GlinkSendIpcrtrData(&Hw->Glink, pkt, len) ? 0 : -1;
+}
+
+/* ---- TFTP-over-QRTR (svc 4096) file server for ADSP sensor_pd / audio_pd ---- */
+static int QaudTftpStartsWithCi(const char *s, const char *pfx) {
+    while (*pfx) {
+        char a = *s++, b = *pfx++;
+        if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+        if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int QaudTftpTryRead(const WCHAR *fullPath, uint8_t **outBuf, uint32_t *outLen) {
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK isb;
+    HANDLE h = NULL;
+    RtlInitUnicodeString(&us, fullPath);
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&h, FILE_GENERIC_READ, &oa, &isb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
+        return -1;
+    }
+    FILE_STANDARD_INFORMATION fsi;
+    RtlZeroMemory(&fsi, sizeof(fsi));
+    if (!NT_SUCCESS(ZwQueryInformationFile(h, &isb, &fsi, sizeof(fsi), FileStandardInformation)) ||
+        fsi.EndOfFile.QuadPart < 0 || fsi.EndOfFile.QuadPart > (LONGLONG)QCOM_TFTP_MAX_FILE_SZ) {
+        ZwClose(h);
+        return -1;
+    }
+    uint32_t sz = (uint32_t)fsi.EndOfFile.QuadPart;
+    uint8_t *buf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sz ? sz : 1U, QCOM_AUDIO_TAG);
+    if (!buf) { ZwClose(h); return -1; }
+    if (sz > 0U) {
+        LARGE_INTEGER off; off.QuadPart = 0;
+        if (!NT_SUCCESS(ZwReadFile(h, NULL, NULL, NULL, &isb, buf, sz, &off, NULL))) {
+            ExFreePoolWithTag(buf, QCOM_AUDIO_TAG);
+            ZwClose(h);
+            return -1;
+        }
+        sz = (uint32_t)isb.Information;
+    }
+    ZwClose(h);
+    *outBuf = buf;
+    *outLen = sz;
+    return 0;
+}
+
+static int QaudStrEqCi(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return (*a == 0 && *b == 0);
+}
+
+static int QaudLookupVirtualFile(const char *reqPath, const char **outData, uint32_t *outLen) {
+    if (!reqPath) return -1;
+    while (*reqPath == '/' || *reqPath == '\\') reqPath++;
+    static const char kSnsRegCfg[] =
+        "version=14\n"
+        "file=hw_platform=/sys/devices/soc0/hw_platform\n"
+        "file=platform_subtype=/sys/devices/soc0/platform_subtype\n"
+        "file=platform_subtype_id=/sys/devices/soc0/platform_subtype_id\n"
+        "file=platform_version=/sys/devices/soc0/platform_version\n"
+        "file=soc_id=/sys/devices/soc0/soc_id\n"
+        "file=revision=/sys/devices/soc0/revision\n"
+        "file=output=/mnt/vendor/persist/sensors/registry/registry\n"
+        "property=persist.vendor.sensors.enable.property=/mnt/vendor/persist/sensors/registry/file1\n"
+        "property=persist.vendor.sensors.enable.property1=/mnt/vendor/persist/sensors/registry/file2\n";
+    static const struct { const char *path; const char *data; uint32_t len; } kVirt[] = {
+        { "vendor/etc/sensors/sns_reg_config", kSnsRegCfg, (uint32_t)(sizeof(kSnsRegCfg) - 1U) },
+        { "sys/devices/soc0/hw_platform",         "QRD\n",     4U },
+        { "sys/devices/soc0/platform_subtype",    "Unknown\n", 8U },
+        { "sys/devices/soc0/platform_subtype_id", "0\n",       2U },
+        { "sys/devices/soc0/platform_version",    "65536\n",   6U },
+        { "sys/devices/soc0/soc_id",              "519\n",     4U },
+        { "sys/devices/soc0/revision",            "2.0\n",     4U },
+    };
+    for (uint32_t i = 0; i < (uint32_t)(sizeof(kVirt) / sizeof(kVirt[0])); i++) {
+        if (QaudStrEqCi(reqPath, kVirt[i].path)) {
+            if (outData) *outData = kVirt[i].data;
+            if (outLen)  *outLen  = kVirt[i].len;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void QaudBuildWpath(WCHAR *dst, size_t cap, const WCHAR *root, const WCHAR *sub, const char *rel) {
+    size_t n = 0;
+    for (size_t i = 0; root[i] && n + 2 < cap; i++) dst[n++] = root[i];
+    if (sub && sub[0]) {
+        for (size_t i = 0; sub[i] && n + 2 < cap; i++) dst[n++] = sub[i];
+        if (rel && rel[0] && n + 2 < cap && dst[n - 1U] != L'\\') dst[n++] = L'\\';
+    }
+    size_t base_n = n;
+    if (rel) {
+        size_t i = 0;
+        while (rel[i] && n + 2 < cap) {
+            while (rel[i] == '/' || rel[i] == '\\') i++;
+            if (!rel[i]) break;
+            size_t start = i;
+            while (rel[i] && rel[i] != '/' && rel[i] != '\\') i++;
+            size_t slen = i - start;
+            if (slen == 1U && rel[start] == '.') continue;
+            if (slen == 2U && rel[start] == '.' && rel[start + 1U] == '.') {
+                if (n > base_n) {
+                    if (dst[n - 1U] == L'\\') n--;
+                    while (n > base_n && dst[n - 1U] != L'\\') n--;
+                }
+                continue;
+            }
+            if (n > 0 && dst[n - 1U] != L'\\' && n + 2 < cap) dst[n++] = L'\\';
+            for (size_t k = 0; k < slen && n + 2 < cap; k++) {
+                dst[n++] = (WCHAR)(uint8_t)rel[start + k];
+            }
+        }
+    }
+    while (n > 7U && dst[n - 1U] == L'\\') n--;
+    dst[n] = 0;
+}
+
+static const char *const g_QaudFsStrip[] = {
+    "", "readonly/vendor/firmware/", "readonly/firmware/", "readonly/",
+    "readwrite/", "mnt/vendor/persist/", "persist/", "vendor/etc/", "odm/etc/"
+};
+static const WCHAR *const g_QaudFsRoots[] = {
+    L"\\??\\C:\\Windows\\System32\\drivers\\sheng_persist\\",
+    L"\\??\\C:\\WinSheng\\firmware\\sheng_persist\\"
+};
+static const WCHAR *const g_QaudFsSubs[] = {
+    L"", L"sensors", L"sensors\\config", L"sensors\\registry", L"sensors\\registry\\registry"
+};
+
+static int QaudTftpReadCb(void *ctx, const char *reqPath, uint8_t **outBuf, uint32_t *outLen) {
+    UNREFERENCED_PARAMETER(ctx);
+    if (!reqPath || !reqPath[0]) return -1;
+    const char *vdata = NULL; uint32_t vlen = 0;
+    if (QaudLookupVirtualFile(reqPath, &vdata, &vlen) == 0) {
+        uint8_t *buf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, vlen ? vlen : 1U, QCOM_AUDIO_TAG);
+        if (!buf) return -1;
+        if (vlen > 0U) RtlCopyMemory(buf, vdata, vlen);
+        *outBuf = buf;
+        *outLen = vlen;
+        return 0;
+    }
+    while (*reqPath == '/' || *reqPath == '\\') reqPath++;
+    WCHAR wpath[320];
+    for (uint32_t r = 0; r < (uint32_t)(sizeof(g_QaudFsRoots) / sizeof(g_QaudFsRoots[0])); r++) {
+        for (uint32_t p = 0; p < (uint32_t)(sizeof(g_QaudFsStrip) / sizeof(g_QaudFsStrip[0])); p++) {
+            const char *rel = reqPath;
+            if (g_QaudFsStrip[p][0]) {
+                if (!QaudTftpStartsWithCi(reqPath, g_QaudFsStrip[p])) continue;
+                rel = reqPath + strlen(g_QaudFsStrip[p]);
+                while (*rel == '/' || *rel == '\\') rel++;
+            }
+            if (!rel[0]) continue;
+            for (uint32_t s = 0; s < (uint32_t)(sizeof(g_QaudFsSubs) / sizeof(g_QaudFsSubs[0])); s++) {
+                QaudBuildWpath(wpath, 320U, g_QaudFsRoots[r], g_QaudFsSubs[s], rel);
+                if (QaudTftpTryRead(wpath, outBuf, outLen) == 0) return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static void QaudTftpFreeCb(void *ctx, uint8_t *buf) {
+    UNREFERENCED_PARAMETER(ctx);
+    if (buf) ExFreePoolWithTag(buf, QCOM_AUDIO_TAG);
+}
+
+static void QaudTftpLogCb(void *ctx, const char *op, const char *path, uint32_t a, uint32_t b) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    if (!Hw || Hw->TftpLogs >= 24U) return;
+    Hw->TftpLogs++;
+    QcomAudLogFmt("[TFTP] %s '%s' (%u, %u)\r\n", op ? op : "", path ? path : "", a, b);
+    QcomAudLogFlush();
+}
+
+/* ---- Shared ADSP QSH ALS Client (SNS_CLIENT_SVC = 400) -> \\Callback\\WinShengAlsLux ---- */
+static void QaudAlsSendPb(QCOM_AUD_HW *Hw, const uint8_t *pb, uint16_t pbLen) {
+    uint8_t qmi[256];
+    if (!Hw || !Hw->AlsSvcFound || pbLen == 0U || pbLen > 220U) return;
+    Hw->AlsTxnId++;
+    if (Hw->AlsTxnId == 0U) Hw->AlsTxnId = 1U;
+    size_t qlen = qsh_qmi_encode_sns_req(qmi, sizeof(qmi), Hw->AlsTxnId, pb, pbLen);
+    if (qlen > 0U) {
+        (void)qaud_qrtr_send_data(&Hw->Qrtr, QRTR_CLIENT_PORT, Hw->AlsSvcNode, Hw->AlsSvcPort, qmi, (uint32_t)qlen);
+    }
+}
+
+static void QaudQrtrOnNewSvc(void *ctx, uint32_t svc, uint32_t ins, uint32_t node, uint32_t port) {
+    UNREFERENCED_PARAMETER(ins);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    if (!Hw || svc != QMI_SNS_CLIENT_SVC_ID || Hw->AlsSvcFound) return;
+    Hw->AlsSvcFound = 1U;
+    Hw->AlsSvcNode  = node;
+    Hw->AlsSvcPort  = port;
+    QcomAudLogFmt("[ALS] SNS_CLIENT_SVC(400) found at node=%u port=%u -> querying ambient_light SUID\r\n", node, port);
+    QcomAudLogFlush();
+    uint8_t req[128];
+    size_t rlen = qsh_pb_encode_suid_lookup(req, sizeof(req), "ambient_light");
+    if (rlen > 0U) {
+        QaudAlsSendPb(Hw, req, (uint16_t)rlen);
+        Hw->AlsSuidSent = 1U;
+    }
+}
+
+static void QaudQrtrOnData(void *ctx, uint32_t dstPort, uint32_t srcNode, uint32_t srcPort,
+                           const uint8_t *data, uint32_t len) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    if (!Hw) return;
+    if ((dstPort >= QCOM_TFTP_LISTEN_PORT0 && dstPort < QCOM_TFTP_PORT_MIN) ||
+        (dstPort >= QCOM_TFTP_PORT_MIN && dstPort <= QCOM_TFTP_PORT_MAX)) {
+        qcom_tftp_on_packet(&Hw->Tftp, dstPort, srcNode, srcPort, data, len);
+        return;
+    }
+    if (dstPort == QRTR_CLIENT_PORT) {
+        uint64_t cid = 0;
+        const uint8_t *pb = NULL;
+        size_t pbLen = 0;
+        if (qsh_qmi_extract_ind_pb(data, len, &cid, &pb, &pbLen) != 0) return;
+        QSH_EVENT_PARSED ev;
+        if (qsh_pb_parse_client_event(pb, pbLen, &ev) != 0) return;
+        if (ev.has_suid_resp && !Hw->AlsSuidValid && strcmp(ev.suid_data_type, "ambient_light") == 0 &&
+            (ev.found_suid.low || ev.found_suid.high)) {
+            Hw->AlsSuid = ev.found_suid;
+            Hw->AlsSuidValid = 1U;
+            QcomAudLogFmt("[ALS] ambient_light SUID=0x%016llx_%016llx -> enabling ON_CHANGE\r\n",
+                          (unsigned long long)Hw->AlsSuid.high, (unsigned long long)Hw->AlsSuid.low);
+            QcomAudLogFlush();
+            uint8_t cfg[96];
+            size_t clen = qsh_pb_encode_on_change_enable(cfg, sizeof(cfg), Hw->AlsSuid);
+            if (clen > 0U) {
+                QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
+                Hw->AlsEnabled = 1U;
+            }
+        }
+        if (ev.has_sensor_data && ev.data_count >= 1U) {
+            float lf = ev.data[0];
+            if (lf < 0.0f) lf = 0.0f;
+            if (lf > 100000.0f) lf = 100000.0f;
+            uint32_t lux = (uint32_t)(lf + 0.5f);
+            Hw->AlsEvents++;
+            Hw->AlsLastLux = lux;
+            Hw->AlsLastAcc = ev.accuracy;
+            Hw->AlsHasLive = TRUE;
+            if (Hw->AlsEvents <= 5U) {
+                QcomAudLogFmt("[ALS] live lux=%u acc=%u (ev=%u)\r\n", lux, ev.accuracy, Hw->AlsEvents);
+                QcomAudLogFlush();
+            }
+            if (Hw->AlsPubCb) {
+                ExNotifyCallback(Hw->AlsPubCb, (PVOID)(ULONG_PTR)lux, (PVOID)(ULONG_PTR)ev.accuracy);
+            }
+        }
+    }
+}
+
+static VOID QcomAudAlsReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    UNREFERENCED_PARAMETER(Argument1);
+    UNREFERENCED_PARAMETER(Argument2);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
+    if (Hw && Hw->AlsHasLive && Hw->AlsPubCb) {
+        ExNotifyCallback(Hw->AlsPubCb, (PVOID)(ULONG_PTR)Hw->AlsLastLux, (PVOID)(ULONG_PTR)Hw->AlsLastAcc);
+    }
+}
+
+/* ---- SMMU-mapped FastRPC sensorspd listener (compute-cb@3 SID 0x1003/0x1063) ---- */
+static void QaudFrpcCleanPoC(const void *addr, size_t len) {
+    if (!addr || len == 0U) return;
+    uintptr_t p   = (uintptr_t)addr & ~(uintptr_t)63U;
+    uintptr_t end = (uintptr_t)addr + len;
+    for (; p < end; p += 64U) {
+#if defined(_MSC_VER) && !defined(__clang__)
+        __dc("civac", (void *)p);
+#else
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+#endif
+    }
+    __dsb(_ARM64_BARRIER_SY);
+}
+
+static int QaudFsTryStat(const WCHAR *fullPath, int *outIsDir, uint64_t *outSize) {
+    UNICODE_STRING u;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK isb;
+    HANDLE fh = NULL;
+    RtlInitUnicodeString(&u, fullPath);
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&fh, 0x00100080U, &oa, &isb, NULL, 0, 7U, 1U, 0x20U, NULL, 0))) {
+        return -1;
+    }
+    FILE_STANDARD_INFORMATION fsi;
+    RtlZeroMemory(&fsi, sizeof(fsi));
+    NTSTATUS st = ZwQueryInformationFile(fh, &isb, &fsi, sizeof(fsi), FileStandardInformation);
+    ZwClose(fh);
+    if (!NT_SUCCESS(st)) return -1;
+    if (outIsDir) *outIsDir = fsi.Directory ? 1 : 0;
+    if (outSize)  *outSize  = fsi.Directory ? 0ULL : (uint64_t)fsi.EndOfFile.QuadPart;
+    return 0;
+}
+
+static int QaudIsVirtualEmptyDir(const char *reqPath) {
+    if (!reqPath) return 0;
+    while (*reqPath == '/' || *reqPath == '\\') reqPath++;
+    return QaudStrEqCi(reqPath, "odm/etc/sensors/config") ||
+           QaudStrEqCi(reqPath, "vendor/etc/sensors/config") ||
+           QaudStrEqCi(reqPath, "etc/sensors/config") ||
+           QaudStrEqCi(reqPath, "sensors/config");
+}
+
+static int QaudFsStatCb(void *ctx, const char *reqPath, int *outIsDir, uint64_t *outSize) {
+    UNREFERENCED_PARAMETER(ctx);
+    if (!reqPath || !reqPath[0]) return -1;
+    uint32_t vlen = 0;
+    if (QaudLookupVirtualFile(reqPath, NULL, &vlen) == 0) {
+        if (outIsDir) *outIsDir = 0;
+        if (outSize)  *outSize  = (uint64_t)vlen;
+        return 0;
+    }
+    if (QaudIsVirtualEmptyDir(reqPath)) {
+        if (outIsDir) *outIsDir = 1;
+        if (outSize)  *outSize  = 0ULL;
+        return 0;
+    }
+    while (*reqPath == '/' || *reqPath == '\\') reqPath++;
+    WCHAR wpath[320];
+    for (uint32_t r = 0; r < (uint32_t)(sizeof(g_QaudFsRoots) / sizeof(g_QaudFsRoots[0])); r++) {
+        for (uint32_t p = 0; p < (uint32_t)(sizeof(g_QaudFsStrip) / sizeof(g_QaudFsStrip[0])); p++) {
+            const char *rel = reqPath;
+            if (g_QaudFsStrip[p][0]) {
+                if (!QaudTftpStartsWithCi(reqPath, g_QaudFsStrip[p])) continue;
+                rel = reqPath + strlen(g_QaudFsStrip[p]);
+                while (*rel == '/' || *rel == '\\') rel++;
+            }
+            for (uint32_t s = 0; s < (uint32_t)(sizeof(g_QaudFsSubs) / sizeof(g_QaudFsSubs[0])); s++) {
+                if (!rel[0] && !g_QaudFsSubs[s][0]) continue;
+                QaudBuildWpath(wpath, 320U, g_QaudFsRoots[r], g_QaudFsSubs[s], rel);
+                if (QaudFsTryStat(wpath, outIsDir, outSize) == 0) return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+typedef struct _QAUD_FILE_DIR_INFO {
+    ULONG         NextEntryOffset;
+    ULONG         FileIndex;
+    LARGE_INTEGER CreationTime;
+    LARGE_INTEGER LastAccessTime;
+    LARGE_INTEGER LastWriteTime;
+    LARGE_INTEGER ChangeTime;
+    LARGE_INTEGER EndOfFile;
+    LARGE_INTEGER AllocationSize;
+    ULONG         FileAttributes;
+    ULONG         FileNameLength;
+    WCHAR         FileName[1];
+} QAUD_FILE_DIR_INFO;
+
+NTSYSAPI NTSTATUS NTAPI ZwQueryDirectoryFile(
+    HANDLE FileHandle, HANDLE Event, PIO_APC_ROUTINE ApcRoutine, PVOID ApcContext,
+    PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation, ULONG Length,
+    FILE_INFORMATION_CLASS FileInformationClass, BOOLEAN ReturnSingleEntry,
+    PUNICODE_STRING FileName, BOOLEAN RestartScan);
+
+static int QaudFsTryListDir(const WCHAR *fullPath, uint8_t **outNames, uint32_t *outLen) {
+    UNICODE_STRING u;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK isb;
+    HANDLE fh = NULL;
+    RtlInitUnicodeString(&u, fullPath);
+    InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateFile(&fh, 0x00100001U, &oa, &isb, NULL, 0, 7U, 1U, 0x21U, NULL, 0))) {
+        return -1;
+    }
+    const uint32_t qsz = 4096U, cap = 32768U;
+    uint8_t *qbuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, qsz, QCOM_AUDIO_TAG);
+    uint8_t *nbuf = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, cap, QCOM_AUDIO_TAG);
+    if (!qbuf || !nbuf) {
+        if (qbuf) ExFreePoolWithTag(qbuf, QCOM_AUDIO_TAG);
+        if (nbuf) ExFreePoolWithTag(nbuf, QCOM_AUDIO_TAG);
+        ZwClose(fh);
+        return -1;
+    }
+    uint32_t npos = 0;
+    BOOLEAN restart = TRUE;
+    for (unsigned iter = 0; iter < 64U; iter++) {
+        NTSTATUS st = ZwQueryDirectoryFile(fh, NULL, NULL, NULL, &isb, qbuf, qsz,
+                                           (FILE_INFORMATION_CLASS)1 /* FileDirectoryInformation */,
+                                           FALSE, NULL, restart);
+        restart = FALSE;
+        if (!NT_SUCCESS(st) || isb.Information == 0U) break;
+        uint32_t off = 0;
+        for (;;) {
+            QAUD_FILE_DIR_INFO *e = (QAUD_FILE_DIR_INFO *)(qbuf + off);
+            uint32_t chars = e->FileNameLength / 2U;
+            int isDot = (chars == 1U && e->FileName[0] == L'.') ||
+                        (chars == 2U && e->FileName[0] == L'.' && e->FileName[1] == L'.');
+            if (!isDot && chars > 0U && npos + chars + 1U <= cap) {
+                for (uint32_t k = 0; k < chars; k++) {
+                    WCHAR wc = e->FileName[k];
+                    nbuf[npos++] = (wc < 128U) ? (uint8_t)wc : (uint8_t)'_';
+                }
+                nbuf[npos++] = 0;
+            }
+            if (e->NextEntryOffset == 0U || off + e->NextEntryOffset >= qsz) break;
+            off += e->NextEntryOffset;
+        }
+    }
+    ExFreePoolWithTag(qbuf, QCOM_AUDIO_TAG);
+    ZwClose(fh);
+    *outNames = nbuf;
+    *outLen   = npos;
+    return 0;
+}
+
+static int QaudFsListDirCb(void *ctx, const char *reqPath, uint8_t **outNames, uint32_t *outLen) {
+    UNREFERENCED_PARAMETER(ctx);
+    if (!reqPath || !reqPath[0]) return -1;
+    if (QaudIsVirtualEmptyDir(reqPath)) {
+        *outNames = NULL;
+        *outLen   = 0U;
+        return 0;
+    }
+    while (*reqPath == '/' || *reqPath == '\\') reqPath++;
+    WCHAR wpath[320];
+    for (uint32_t r = 0; r < (uint32_t)(sizeof(g_QaudFsRoots) / sizeof(g_QaudFsRoots[0])); r++) {
+        for (uint32_t p = 0; p < (uint32_t)(sizeof(g_QaudFsStrip) / sizeof(g_QaudFsStrip[0])); p++) {
+            const char *rel = reqPath;
+            if (g_QaudFsStrip[p][0]) {
+                if (!QaudTftpStartsWithCi(reqPath, g_QaudFsStrip[p])) continue;
+                rel = reqPath + strlen(g_QaudFsStrip[p]);
+                while (*rel == '/' || *rel == '\\') rel++;
+            }
+            for (uint32_t s = 0; s < (uint32_t)(sizeof(g_QaudFsSubs) / sizeof(g_QaudFsSubs[0])); s++) {
+                if (!rel[0] && !g_QaudFsSubs[s][0]) continue;
+                QaudBuildWpath(wpath, 320U, g_QaudFsRoots[r], g_QaudFsSubs[s], rel);
+                if (QaudFsTryListDir(wpath, outNames, outLen) == 0) return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static void QaudFrpcLogCb(void *ctx, const char *op, const char *s, uint32_t a, uint32_t b) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    if (!Hw) return;
+    BOOLEAN isMiss = (op && (strstr(op, "MISS") != NULL || strstr(op, "UNSUP") != NULL));
+    if (!isMiss && Hw->FrpcLogs >= 48U) return;
+    if (Hw->FrpcLogs >= 120U) return;
+    Hw->FrpcLogs++;
+    QcomAudLogFmt("[FASTRPC-LIS] %s '%s' (%u, 0x%x)\r\n", op ? op : "", s ? s : "", a, b);
+    QcomAudLogFlush();
+}
+
+static void QaudFrpcCleanup(QCOM_AUD_HW *Hw) {
+    if (!Hw) return;
+    qcom_flis_shutdown(&Hw->FrpcLis);
+    Hw->FrpcStage = 0U;
+    Hw->FrpcTxPending = 0U;
+    if (Hw->FrpcSmmu.active || Hw->FrpcSmmu.smmu) {
+        AppsSmmuUnmapAudio(&Hw->FrpcSmmu);
+    }
+    if (Hw->FrpcHeapVa) {
+        MmFreeContiguousMemorySpecifyCache(Hw->FrpcHeapVa, FRPC_HEAP_BYTES, MmNonCached);
+        Hw->FrpcHeapVa = NULL;
+        Hw->FrpcHeapPa = 0ULL;
+    }
+    if (Hw->FrpcDmaVa) {
+        MmFreeContiguousMemorySpecifyCache(Hw->FrpcDmaVa, QCOM_FASTRPC_PAGE_SIZE, MmNonCached);
+        Hw->FrpcDmaVa = NULL;
+        Hw->FrpcDmaPa = 0ULL;
+    }
+}
+
+static void QaudFrpcQueueStage(QCOM_AUD_HW *Hw, uint8_t stage) {
+    if (!Hw || !Hw->FrpcDmaVa || !Hw->FrpcDmaPa) return;
+    int rc = -1;
+    if (stage == 1U) {
+        rc = qcom_fastrpc_build_attach_pd(Hw->FrpcDmaVa, Hw->FrpcDmaPa, 1U, 100, QCOM_FASTRPC_PD_ROOT, &Hw->FrpcMsg);
+    } else if (stage == 4U) {
+        rc = qcom_fastrpc_build_attach_sns(Hw->FrpcDmaVa, Hw->FrpcDmaPa, 4U, 103, &Hw->FrpcMsg);
+    } else if (stage == 6U) {
+        rc = qcom_fastrpc_build_invoke0(Hw->FrpcDmaVa, Hw->FrpcDmaPa, 6U, 103, QCOM_FASTRPC_PD_SENSORS,
+                                        3U, 3U /* adsp_listener_init2 */, &Hw->FrpcMsg);
+    } else if (stage == 7U) {
+        rc = qcom_fastrpc_build_remotectl_open(Hw->FrpcDmaVa, Hw->FrpcDmaPa, 7U, 103, QCOM_FASTRPC_PD_SENSORS,
+                                               "adsp_default_listener", &Hw->FrpcOut0Off, &Hw->FrpcMsg);
+    } else if (stage == 8U) {
+        rc = qcom_fastrpc_build_invoke0(Hw->FrpcDmaVa, Hw->FrpcDmaPa, 8U, 103, QCOM_FASTRPC_PD_SENSORS,
+                                        Hw->FrpcDefHandle, 0U /* adsp_default_listener_register */, &Hw->FrpcMsg);
+    } else if (stage == 9U && Hw->FrpcHeapVa && Hw->FrpcHeapPa) {
+        rc = qcom_flis_build_next2(&Hw->FrpcLis, Hw->FrpcHeapVa, Hw->FrpcHeapPa,
+                                   103, QCOM_FASTRPC_PD_SENSORS, 0U, 0, 0U, &Hw->FrpcMsg);
+        if (rc == 0) {
+            QaudFrpcCleanPoC(Hw->FrpcHeapVa + FLIS_META_OFF, QCOM_FASTRPC_PAGE_SIZE);
+            Hw->FrpcStage = stage;
+            Hw->FrpcTxPending = 1U;
+        }
+        return;
+    }
+    if (rc == 0) {
+        QaudFrpcCleanPoC(Hw->FrpcDmaVa, QCOM_FASTRPC_PAGE_SIZE);
+        Hw->FrpcStage = stage;
+        Hw->FrpcTxPending = 1U;
+    }
+}
+
+static VOID ServiceFastrpc(QCOM_AUD_HW *Hw) {
+    if (!Hw || !Hw->Glink.active) return;
+    if (!Hw->Glink.frpc_opened_local || !Hw->Glink.frpc_opened_remote) return;
+
+    /* Lazy-init SMMU compute-cb@3 (SID 0x1003/0x1063) + <4GB DMA pages BEFORE stage 1 */
+    if (Hw->FrpcStage == 0U) {
+        if (!Hw->FrpcDmaVa) {
+            PHYSICAL_ADDRESS lo, hi, bd;
+            lo.QuadPart = 0; hi.QuadPart = 0x00000000FFFFFFFFLL; bd.QuadPart = 0;
+            PVOID dva = MmAllocateContiguousMemorySpecifyCache(QCOM_FASTRPC_PAGE_SIZE, lo, hi, bd, MmNonCached);
+            PVOID hva = MmAllocateContiguousMemorySpecifyCache(FRPC_HEAP_BYTES, lo, hi, bd, MmNonCached);
+            if (!dva || !hva) {
+                if (dva) MmFreeContiguousMemorySpecifyCache(dva, QCOM_FASTRPC_PAGE_SIZE, MmNonCached);
+                if (hva) MmFreeContiguousMemorySpecifyCache(hva, FRPC_HEAP_BYTES, MmNonCached);
+                QcomAudLogFmt("[FASTRPC] <4GB DMA alloc failed -> sensorspd disabled\r\n");
+                QcomAudLogFlush();
+                Hw->FrpcStage = 10U;
+                return;
+            }
+            Hw->FrpcDmaVa  = (uint8_t *)dva;
+            Hw->FrpcDmaPa  = (uint64_t)MmGetPhysicalAddress(dva).QuadPart;
+            Hw->FrpcHeapVa = (uint8_t *)hva;
+            Hw->FrpcHeapPa = (uint64_t)MmGetPhysicalAddress(hva).QuadPart;
+            RtlZeroMemory(dva, QCOM_FASTRPC_PAGE_SIZE);
+            RtlZeroMemory(hva, FRPC_HEAP_BYTES);
+            QaudFrpcCleanPoC(dva, QCOM_FASTRPC_PAGE_SIZE);
+            QaudFrpcCleanPoC(hva, FRPC_HEAP_BYTES);
+        }
+        if (!Hw->FrpcSmmu.active) {
+            if (!AppsSmmuMapFastrpc(&Hw->FrpcSmmu)) {
+                QcomAudLogFmt("[FASTRPC] SMMU compute-cb@3 map failed -> refusing unmapped FastRPC!\r\n");
+                QcomAudLogFlush();
+                Hw->FrpcStage = 10U;
+                return;
+            }
+        }
+        QcomAudLogFmt("[FASTRPC] ready dma=0x%llx heap=0x%llx smmu_cb=%u -> stage 1\r\n",
+                      (unsigned long long)Hw->FrpcDmaPa, (unsigned long long)Hw->FrpcHeapPa, Hw->FrpcSmmu.cbIdx);
+        QcomAudLogFlush();
+        QaudFrpcQueueStage(Hw, 1U);
+    }
+
+    /* Advance stage 2 -> 4 once SERVLOC answered >= 7 */
+    if (Hw->FrpcStage == 2U && Hw->Qrtr.servloc_ans >= 7U && !Hw->FrpcTxPending) {
+        QaudFrpcQueueStage(Hw, 4U);
+    }
+
+    /* Pump pending TX */
+    if (Hw->FrpcTxPending) {
+        if (GlinkSendFrpcData(&Hw->Glink, &Hw->FrpcMsg, (uint32_t)sizeof(Hw->FrpcMsg))) {
+            Hw->FrpcTxPending = 0U;
+        }
+    }
+
+    /* Drain RX responses (burst up to 128 back-to-back next2 syscalls so 1200 registry RPCs finish in ~1-2s!) */
+    for (ULONG n = 0; n < 128U; n++) {
+        uint8_t rx[FRPC_RX_PKT_MAX];
+        int len = GlinkPopFrpcPacket(&Hw->Glink, rx, sizeof(rx));
+        if (len <= 0 && n > 0U && Hw->FrpcStage == 9U) {
+            for (ULONG w = 0; w < 20U; w++) {
+                KeStallExecutionProcessor(150U);
+                GlinkPollOnce(&Hw->Glink);
+                len = GlinkPopFrpcPacket(&Hw->Glink, rx, sizeof(rx));
+                if (len > 0) break;
+            }
+        }
+        if (len <= 0) break;
+        uint64_t rctx = 0;
+        int32_t rv = -1;
+        if (qcom_fastrpc_parse_rsp(rx, (uint32_t)len, &rctx, &rv) != 0) continue;
+
+        uint8_t st = Hw->FrpcStage;
+        if (st == 9U && Hw->FrpcHeapVa && Hw->FrpcHeapPa) {
+            if (rv != 0) {
+                QcomAudLogFmt("[FASTRPC] next2 err rv=0x%x\r\n", (unsigned)rv);
+                QcomAudLogFlush();
+                Hw->FrpcStage = 10U;
+                continue;
+            }
+            QaudFrpcCleanPoC(Hw->FrpcHeapVa + FLIS_META_OFF, QCOM_FASTRPC_PAGE_SIZE);
+            const uint32_t *out0 = (const uint32_t *)(Hw->FrpcHeapVa + FLIS_META_OFF + Hw->FrpcLis.out0_off);
+            uint32_t lctx = out0[0], lhandle = out0[1], lsc = out0[2], lreq = out0[3];
+            if (lreq > 0U && lreq <= FLIS_IN_CAP) {
+                QaudFrpcCleanPoC(Hw->FrpcHeapVa + FLIS_IN_OFF, lreq);
+            }
+            uint32_t prevLen = 0U;
+            int32_t prevRes = qcom_flis_dispatch(&Hw->FrpcLis, Hw->FrpcHeapVa, lhandle, lsc, lreq, &prevLen);
+            if (Hw->FrpcLis.calls <= 6U || prevRes != 0) {
+                QcomAudLogFmt("[FASTRPC] next2 #%u h=0x%x sc=0x%x req=%u res=0x%x olen=%u\r\n",
+                              Hw->FrpcLis.calls, lhandle, lsc, lreq, (unsigned)prevRes, prevLen);
+                QcomAudLogFlush();
+            }
+            if (prevLen > 0U) QaudFrpcCleanPoC(Hw->FrpcHeapVa + FLIS_PREV_OFF, prevLen);
+            if (qcom_flis_build_next2(&Hw->FrpcLis, Hw->FrpcHeapVa, Hw->FrpcHeapPa,
+                                      103, QCOM_FASTRPC_PD_SENSORS, lctx, prevRes, prevLen, &Hw->FrpcMsg) == 0) {
+                QaudFrpcCleanPoC(Hw->FrpcHeapVa + FLIS_META_OFF, QCOM_FASTRPC_PAGE_SIZE);
+                Hw->FrpcTxPending = 1U;
+            }
+            if (Hw->FrpcTxPending && GlinkSendFrpcData(&Hw->Glink, &Hw->FrpcMsg, (uint32_t)sizeof(Hw->FrpcMsg))) {
+                Hw->FrpcTxPending = 0U;
+            }
+            continue;
+        }
+
+        uint32_t w0 = 0, w1 = 0;
+        if (Hw->FrpcDmaVa && Hw->FrpcOut0Off + 8U <= QCOM_FASTRPC_PAGE_SIZE) {
+            QaudFrpcCleanPoC(Hw->FrpcDmaVa, QCOM_FASTRPC_PAGE_SIZE);
+            const uint32_t *out0 = (const uint32_t *)(Hw->FrpcDmaVa + Hw->FrpcOut0Off);
+            w0 = out0[0]; w1 = out0[1];
+        }
+        QcomAudLogFmt("[FASTRPC] rsp stage=%u rv=0x%x o0=0x%x o1=0x%x\r\n", st, (unsigned)rv, w0, w1);
+        QcomAudLogFlush();
+        if (st == 1U) {
+            Hw->FrpcStage = 2U;
+        } else if (st == 4U && rv == 0) {
+            QaudFrpcQueueStage(Hw, 6U);
+        } else if (st == 6U && rv == 0) {
+            QaudFrpcQueueStage(Hw, 7U);
+        } else if (st == 7U && rv == 0 && w1 == 0U) {
+            Hw->FrpcDefHandle = w0;
+            QaudFrpcQueueStage(Hw, 8U);
+        } else if (st == 8U && rv == 0) {
+            qcom_flis_init(&Hw->FrpcLis, QaudTftpReadCb, QaudTftpFreeCb,
+                           QaudFsStatCb, QaudFsListDirCb, QaudFrpcLogCb, Hw);
+            QaudFrpcQueueStage(Hw, 9U);
+        } else {
+            Hw->FrpcStage = 10U;
+        }
+        if (Hw->FrpcTxPending && GlinkSendFrpcData(&Hw->Glink, &Hw->FrpcMsg, (uint32_t)sizeof(Hw->FrpcMsg))) {
+            Hw->FrpcTxPending = 0U;
+        }
+    }
 }
 
 static VOID ServiceIpcrtr(QCOM_AUD_HW *Hw) {
@@ -4198,10 +5109,26 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
         if (curGen != qrtrGen) {
             qrtrGen = curGen;
             pmicWaitTicks = 0U;
+            qcom_tftp_shutdown(&Hw->Tftp);
+            Hw->TftpLogs = 0U;
+            QaudFrpcCleanup(Hw);
+            Hw->FrpcLogs = 0U;
+            Hw->AlsSvcFound = 0U; Hw->AlsSuidSent = 0U; Hw->AlsSuidValid = 0U; Hw->AlsEnabled = 0U;
             qaud_qrtr_init(&Hw->Qrtr, QrtrIoSend, BmIoLogLine, Hw);
+            Hw->Qrtr.data_fn    = QaudQrtrOnData;
+            Hw->Qrtr.new_svc_fn = QaudQrtrOnNewSvc;
+            qcom_tftp_init(&Hw->Tftp, &Hw->Qrtr, QaudTftpReadCb, QaudTftpFreeCb, QaudTftpLogCb, Hw);
+            (void)qaud_qrtr_add_local(&Hw->Qrtr, QCOM_TFTP_SVC_ID, 0x0001U, QCOM_TFTP_LISTEN_PORT0);
+            (void)qaud_qrtr_add_local(&Hw->Qrtr, QCOM_TFTP_SVC_ID, 0x0101U, QCOM_TFTP_LISTEN_PORT1);
+            (void)qaud_qrtr_add_local(&Hw->Qrtr, QCOM_TFTP_SVC_ID, 0x0201U, QCOM_TFTP_LISTEN_PORT2);
+            (void)qaud_qrtr_add_local(&Hw->Qrtr, QCOM_TFTP_SVC_ID, 0x0301U, QCOM_TFTP_LISTEN_PORT3);
+            (void)qaud_qrtr_add_local(&Hw->Qrtr, 0U, 0U, QRTR_CLIENT_PORT);
         }
         GlinkPollOnce(&Hw->Glink);
         ServiceIpcrtr(Hw);
+        if (reactorStartMs != 0ULL && (BmIoNowMs(Hw) - reactorStartMs) >= 3500ULL) {
+            ServiceFastrpc(Hw);
+        }
 
         /* 2. Wait cleanly for ADSP charger_pd to announce PMIC_RTR_ADSP_APPS (passive-open);
          *    after 4s (80 x 50ms) try one safe active OPEN (still NEVER sending SIGNALS). */
@@ -4567,7 +5494,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.12.0 starting (SC8581 XM_BATT_KEYBOARD_PLUGIN 0xe4 WPCGATE=0 fix + clean PDPHY br=0 + AudioReach + SMP2P + RPMh USB PHY rails + IPCRTR/PD-Mapper + UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.13.0 starting (SMMU FastRPC sensorspd + QSH ALS IPC + SC8581 XM_BATT_KEYBOARD_PLUGIN 0xe4 WPCGATE=0 + AudioReach + SMP2P + RPMh USB PHY + IPCRTR/TFTP + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -4703,6 +5630,18 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         InitializeObjectAttributes(&oaKbdReq, &uKbdReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
         (void)ExCreateCallback(&hw->KbdReqCb, &oaKbdReq, TRUE, TRUE);
 
+        /* Shared ADSP QSH ALS lux publisher -> QcomSensors (\\Callback\\WinShengAlsLux) */
+        UNICODE_STRING uAlsPub, uAlsReq;
+        OBJECT_ATTRIBUTES oaAlsPub, oaAlsReq;
+        RtlInitUnicodeString(&uAlsPub, L"\\Callback\\WinShengAlsLux");
+        InitializeObjectAttributes(&oaAlsPub, &uAlsPub, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&hw->AlsPubCb, &oaAlsPub, TRUE, TRUE);
+        RtlInitUnicodeString(&uAlsReq, L"\\Callback\\WinShengAlsReq");
+        InitializeObjectAttributes(&oaAlsReq, &uAlsReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&hw->AlsReqCb, &oaAlsReq, TRUE, TRUE)) && hw->AlsReqCb) {
+            hw->AlsReqReg = ExRegisterCallback(hw->AlsReqCb, QcomAudAlsReqCb, hw);
+        }
+
         (void)PoRegisterPowerSettingCallback(NULL, &kQcomAudGuidConsoleDisplayState,
                                              QcomAudDispPowerCb, hw, &hw->DispPowerReg);
     }
@@ -4747,6 +5686,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
         ExUnregisterCallback(Hw->KbdPluginReg);
         Hw->KbdPluginReg = NULL;
     }
+    if (Hw->AlsReqReg) {
+        ExUnregisterCallback(Hw->AlsReqReg);
+        Hw->AlsReqReg = NULL;
+    }
     if (Hw->BattmgrThreadObj) {
         InterlockedExchange(&Hw->BattmgrTerminate, 1);
         KeSetEvent(&Hw->BattmgrStopEvent, IO_NO_INCREMENT, FALSE);
@@ -4755,6 +5698,16 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
         KeWaitForSingleObject(Hw->BattmgrThreadObj, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(Hw->BattmgrThreadObj);
         Hw->BattmgrThreadObj = NULL;
+    }
+    qcom_tftp_shutdown(&Hw->Tftp);
+    QaudFrpcCleanup(Hw);
+    if (Hw->AlsReqCb) {
+        ObDereferenceObject(Hw->AlsReqCb);
+        Hw->AlsReqCb = NULL;
+    }
+    if (Hw->AlsPubCb) {
+        ObDereferenceObject(Hw->AlsPubCb);
+        Hw->AlsPubCb = NULL;
     }
     if (Hw->KbdReqCb) {
         ObDereferenceObject(Hw->KbdReqCb);
