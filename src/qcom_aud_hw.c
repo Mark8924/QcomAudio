@@ -952,7 +952,37 @@ static BOOLEAN SmemAllocUncachedItem(volatile uint8_t *smem, uint16_t tgt_h0, ui
     return ok;
 }
 
-static VOID EnsureSmp2pMasterKernel(volatile uint8_t *smem) {
+static VOID KickSmp2pIpcc(volatile uint8_t *ipcc) {
+    if (!ipcc) return;
+    __dmb(_ARM64_BARRIER_SY);
+    Wr32(ipcc, IPCC_SEND_ID_OFF, (IPCC_CLIENT_LPASS << 16) | IPCC_SIGNAL_SMP2P);
+}
+
+/* Acknowledge ADSP's SMP2P RESTART handshake (item 443 flags bit 0 -> item 429 flags bit 1)
+ * matching Linux qcom_smp2p and UniXNU QcomSmp2p.h. */
+static BOOLEAN ServiceSmp2pAck(volatile uint8_t *smem, volatile uint8_t *ipcc) {
+    if (!smem) return FALSE;
+    uint32_t inOff = 0, inSz = 0, outOff = 0, outSz = 0;
+    if (!SmemFindItem(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_SMP2P_ADSP_IN, &inOff, &inSz)) return FALSE;
+    if (!SmemFindItem(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_SMP2P_ADSP_OUT, &outOff, &outSz)) return FALSE;
+    if (inSz < 20U || outSz < 20U) return FALSE;
+    if (Rd32(smem, inOff) != SMP2P_MAGIC || Rd32(smem, outOff) != SMP2P_MAGIC) return FALSE;
+
+    uint32_t inFlags  = Rd32(smem, inOff + 16U);
+    uint32_t outFlags = Rd32(smem, outOff + 16U);
+    uint32_t inRestart = inFlags & 1U;
+    uint32_t outAck    = (outFlags >> 1) & 1U;
+    if (inRestart != outAck) {
+        if (inRestart) outFlags |= (1U << 1);
+        else           outFlags &= ~(1U << 1);
+        Wr32(smem, outOff + 16U, outFlags);
+        KickSmp2pIpcc(ipcc);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static VOID EnsureSmp2pMasterKernel(volatile uint8_t *smem, volatile uint8_t *ipcc) {
     if (!smem) return;
     uint32_t off = 0, sz = 0;
     BOOLEAN existed = SmemFindItem(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_SMP2P_ADSP_OUT, &off, &sz);
@@ -968,9 +998,9 @@ static VOID EnsureSmp2pMasterKernel(volatile uint8_t *smem) {
         for (uint32_t b = 0; b + 4U <= sz; b += 4U) {
             Wr32(smem, off + b, 0U);
         }
-        /* version=1, features=0, local_pid=APPS(0), remote_pid=ADSP(2), total=16, valid=1 */
+        /* version=1, features=SMP2P_FEATURE_SSR_ACK(1), local_pid=APPS(0), remote_pid=ADSP(2), total=16, valid=1 */
         Wr32(smem, off + 0U,  SMP2P_MAGIC);
-        Wr32(smem, off + 4U,  1U);
+        Wr32(smem, off + 4U,  1U | (1U << 8));
         Wr32(smem, off + 8U,  (uint32_t)SMEM_HOST_APPS | ((uint32_t)SMEM_HOST_ADSP << 16));
         Wr32(smem, off + 12U, 16U | (0U << 16));
         Wr32(smem, off + 16U, 0U);
@@ -983,7 +1013,8 @@ static VOID EnsureSmp2pMasterKernel(volatile uint8_t *smem) {
         Wr32(smem, off + 12U, 16U | (1U << 16));
         __dmb(_ARM64_BARRIER_SY);
     }
-    QcomAudLogFmt("[PIL] SMP2P item %u master-kernel ready (existed=%d off=0x%x sz=%u)\r\n",
+    KickSmp2pIpcc(ipcc);
+    QcomAudLogFmt("[PIL] SMP2P item %u master-kernel ready + kicked (existed=%d off=0x%x sz=%u)\r\n",
                   SMEM_SMP2P_ADSP_OUT, existed ? 1 : 0, off, sz);
 }
 
@@ -1067,33 +1098,75 @@ static uint32_t FindArcIdx(const CMD_DB_ARC *arc, uint16_t minVlvl) {
     return 0U;
 }
 
-static BOOLEAN RpmhWriteTcs0(volatile uint8_t *rscDrv2, uint32_t addr, uint32_t data) {
-    if (!rscDrv2 || addr == 0U) return FALSE;
-    volatile uint8_t *tcs = rscDrv2 + 0xD00U;
+/* Use active TCS 1 (+0x2A0 stride on SM8550 RSC v3) so QcomAudio never contends
+ * with WiFi/keyboard/power drivers using TCS 0 (UniXNU AdspProbe parity). */
+static BOOLEAN RpmhWriteTcs(volatile uint8_t *rscDrv2, uint32_t tcsIdx, uint32_t addr, uint32_t data) {
+    if (!rscDrv2 || addr == 0U || tcsIdx > 2U) return FALSE;
+    volatile uint8_t *irqBase = rscDrv2 + 0xD00U;
+    volatile uint8_t *tcs     = irqBase + tcsIdx * 0x2A0U;
+    uint32_t irqBit           = 1U << tcsIdx;
     if (!PollMaskMs(tcs, 0x28U, 1U, 1U, 10U)) return FALSE;
-    uint32_t svIrq = Rd32(tcs, 0x00U), svEn = Rd32(tcs, 0x2CU);
+    uint32_t svIrq = Rd32(irqBase, 0x00U), svW = Rd32(tcs, 0x20U), svEn = Rd32(tcs, 0x2CU);
     uint32_t svM = Rd32(tcs, 0x34U), svA = Rd32(tcs, 0x38U), svD = Rd32(tcs, 0x3CU);
-    Wr32(tcs, 0x08U, 1U);
-    if ((svIrq & 1U) == 0U) Wr32(tcs, 0x00U, svIrq | 1U);
+    Wr32(irqBase, 0x08U, irqBit);
+    if ((svIrq & irqBit) == 0U) Wr32(irqBase, 0x00U, svIrq | irqBit);
     Wr32(tcs, 0x2CU, 0U);
     Wr32(tcs, 0x34U, 8U | 0x100U | 0x10000U);
     Wr32(tcs, 0x38U, addr);
     Wr32(tcs, 0x3CU, data);
+    Wr32(tcs, 0x20U, 1U);
     Wr32(tcs, 0x2CU, 1U);
     uint32_t c = Rd32(tcs, 0x24U);
     c &= ~(1U << 24); Wr32(tcs, 0x24U, c); (void)Rd32(tcs, 0x24U);
     c &= ~(1U << 16); Wr32(tcs, 0x24U, c); (void)Rd32(tcs, 0x24U);
     c |=  (1U << 16); Wr32(tcs, 0x24U, c); (void)Rd32(tcs, 0x24U);
     c |=  (1U << 24); Wr32(tcs, 0x24U, c);
-    BOOLEAN ok = PollMaskMs(tcs, 0x04U, 1U, 1U, 100U);
+    BOOLEAN ok = PollMaskMs(irqBase, 0x04U, irqBit, irqBit, 100U);
     BOOLEAN id = PollMaskMs(tcs, 0x28U, 1U, 1U, 10U);
     if (id) {
-        Wr32(tcs, 0x2CU, 0U); Wr32(tcs, 0x34U, svM); Wr32(tcs, 0x38U, svA); Wr32(tcs, 0x3CU, svD);
+        Wr32(tcs, 0x2CU, 0U); Wr32(tcs, 0x20U, svW);
+        Wr32(tcs, 0x34U, svM); Wr32(tcs, 0x38U, svA); Wr32(tcs, 0x3CU, svD);
         Wr32(tcs, 0x2CU, svEn);
     }
-    Wr32(tcs, 0x08U, 1U);
-    if (svIrq != Rd32(tcs, 0x00U)) Wr32(tcs, 0x00U, svIrq);
+    Wr32(irqBase, 0x08U, irqBit);
+    if (svIrq != Rd32(irqBase, 0x00U)) Wr32(irqBase, 0x00U, svIrq);
     return (ok && id);
+}
+
+static uint32_t g_AdspLcxAddr = 0U;
+static uint32_t g_AdspLmxAddr = 0U;
+static BOOLEAN  g_AdspHandedOver = FALSE;
+
+static VOID ServiceAdspSmp2pAndHandover(volatile uint8_t *smem, volatile uint8_t *ipcc) {
+    if (!smem) return;
+    (void)ServiceSmp2pAck(smem, ipcc);
+    if (g_AdspHandedOver) return;
+    uint32_t sv = 0U;
+    if (ReadSmp2pEntry(smem, SMEM_SMP2P_ADSP_IN, "slave-kernel", &sv) && (sv & (1U << 2))) {
+        g_AdspHandedOver = TRUE;
+        if (g_AdspLcxAddr != 0U || g_AdspLmxAddr != 0U) {
+            volatile uint8_t *rsc = MapIo(PA_RSC_DRV2_BASE, SZ_RSC_DRV2);
+            if (rsc) {
+                BOOLEAN okLcx = (g_AdspLcxAddr == 0U) || RpmhWriteTcs(rsc, 1U, g_AdspLcxAddr, 0U);
+                BOOLEAN okLmx = (g_AdspLmxAddr == 0U) || RpmhWriteTcs(rsc, 1U, g_AdspLmxAddr, 0U);
+                UnmapIo(&rsc, SZ_RSC_DRV2);
+                QcomAudLogFmt("[PIL] SMP2P handover (sv=0x%x) -> released lcx/lmx proxy votes (ok=%d/%d)\r\n",
+                              sv, okLcx ? 1 : 0, okLmx ? 1 : 0);
+                QcomAudLogFlush();
+            }
+        }
+    }
+}
+
+static VOID PollAdspSmp2pHandoverOnce(VOID) {
+    if (g_AdspHandedOver) return;
+    volatile uint8_t *smem = MapIo(PA_SMEM_BASE, SZ_SMEM);
+    volatile uint8_t *ipcc = MapIo(PA_IPCC_BASE, SZ_IPCC);
+    if (smem) {
+        ServiceAdspSmp2pAndHandover(smem, ipcc);
+    }
+    UnmapIo(&ipcc, SZ_IPCC);
+    UnmapIo(&smem, SZ_SMEM);
 }
 
 static BOOLEAN AossQmpSend(const char *msg) {
@@ -1369,13 +1442,19 @@ static BOOLEAN BootAdspFresh(VOID) {
             SleepMs(50U);
             QcomAudLogFmt("[PIL] Clean reset of prior ADSP session\r\n");
         }
-        /* Allocate SMP2P APPS->ADSP item 429 ("master-kernel") BEFORE PAS_AUTH_AND_RESET,
-         * matching Linux qcom_smp2p_probe() and UniXNU AdspProbe.cpp. */
-        EnsureSmp2pMasterKernel(smemPre);
+        /* Allocate SMP2P APPS->ADSP item 429 ("master-kernel") and ring SMP2P doorbell BEFORE
+         * PAS_AUTH_AND_RESET, matching Linux qcom_smp2p_probe() and UniXNU AdspProbe.cpp. */
+        volatile uint8_t *ipccPre = MapIo(PA_IPCC_BASE, SZ_IPCC);
+        EnsureSmp2pMasterKernel(smemPre, ipccPre);
+        UnmapIo(&ipccPre, SZ_IPCC);
         UnmapIo(&smemPre, SZ_SMEM);
     }
 
-    /* Vote ONLY ADSP rails (xo.lvl, lcx.lvl, lmx.lvl, ldob1) - NEVER touch cx/mx/lnoc/LP0 */
+    /* Vote ADSP proxy rails on active TCS 1 (never colliding with WiFi/keyboard TCS 0) and
+     * release lcx.lvl/lmx.lvl upon ADSP SMP2P kHandover (bit 2), matching UniXNU AdspProbe. */
+    g_AdspLcxAddr = 0U;
+    g_AdspLmxAddr = 0U;
+    g_AdspHandedOver = FALSE;
     const volatile uint8_t *db = MapIo(PA_CMD_DB_BASE, SZ_CMD_DB);
     volatile uint8_t *rsc = MapIo(PA_RSC_DRV2_BASE, SZ_RSC_DRV2);
     if (!db || !rsc) {
@@ -1391,57 +1470,48 @@ static BOOLEAN BootAdspFresh(VOID) {
     for (uint32_t i = 0; i < 3U; i++) {
         CMD_DB_ARC info;
         if (CmdDbLookupArc(db, arcVotes[i].name, &info) && info.Addr != 0U) {
-            (void)RpmhWriteTcs0(rsc, info.Addr, FindArcIdx(&info, arcVotes[i].minVlvl));
+            if (i == 1U) g_AdspLcxAddr = info.Addr;
+            if (i == 2U) g_AdspLmxAddr = info.Addr;
+            (void)RpmhWriteTcs(rsc, 1U, info.Addr, FindArcIdx(&info, arcVotes[i].minVlvl));
         }
     }
-    uint32_t ldob1 = CmdDbLookup(db, "ldob1");
-    if (ldob1 != 0U) {
-        (void)RpmhWriteTcs0(rsc, ldob1 + 0x0U, 1800U);
-        (void)RpmhWriteTcs0(rsc, ldob1 + 0x8U, 7U);
-        (void)RpmhWriteTcs0(rsc, ldob1 + 0x4U, 1U);
-    }
-    /* USB-C / Type-C / USB PHY / eUSB2-repeater PM8550 rails from sheng.dtb (needed before ADSP charger_pd init):
-     * - bobb1 (3296mV, PMIC5_BOB_MODE_AUTO=6): fsa4480@42 SBU1/SBU2 mux vcc-supply
+    /* USB-C / Type-C / USB PHY / eUSB2-repeater PM8550 rails matching BOTH TWRP and UniXNU:
+     * NOTE: pm_humu_l1 (ldob1) and pm_humu_bob1 (bobb1) are DISABLED (users=0) in working TWRP
+     *       and NEVER voted in UniXNU — do NOT force them ON!
      * - ldob5 (3104mV, NPM=7): pm8550b-eusb2-repeater vdd3-supply
      * - ldob15 (1800mV, NPM=7): pm8550b-eusb2-repeater vdd18-supply
      * - ldoe1 (880mV, NPM=7): USB QMP/eUSB2 PHY vdda-phy
      * - ldoe3 (1200mV, NPM=7): USB QMP/eUSB2 PHY vdda-pll
      * - ldof3 (912mV, NPM=7): USB eUSB2 PHY vdda-qref */
-    uint32_t bobb1 = CmdDbLookup(db, "bobb1");
-    if (bobb1 != 0U) {
-        (void)RpmhWriteTcs0(rsc, bobb1 + 0x0U, 3296U);
-        (void)RpmhWriteTcs0(rsc, bobb1 + 0x8U, 6U);
-        (void)RpmhWriteTcs0(rsc, bobb1 + 0x4U, 1U);
-    }
     uint32_t ldob5 = CmdDbLookup(db, "ldob5");
     if (ldob5 != 0U) {
-        (void)RpmhWriteTcs0(rsc, ldob5 + 0x0U, 3104U);
-        (void)RpmhWriteTcs0(rsc, ldob5 + 0x8U, 7U);
-        (void)RpmhWriteTcs0(rsc, ldob5 + 0x4U, 1U);
+        (void)RpmhWriteTcs(rsc, 1U, ldob5 + 0x0U, 3104U);
+        (void)RpmhWriteTcs(rsc, 1U, ldob5 + 0x8U, 7U);
+        (void)RpmhWriteTcs(rsc, 1U, ldob5 + 0x4U, 1U);
     }
     uint32_t ldob15 = CmdDbLookup(db, "ldob15");
     if (ldob15 != 0U) {
-        (void)RpmhWriteTcs0(rsc, ldob15 + 0x0U, 1800U);
-        (void)RpmhWriteTcs0(rsc, ldob15 + 0x8U, 7U);
-        (void)RpmhWriteTcs0(rsc, ldob15 + 0x4U, 1U);
+        (void)RpmhWriteTcs(rsc, 1U, ldob15 + 0x0U, 1800U);
+        (void)RpmhWriteTcs(rsc, 1U, ldob15 + 0x8U, 7U);
+        (void)RpmhWriteTcs(rsc, 1U, ldob15 + 0x4U, 1U);
     }
     uint32_t ldoe1 = CmdDbLookup(db, "ldoe1");
     if (ldoe1 != 0U) {
-        (void)RpmhWriteTcs0(rsc, ldoe1 + 0x0U, 880U);
-        (void)RpmhWriteTcs0(rsc, ldoe1 + 0x8U, 7U);
-        (void)RpmhWriteTcs0(rsc, ldoe1 + 0x4U, 1U);
+        (void)RpmhWriteTcs(rsc, 1U, ldoe1 + 0x0U, 880U);
+        (void)RpmhWriteTcs(rsc, 1U, ldoe1 + 0x8U, 7U);
+        (void)RpmhWriteTcs(rsc, 1U, ldoe1 + 0x4U, 1U);
     }
     uint32_t ldoe3 = CmdDbLookup(db, "ldoe3");
     if (ldoe3 != 0U) {
-        (void)RpmhWriteTcs0(rsc, ldoe3 + 0x0U, 1200U);
-        (void)RpmhWriteTcs0(rsc, ldoe3 + 0x8U, 7U);
-        (void)RpmhWriteTcs0(rsc, ldoe3 + 0x4U, 1U);
+        (void)RpmhWriteTcs(rsc, 1U, ldoe3 + 0x0U, 1200U);
+        (void)RpmhWriteTcs(rsc, 1U, ldoe3 + 0x8U, 7U);
+        (void)RpmhWriteTcs(rsc, 1U, ldoe3 + 0x4U, 1U);
     }
     uint32_t ldof3 = CmdDbLookup(db, "ldof3");
     if (ldof3 != 0U) {
-        (void)RpmhWriteTcs0(rsc, ldof3 + 0x0U, 912U);
-        (void)RpmhWriteTcs0(rsc, ldof3 + 0x8U, 7U);
-        (void)RpmhWriteTcs0(rsc, ldof3 + 0x4U, 1U);
+        (void)RpmhWriteTcs(rsc, 1U, ldof3 + 0x0U, 912U);
+        (void)RpmhWriteTcs(rsc, 1U, ldof3 + 0x8U, 7U);
+        (void)RpmhWriteTcs(rsc, 1U, ldof3 + 0x4U, 1U);
     }
     UnmapIo(&rsc, SZ_RSC_DRV2);
     UnmapIo((volatile uint8_t **)&db, SZ_CMD_DB);
@@ -1451,8 +1521,8 @@ static BOOLEAN BootAdspFresh(VOID) {
         QcomAudLogFlush();
         return FALSE;
     }
-    QcomAudLogFmt("[PIL] RPMh (ldob1=0x%x bobb1=0x%x ldob5=0x%x ldob15=0x%x ldoe1=0x%x ldoe3=0x%x ldof3=0x%x) + AOSS QMP adsp=on OK\r\n",
-                  ldob1, bobb1, ldob5, ldob15, ldoe1, ldoe3, ldof3);
+    QcomAudLogFmt("[PIL] fwDir=%ws RPMh (ldob5=0x%x ldob15=0x%x ldoe1=0x%x ldoe3=0x%x ldof3=0x%x; ldob1/bobb1 untouched) + AOSS QMP adsp=on OK\r\n",
+                  fwDir, ldob5, ldob15, ldoe1, ldoe3, ldof3);
     QcomAudLogFlush();
 
     PVOID dtbMetaVa = NULL; SIZE_T dtbMetaSz = 0;
@@ -1492,10 +1562,15 @@ static BOOLEAN BootAdspFresh(VOID) {
     SleepMs(350U);
 
     volatile uint8_t *smem = MapIo(PA_SMEM_BASE, SZ_SMEM);
-    if (!smem) return FALSE;
+    volatile uint8_t *ipcc = MapIo(PA_IPCC_BASE, SZ_IPCC);
+    if (!smem) {
+        UnmapIo(&ipcc, SZ_IPCC);
+        return FALSE;
+    }
     BOOLEAN ready = FALSE;
     for (ULONG w = 0; w < 500U; w++) {
         uint32_t sv = 0, fo = 0, fs = 0;
+        ServiceAdspSmp2pAndHandover(smem, ipcc);
         BOOLEAN smpOk = ReadSmp2pEntry(smem, SMEM_SMP2P_ADSP_IN, "slave-kernel", &sv);
         BOOLEAN f1Ok  = SmemFindItem(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_GLINK_FIFO_1, &fo, &fs);
         if (smpOk && (sv & 1U)) {
@@ -1503,12 +1578,14 @@ static BOOLEAN BootAdspFresh(VOID) {
             break;
         }
         if (f1Ok && fs >= 4096U) {
-            QcomAudLogFmt("[PIL] ADSP ready in %ums (FIFO1 sz=%u)\r\n", w * 10U + 350U, fs);
+            QcomAudLogFmt("[PIL] ADSP ready in %ums (FIFO1 sz=%u smp2p=0x%x handover=%d)\r\n",
+                          w * 10U + 350U, fs, smpOk ? sv : 0xFFFFFFFFU, g_AdspHandedOver ? 1 : 0);
             ready = TRUE;
             break;
         }
         SleepMs(10U);
     }
+    UnmapIo(&ipcc, SZ_IPCC);
     UnmapIo(&smem, SZ_SMEM);
     if (ready) {
         DumpPm8550bChargerSpmi("POST-ADSP");
@@ -3614,19 +3691,51 @@ static VOID DumpPm8550bChargerSpmi(const char *tag) {
     for (uint32_t k = 0; k < 8U; k++) {
         DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, kPm8550bPages[k], kStdRegs);
     }
-    /* Extra Type-C CID/status + IRQ + ExitState/LPD/Water/SBU regs (0x2b0e..0x2b87) */
+    /* Extra PM8550B SCHG_USB (0x2950/54/80/84) + SCHG_WLS (0x2a40/44/50/54) + Type-C CID/IRQ/LPD regs */
+    static const uint8_t kUsbExtRegs[4]   = { 0x50U, 0x54U, 0x80U, 0x84U };
+    static const uint8_t kWlsCtlRegs[4]   = { 0x40U, 0x44U, 0x50U, 0x54U };
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x29U, kUsbExtRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2aU, kWlsCtlRegs);
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecCidRegs);
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecIrqRegs);
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecExtRegs);
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2bU, kTypecLpdRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0x2dU, kTypecIrqRegs);
 
-    /* PMIC2 (sid=2) GPIO2 (0x89 usb-switch) and GPIO3 (0x8a wls-load-switch) from adsp_dtb wls_chg_cfg */
+    /* PMIC2 GPIO2 (0x89 usb-switch), GPIO3 (0x8a wls-load-switch), PMIC3 GPIO5 (0x8c ext-gpio-boost) */
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 2U, 0x89U, kStdRegs);
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 2U, 0x8aU, kStdRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 3U, 0x8cU, kStdRegs);
 
-    /* SDAM 0x7f (PmSdamBm_GetOS reads 0x7f5e bit 0) on sid=0 and sid=1 */
+    /* SDAM 0x7e (ULOG properties 0x7e51..0x7e5c) + SDAM 0x7f (PmSdamBm_GetOS 0x7f5e) + eUSB2 repeater (0xfd) */
+    static const uint8_t kSdamLogRegs[4]  = { 0x50U, 0x54U, 0x58U, 0x5cU };
+    static const uint8_t kEusb2Regs[4]    = { 0x40U, 0x44U, 0x50U, 0x54U };
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 0U, 0x7eU, kSdamLogRegs);
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 0U, 0x7fU, kSdamRegs);
     DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, 1U, 0x7fU, kSdamRegs);
+    DumpSpmiPageRegs(obs, obsSz, core, cnfg, apids, tag, (uint32_t)chgSid, 0xfdU, kEusb2Regs);
+
+    /* Strictly READ-ONLY DWC3 mode observer (clock-gated on GCC_USB30_PRIM_MSTR_CBCR 0x39018) */
+    volatile uint8_t *gccObs = MapIo(PA_GCC_BASE, SZ_GCC);
+    if (gccObs) {
+        uint32_t cbcr = Rd32(gccObs, 0x39018U);
+        if ((cbcr & 1U) != 0U && (cbcr & (1U << 31)) == 0U) {
+            volatile uint8_t *dwc3Obs = MapIo(0x0A600000ULL, 0x10000U);
+            if (dwc3Obs) {
+                uint32_t gctl = Rd32(dwc3Obs, 0xC110U);
+                uint32_t gusb2 = Rd32(dwc3Obs, 0xC200U);
+                uint32_t dctl = Rd32(dwc3Obs, 0xC704U);
+                uint32_t usbcmd = Rd32(dwc3Obs, 0x0020U);
+                uint32_t portsc1 = Rd32(dwc3Obs, 0x0420U);
+                QcomAudLogFmt("[DWC3-OBS] (%s) cbcr=%08x gctl=%08x(prtcap=%u) gusb2=%08x dctl=%08x usbcmd=%08x portsc1=%08x\r\n",
+                              tag, cbcr, gctl, (gctl >> 12) & 3U, gusb2, dctl, usbcmd, portsc1);
+                UnmapIo(&dwc3Obs, 0x10000U);
+            }
+        } else {
+            QcomAudLogFmt("[DWC3-OBS] (%s) clock-gated cbcr=%08x\r\n", tag, cbcr);
+        }
+        UnmapIo(&gccObs, SZ_GCC);
+    }
 
 out:
     UnmapIo(&obs, obsSz);
@@ -3991,6 +4100,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
 
         /* 2. Wait cleanly for ADSP charger_pd to announce PMIC_RTR_ADSP_APPS (passive-open);
          *    after 4s (80 x 50ms) try one safe active OPEN (still NEVER sending SIGNALS). */
+        PollAdspSmp2pHandoverOnce();
         if (!Hw->Glink.pmic_opened_local || !Hw->Glink.pmic_opened_remote || Hw->Glink.pmic_riid_cnt == 0U) {
             pmicWaitTicks++;
             if (pmicWaitTicks == 80U && !Hw->Glink.pmic_open_sent) {
@@ -4309,7 +4419,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.8.0 starting (AudioReach + SMP2P master-kernel + RPMh USB PHY rails + IPCRTR/PD-Mapper + Delayed UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W Reactor) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.9.0 starting (AudioReach + SMP2P master-kernel + TWRP/UniXNU RPMh USB PHY rails + IPCRTR/PD-Mapper + Immediate UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W Reactor) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -4355,7 +4465,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     hw->Muted[1]      = FALSE;
     hw->CaptureProbeMode = QcomAudReadRegDword(L"CaptureProbeMode", 0U);
     hw->InspectSpkProtFw = QcomAudReadRegDword(L"InspectSpkProtFw", 0U);
-    hw->UcsiStartDelayMs = QcomAudReadRegDword(L"UcsiStartDelayMs", 1500U);
+    hw->UcsiStartDelayMs = QcomAudReadRegDword(L"UcsiStartDelayMs", 0U);
     hw->FgInitDelayMs    = QcomAudReadRegDword(L"FgInitDelayMs", 2500U);
     hw->ChargeLimitPct   = QcomAudReadRegDword(L"ChargeLimitPct", 0U);
     QcomAudLogFmt("[HW] Params: CaptureProbeMode=%u InspectSpkProtFw=%u UcsiStartDelayMs=%u FgInitDelayMs=%u ChargeLimitPct=%u\r\n",
