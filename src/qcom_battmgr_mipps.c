@@ -380,6 +380,7 @@ void bm_client_init(BM_CLIENT *cli, const BM_IO_OPS *ops) {
     cli->fixed_seed_index    = -1;
     cli->smart_chg_wanted    = -1;
     cli->smart_chg_in_flight = -1;
+    cli->kbd_last_sent       = -1;
     cli->work_snap.Magic     = WINSHENG_BATTMGR_MAGIC;
     cli->work_snap.Version   = WINSHENG_BATTMGR_VERSION;
 }
@@ -459,8 +460,17 @@ void bm_reactor_request_refresh(BM_CLIENT *cli, int include_slow) {
 
 void bm_reactor_set_keyboard_plugin(BM_CLIENT *cli, int attached) {
     if (!cli) return;
-    cli->kbd_attached = attached ? 1 : 0;
+    int val = attached ? 1 : 0;
+    if (cli->kbd_last_sent == val && !cli->kbd_pending) return;
+    cli->kbd_attached = val;
     cli->kbd_pending  = 1;
+    cli->kbd_retries  = 0U;
+}
+
+void bm_reactor_request_ovp_recover(BM_CLIENT *cli, uint64_t now_ms) {
+    if (!cli || cli->ovp_recover_stage != 0U) return;
+    cli->ovp_recover_stage  = 1U;
+    cli->ovp_recover_due_ms = now_ms;
 }
 
 static void bm_cancel_adapter_auth(BM_CLIENT *cli, const char *reason) {
@@ -2422,8 +2432,49 @@ static void bm_complete_battmgr_req(BM_CLIENT *cli, int ok, uint32_t val,
         cli->notif_enabled = 1;
         break;
 
-    case BM_TASK_KEYBOARD_PLUGIN:
+    case BM_TASK_KEYBOARD_PLUGIN: {
+        char msg[128];
+        if (ok) {
+            cli->kbd_pending   = 0;
+            cli->kbd_last_sent = cli->kbd_attached;
+            cli->kbd_retries   = 0U;
+            cli->kbd_ack_count++;
+            cli->refresh_requested = 1;
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[BATTMGR] XM_BATT_KEYBOARD_PLUGIN(%d) OK (SC8581 WPCGATE=%d OVPGATE=1 manual=%d)\r\n",
+                        cli->kbd_attached, cli->kbd_attached ? 0 : 1, cli->kbd_attached ? 1 : 0);
+        } else {
+            cli->kbd_retries++;
+            if (cli->kbd_retries >= 4U) {
+                cli->kbd_pending = 0;
+            }
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[BATTMGR] XM_BATT_KEYBOARD_PLUGIN(%d) ERR (try %u/4)\r\n",
+                        cli->kbd_attached, (unsigned)cli->kbd_retries);
+        }
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
         break;
+    }
+
+    case BM_TASK_OVP_RECOVER: {
+        char msg[112];
+        if (cli->ovp_recover_stage == 1U) {
+            cli->ovp_recover_stage  = 2U;
+            cli->ovp_recover_due_ms = now_ms + 120ULL;
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[BATTMGR] SC8581 OVP recover step 1 (DAM_OVPGATE=1 close) ok=%d\r\n", ok);
+        } else {
+            cli->ovp_recover_stage  = 0U;
+            cli->ovp_recover_due_ms = 0ULL;
+            cli->refresh_requested  = 1;
+            bm_snprintf(msg, sizeof(msg) - 1U,
+                        "[BATTMGR] SC8581 OVP recover step 2 (DAM_OVPGATE=0 open) ok=%d\r\n", ok);
+        }
+        msg[sizeof(msg) - 1U] = 0;
+        bm_log(cli, msg);
+        break;
+    }
 
     case BM_TASK_SMART_CHG: {
         int8_t was = cli->smart_chg_in_flight;
@@ -2672,14 +2723,28 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
         return (wait_ms < 200U) ? wait_ms : 200U;
     }
 
-    /* Priority 2: coalesced keyboard cover plugin state */
+    /* Priority 2: coalesced keyboard cover plugin state (SC8581 WPCGATE=0 / manual mode) */
     if (cli->kbd_pending) {
-        cli->kbd_pending = 0;
         if (bm_send_prop_req(cli, BM_TASK_KEYBOARD_PLUGIN, BATTMGR_XM_PROPERTY_SET,
                              XM_BATT_KEYBOARD_PLUGIN, cli->kbd_attached ? 1U : 0U, now_ms) == 0) {
             wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
             return wait_ms;
         }
+        return (wait_ms < 200U) ? wait_ms : 200U;
+    }
+
+    /* Priority 2a: one-shot SC8581 OVPGATE unlatch pulse if latched during ADSP boot window */
+    if (cli->ovp_recover_stage != 0U) {
+        if (now_ms >= cli->ovp_recover_due_ms) {
+            uint32_t damVal = (cli->ovp_recover_stage == 1U) ? 1U : 0U;
+            if (bm_send_prop_req(cli, BM_TASK_OVP_RECOVER, BATTMGR_XM_PROPERTY_SET,
+                                 XM_PROP_DAM_OVPGATE, damVal, now_ms) == 0) {
+                wait_ms = bm_min_wait(wait_ms, now_ms, cli->bm_inflight_deadline_ms);
+                return wait_ms;
+            }
+            return (wait_ms < 200U) ? wait_ms : 200U;
+        }
+        wait_ms = bm_min_wait(wait_ms, now_ms, cli->ovp_recover_due_ms);
     }
 
     /* Priority 2b: opt-in SM8550 XM_PROP_SMART_CHG (0x70) bypass write (NEVER writes 0x2a!) */

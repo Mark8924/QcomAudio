@@ -199,7 +199,10 @@ extern "C" {
 #define XM_BATT_SLAVE_AUTHENTIC         0xa5U
 #define XM_BATT_FG2_RM                  0xa6U
 #define XM_BATT_FG2_FCC                 0xa7U
-#define XM_BATT_KEYBOARD_PLUGIN         0xe4U
+#define XM_PROP_DAM_OVPGATE             0xdaU /* 1=close OVPGATE, 0=open OVPGATE (SC85XX_enable_ovpgate) */
+#define XM_PROP_SC8561_OVP_MOS          0xddU
+#define XM_PROP_SC8561_WPC_MOS          0xdeU /* 0=close WPCGATE, 1=open WPCGATE */
+#define XM_BATT_KEYBOARD_PLUGIN         0xe4U /* 1=manual mode + WPCGATE=0 + OVPGATE=1; 0=auto mode */
 
 /* Xiaomi SM8550 XM_PROP_SMART_CHG (0x70) mode masks (UniXNU-sheng#174 parity) */
 #define XM_SMART_CHG_NAV_ENABLE         0x03U
@@ -316,6 +319,7 @@ typedef enum _BM_REQ_OWNER_TASK {
     BM_TASK_NONE = 0,
     BM_TASK_ENABLE_NOTIF,
     BM_TASK_KEYBOARD_PLUGIN,
+    BM_TASK_OVP_RECOVER,
     BM_TASK_SMART_CHG,
     BM_TASK_AUTH,
     BM_TASK_SDP_CDP_ICL,
@@ -344,6 +348,13 @@ typedef struct _BM_CLIENT {
     /* Coalesced keyboard cover attach request (XM_BATT_KEYBOARD_PLUGIN 0xe4) */
     int       kbd_pending;
     int       kbd_attached;
+    int       kbd_last_sent;
+    uint8_t   kbd_retries;
+    uint32_t  kbd_ack_count;
+
+    /* One-shot SC8581 OVPGATE unlatch pulse (XM_PROP_DAM_OVPGATE 0xda: 1 -> 120ms -> 0) */
+    uint8_t   ovp_recover_stage;
+    uint64_t  ovp_recover_due_ms;
 
     /* Non-blocking telemetry refresh scheduler */
     int       refresh_active;
@@ -498,6 +509,7 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
                          uint64_t now_ms, int display_off, int *out_snap_updated);
 void bm_reactor_request_refresh(BM_CLIENT *cli, int include_slow);
 void bm_reactor_set_keyboard_plugin(BM_CLIENT *cli, int attached);
+void bm_reactor_request_ovp_recover(BM_CLIENT *cli, uint64_t now_ms);
 void bm_reactor_set_fixed_seed(BM_CLIENT *cli, int fixed_seed_index);
 void bm_reactor_set_ucsi_delay(BM_CLIENT *cli, uint32_t delay_ms);
 void bm_reactor_set_fg_init_delay(BM_CLIENT *cli, uint32_t delay_ms);

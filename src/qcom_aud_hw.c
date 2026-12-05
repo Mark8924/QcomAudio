@@ -786,6 +786,11 @@ struct _QCOM_AUD_HW {
     PCALLBACK_OBJECT    BattmgrPubCb;
     PCALLBACK_OBJECT    BattmgrReqCb;
     PVOID               BattmgrReqReg;
+    PCALLBACK_OBJECT    KbdPluginCb;
+    PVOID               KbdPluginReg;
+    PCALLBACK_OBJECT    KbdReqCb;
+    volatile LONG       KbdAttached;       /* -1=unknown, 0=detached, 1=attached */
+    volatile LONG       KbdStateGen;
     WINSHENG_BATTMGR_SNAPSHOT LastBattSnap;
     BOOLEAN             HasBattSnap;
     uint8_t             DrbgState[32];
@@ -1557,10 +1562,10 @@ static BOOLEAN BootAdspFresh(VOID) {
     }
     /* Strictly READ-ONLY SPMI snapshot right BEFORE ADSP charger_pd boots (while still charging!) */
     DumpPm8550bChargerSpmi("PRE-ADSP");
-    /* Set APPS-owned PMK8550 SDAM32 0x7f5e -> 0x31 (os_type=1, chgpd_boot_reason=3) while ADSP is in reset:
-     *  - Skips HW_Init's destructive LegacyCable SetPortRole(3) (requires br==1) that deadlocks Type-C at 0V.
-     *  - Avoids LPM/PE SSR/PDR forced PD Hard Reset (requires br==2) that drops VBUS during PD attach. */
-    PrepareSdamBootReasonForAdsp();
+    /* Leave PMK8550 SDAM32 0x7f5e untouched (chgpd_boot_reason=0) so PDPHY initializes cleanly for
+     * full 33W PD / 120W MiPPS / DP Alt-Mode; SC8581 WPCGATE lockout is prevented by sending
+     * XM_BATT_KEYBOARD_PLUGIN (0xe4=1) via PMIC_RTR_ADSP_APPS matching Xiaomi sheng-u-oss. */
+    (void)PrepareSdamBootReasonForAdsp;
 
     (void)ScmCall64(0x42000205ULL, 1ULL, PAS_ID_ADSP, 0ULL, 0ULL, 0ULL, &r0, &r1);
     QcomAudLogFmt("[PIL] PAS_AUTH_AND_RESET(1) r0=0x%llx r1=0x%llx\r\n", r0, r1);
@@ -4100,6 +4105,16 @@ static VOID QcomAudBattmgrReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Ar
     KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
 }
 
+static VOID QcomAudKbdPluginCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    UNREFERENCED_PARAMETER(Argument2);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
+    if (!Hw) return;
+    LONG attached = ((ULONG_PTR)Argument1 != 0U) ? 1L : 0L;
+    InterlockedExchange(&Hw->KbdAttached, attached);
+    InterlockedIncrement(&Hw->KbdStateGen);
+    KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+}
+
 static NTSTATUS QcomAudDispPowerCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     UNREFERENCED_PARAMETER(SettingGuid);
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)Context;
@@ -4143,11 +4158,14 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
     RtlZeroMemory(&snap, sizeof(snap));
     LONG lastGen = -1;
     LONG qrtrGen = -1;
+    LONG lastKbdGen = -1;
     ULONG bootRetries = 0U;
     ULONG pmicWaitTicks = 0U;
     ULONG pollTicks = 0U;
     ULONG ulogDumps = 0U;
     BOOLEAN initUlogDone = FALSE;
+    BOOLEAN kbdUlogDumped = FALSE;
+    BOOLEAN ovpRecoverTried = FALSE;
     ULONG initUlogAttempts = 0U;
     ULONG initUlogLastTick = 0U;
     ULONG pmicObsDumps = 0U;
@@ -4223,6 +4241,8 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             lastGen = curGen;
             ulogDumps = 0U;
             initUlogDone = FALSE;
+            kbdUlogDumped = FALSE;
+            ovpRecoverTried = FALSE;
             initUlogAttempts = 0U;
             initUlogLastTick = 0U;
             pmicObsDumps = 0U;
@@ -4241,11 +4261,33 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 bm_reactor_set_charge_limit(&cli, Hw->ChargeLimitPct);
             }
             bm_reactor_start(&cli, reactorStartMs);
-            QcomAudLogFmt("[BATTMGR] gen=%ld reactor started (pmic_rcid=%u ri=%u ulog=%d/%d ucsiDelay=%u fgDelay=%u chgLim=%u)\r\n",
+            /* Query NanosicKeyboard synchronously if already loaded; fallback to TLMM GPIO 56 (KBD_STATUS) */
+            if (Hw->KbdReqCb) {
+                ExNotifyCallback(Hw->KbdReqCb, NULL, NULL);
+            }
+            LONG cbKbd = InterlockedCompareExchange(&Hw->KbdAttached, 0, 0);
+            uint32_t g56 = Hw->Tlmm ? (Rd32(Hw->Tlmm, 56U * 0x1000U + 4U) & 1U) : 0U;
+            int kbdInit = (cbKbd >= 0) ? (cbKbd ? 1 : 0) : (g56 ? 1 : 0);
+            lastKbdGen = InterlockedCompareExchange(&Hw->KbdStateGen, 0, 0);
+            bm_reactor_set_keyboard_plugin(&cli, kbdInit);
+            QcomAudLogFmt("[BATTMGR] gen=%ld reactor started (pmic_rcid=%u ri=%u ulog=%d/%d ucsiDelay=%u fgDelay=%u chgLim=%u kbd=%d cb=%ld g56=%u)\r\n",
                           curGen, Hw->Glink.pmic_rcid, Hw->Glink.pmic_riid_cnt,
                           Hw->Glink.ulog_opened_local ? 1 : 0, Hw->Glink.ulog_opened_remote ? 1 : 0,
-                          Hw->UcsiStartDelayMs, Hw->FgInitDelayMs, Hw->ChargeLimitPct);
+                          Hw->UcsiStartDelayMs, Hw->FgInitDelayMs, Hw->ChargeLimitPct,
+                          kbdInit, cbKbd, g56);
             QcomAudLogFlush();
+        }
+
+        /* 3b. Handle NanosicKeyboard attach/detach notifications -> XM_BATT_KEYBOARD_PLUGIN (0xe4) */
+        {
+            LONG curKbdGen = InterlockedCompareExchange(&Hw->KbdStateGen, 0, 0);
+            if (curKbdGen != lastKbdGen) {
+                lastKbdGen = curKbdGen;
+                LONG cbKbd = InterlockedCompareExchange(&Hw->KbdAttached, 0, 0);
+                if (cbKbd >= 0) {
+                    bm_reactor_set_keyboard_plugin(&cli, cbKbd ? 1 : 0);
+                }
+            }
         }
 
         /* 4. Handle QcomPower resync ping (boot-order independent) */
@@ -4324,6 +4366,25 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                                   (unsigned)cli.ucsi_connected, (unsigned)cli.ucsi_power_op_mode,
                                   (unsigned)cli.ucsi_partner_type);
                     QcomAudLogFlush();
+                }
+
+                /* If SC8581 latched WPCGATE before PMIC_RTR opened and VBUS is still 0V after 0xe4=1, pulse OVPGATE once */
+                if (!ovpRecoverTried && cli.kbd_last_sent == 1 && snap.UsbOnline == 0U &&
+                    snap.UsbVoltageMv < 2000U && nowMs >= reactorStartMs && (nowMs - reactorStartMs) >= 2500ULL) {
+                    ovpRecoverTried = TRUE;
+                    QcomAudLogFmt("[BATTMGR] usb=0 uv=%u after XM_BATT_KEYBOARD_PLUGIN(1) -> triggering 1-shot DAM_OVPGATE unlatch pulse\r\n",
+                                  snap.UsbVoltageMv);
+                    QcomAudLogFlush();
+                    bm_reactor_request_ovp_recover(&cli, nowMs);
+                }
+
+                /* Drain ADSP ULOG right after XM_BATT_KEYBOARD_PLUGIN(1) is acknowledged to verify SC8581 manual mode */
+                if (!kbdUlogDumped && cli.kbd_ack_count > 0U && ulogDumps < 10U &&
+                    Hw->Glink.ulog_opened_local && Hw->Glink.ulog_opened_remote) {
+                    if (DumpAdspChargerUlog(Hw, "POST_KBD") > 0U) {
+                        kbdUlogDumped = TRUE;
+                        ulogDumps++;
+                    }
                 }
 
                 /* Capture initial ADSP charger_pd ULOG once PMIC_LOGS_ADSP_APPS opens */
@@ -4506,7 +4567,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.2.11.0 starting (SDAM32 0x7f5e=0x31 Type-C 0V & PD-HardReset fix + AudioReach + SMP2P + RPMh USB PHY rails + IPCRTR/PD-Mapper + UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.2.12.0 starting (SC8581 XM_BATT_KEYBOARD_PLUGIN 0xe4 WPCGATE=0 fix + clean PDPHY br=0 + AudioReach + SMP2P + RPMh USB PHY rails + IPCRTR/PD-Mapper + UCSI 6.5.4/SET_UOR + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -4618,8 +4679,8 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
 
     /* Register shared \\Callback\\WinShengBattmgr publisher + \\Callback\\WinShengBattmgrReq resync subscriber */
     {
-        UNICODE_STRING uPub, uReq;
-        OBJECT_ATTRIBUTES oaPub, oaReq;
+        UNICODE_STRING uPub, uReq, uKbdPub, uKbdReq;
+        OBJECT_ATTRIBUTES oaPub, oaReq, oaKbdPub, oaKbdReq;
         RtlInitUnicodeString(&uPub, WINSHENG_BATTMGR_CB_NAME);
         InitializeObjectAttributes(&oaPub, &uPub, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
         (void)ExCreateCallback(&hw->BattmgrPubCb, &oaPub, TRUE, TRUE);
@@ -4629,6 +4690,19 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         if (NT_SUCCESS(ExCreateCallback(&hw->BattmgrReqCb, &oaReq, TRUE, TRUE)) && hw->BattmgrReqCb) {
             hw->BattmgrReqReg = ExRegisterCallback(hw->BattmgrReqCb, QcomAudBattmgrReqCb, hw);
         }
+
+        /* Subscribe to NanosicKeyboard attach/detach notifications -> XM_BATT_KEYBOARD_PLUGIN (0xe4) */
+        hw->KbdAttached = -1L;
+        hw->KbdStateGen = 0L;
+        RtlInitUnicodeString(&uKbdPub, L"\\Callback\\WinShengKbdPlugin");
+        InitializeObjectAttributes(&oaKbdPub, &uKbdPub, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&hw->KbdPluginCb, &oaKbdPub, TRUE, TRUE)) && hw->KbdPluginCb) {
+            hw->KbdPluginReg = ExRegisterCallback(hw->KbdPluginCb, QcomAudKbdPluginCb, hw);
+        }
+        RtlInitUnicodeString(&uKbdReq, L"\\Callback\\WinShengKbdReq");
+        InitializeObjectAttributes(&oaKbdReq, &uKbdReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&hw->KbdReqCb, &oaKbdReq, TRUE, TRUE);
+
         (void)PoRegisterPowerSettingCallback(NULL, &kQcomAudGuidConsoleDisplayState,
                                              QcomAudDispPowerCb, hw, &hw->DispPowerReg);
     }
@@ -4669,6 +4743,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
         ExUnregisterCallback(Hw->BattmgrReqReg);
         Hw->BattmgrReqReg = NULL;
     }
+    if (Hw->KbdPluginReg) {
+        ExUnregisterCallback(Hw->KbdPluginReg);
+        Hw->KbdPluginReg = NULL;
+    }
     if (Hw->BattmgrThreadObj) {
         InterlockedExchange(&Hw->BattmgrTerminate, 1);
         KeSetEvent(&Hw->BattmgrStopEvent, IO_NO_INCREMENT, FALSE);
@@ -4677,6 +4755,14 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
         KeWaitForSingleObject(Hw->BattmgrThreadObj, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(Hw->BattmgrThreadObj);
         Hw->BattmgrThreadObj = NULL;
+    }
+    if (Hw->KbdReqCb) {
+        ObDereferenceObject(Hw->KbdReqCb);
+        Hw->KbdReqCb = NULL;
+    }
+    if (Hw->KbdPluginCb) {
+        ObDereferenceObject(Hw->KbdPluginCb);
+        Hw->KbdPluginCb = NULL;
     }
     if (Hw->BattmgrReqCb) {
         ObDereferenceObject(Hw->BattmgrReqCb);
