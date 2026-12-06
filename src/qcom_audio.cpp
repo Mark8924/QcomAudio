@@ -64,10 +64,12 @@ static const GUID g_GuidCatAudio     = { STATIC_KSCATEGORY_AUDIO };
 static const GUID g_GuidCatRender    = { STATIC_KSCATEGORY_RENDER };
 static const GUID g_GuidCatRealtime  = { STATIC_KSCATEGORY_REALTIME };
 static const GUID g_GuidCatTopology  = { STATIC_KSCATEGORY_TOPOLOGY };
-static const GUID g_GuidNodeDac      = { STATIC_KSNODETYPE_DAC };
-static const GUID g_GuidNodeVolume   = { STATIC_KSNODETYPE_VOLUME };
+static const GUID g_GuidNodeDac         = { STATIC_KSNODETYPE_DAC };
+static const GUID g_GuidNodeAdc         = { STATIC_KSNODETYPE_ADC };
+static const GUID g_GuidNodeVolume      = { STATIC_KSNODETYPE_VOLUME };
 static const GUID g_GuidNodeMute        = { STATIC_KSNODETYPE_MUTE };
 static const GUID g_GuidNodeSpeaker     = { STATIC_KSNODETYPE_SPEAKER };
+static const GUID g_GuidNodeMicrophone  = { STATIC_KSNODETYPE_MICROPHONE };
 static const GUID g_GuidNodeDisplayPort = { STATIC_KSNODETYPE_DISPLAYPORT_INTERFACE };
 static const GUID g_GuidPropAudio    = { STATIC_KSPROPSETID_Audio };
 static const GUID g_GuidPropJack     = { STATIC_KSPROPSETID_Jack };
@@ -1860,6 +1862,533 @@ STDMETHODIMP_(NTSTATUS) CDpTopologyMiniport::DataRangeIntersection(
 }
 
 /* ============================================================================
+ * Internal Stereo Microphone Capture WaveRT + Topology ("WaveMic" / "TopoMic")
+ *   WCD9380 AMIC1/5 (ADC1/4) -> SoundWire TX -> LPASS TX Macro -> TX_CODEC_DMA_TX_3
+ * ========================================================================== */
+class CMicWaveRTStream : public CUnknownBase<CMicWaveRTStream, IMiniportWaveRTStreamNotification> {
+private:
+    QCOM_AUD_HW       *m_Hw;
+    PPORTWAVERTSTREAM  m_PortStream;
+    PMDL               m_BufferMdl;
+    PVOID              m_BufferVa;
+    ULONGLONG          m_BufferPa;
+    ULONG              m_BufferSize;
+    ULONG              m_AllocSize;
+    ULONG              m_FifoBytes;
+    KSSTATE            m_State;
+
+    VOID CleanupBuffer() {
+        if (m_Hw) QcomAudHwCapDetachRing(m_Hw);
+        if (m_BufferVa && m_BufferMdl && m_PortStream) {
+            m_PortStream->UnmapAllocatedPages(m_BufferVa, m_BufferMdl);
+        }
+        if (m_BufferMdl && m_PortStream) {
+            m_PortStream->FreePagesFromMdl(m_BufferMdl);
+            m_BufferMdl = NULL;
+        }
+        m_BufferVa = NULL; m_BufferPa = 0; m_BufferSize = 0; m_AllocSize = 0;
+    }
+
+    NTSTATUS AllocateRingCommon(
+        ULONG NotificationCount, ULONG RequestedSize, PMDL *AudioBufferMdl,
+        ULONG *ActualSize, ULONG *OffsetFromFirstPage, MEMORY_CACHING_TYPE *CacheType
+    ) {
+        if (!AudioBufferMdl || !ActualSize || !OffsetFromFirstPage || !CacheType || !m_PortStream) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        CleanupBuffer();
+
+        ULONG ringSz = (RequestedSize + QCOMAUD_BLOCK_ALIGN - 1U) & ~(QCOMAUD_BLOCK_ALIGN - 1U);
+        if (ringSz < QCOMAUD_10MS_BYTES * 2U) ringSz = QCOMAUD_10MS_BYTES * 2U;
+        if (ringSz > 256U * 1024U) ringSz = 256U * 1024U;
+        ULONG allocSz = (ringSz + PAGE_SIZE - 1U) & ~(PAGE_SIZE - 1U);
+
+        PHYSICAL_ADDRESS lo, hi;
+        lo.QuadPart = 0; hi.QuadPart = 0xFFFFFFFFULL;
+        PMDL mdl = m_PortStream->AllocateContiguousPagesForMdl(lo, hi, allocSz);
+        if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+
+        PVOID va = m_PortStream->MapAllocatedPages(mdl, MmNonCached);
+        if (!va) {
+            m_PortStream->FreePagesFromMdl(mdl);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        RtlZeroMemory(va, allocSz);
+
+        m_BufferMdl  = mdl;
+        m_BufferVa   = va;
+        m_BufferPa   = (ULONGLONG)m_PortStream->GetPhysicalPageAddress(mdl, 0).QuadPart;
+        m_BufferSize = ringSz;
+        m_AllocSize  = allocSz;
+
+        NTSTATUS st = QcomAudHwCapAttachRing(m_Hw, va, m_BufferPa, ringSz, allocSz, NotificationCount, &m_FifoBytes);
+        if (!NT_SUCCESS(st)) {
+            CleanupBuffer();
+            return st;
+        }
+        *AudioBufferMdl      = mdl;
+        *ActualSize          = ringSz;
+        *OffsetFromFirstPage = 0U;
+        *CacheType           = MmNonCached;
+        return STATUS_SUCCESS;
+    }
+
+public:
+    CMicWaveRTStream(QCOM_AUD_HW *hw, PPORTWAVERTSTREAM ps)
+        : m_Hw(hw), m_PortStream(ps), m_BufferMdl(NULL), m_BufferVa(NULL),
+          m_BufferPa(0), m_BufferSize(0), m_AllocSize(0), m_FifoBytes(QCOMAUD_HW_FIFO_BYTES),
+          m_State(KSSTATE_STOP) {
+        if (m_PortStream) m_PortStream->AddRef();
+    }
+    ~CMicWaveRTStream() {
+        CleanupBuffer();
+        if (m_PortStream) { m_PortStream->Release(); m_PortStream = NULL; }
+    }
+
+    bool MatchesIID(REFIID iid) const {
+        return IsEqualGUIDAligned(iid, IID_IMiniportWaveRTStream) ||
+               IsEqualGUIDAligned(iid, IID_IMiniportWaveRTStreamNotification);
+    }
+
+    STDMETHODIMP_(NTSTATUS) SetFormat(_In_ PKSDATAFORMAT DataFormat) {
+        if (!DataFormat) return STATUS_INVALID_PARAMETER;
+        if (DataFormat->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) return STATUS_INVALID_PARAMETER;
+        const WAVEFORMATEX *wf = &((const KSDATAFORMAT_WAVEFORMATEX *)DataFormat)->WaveFormatEx;
+        if (wf->nChannels != QCOMAUD_CHANNELS || wf->nSamplesPerSec != QCOMAUD_SAMPLE_RATE ||
+            wf->wBitsPerSample != QCOMAUD_BITS_PER_SAMPLE) {
+            return STATUS_NO_MATCH;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    STDMETHODIMP_(NTSTATUS) SetState(_In_ KSSTATE State) {
+        NTSTATUS st = STATUS_SUCCESS;
+        if (State == KSSTATE_RUN && m_State != KSSTATE_RUN) {
+            st = QcomAudHwCapStartStream(m_Hw);
+        } else if (m_State == KSSTATE_RUN && State != KSSTATE_RUN) {
+            QcomAudHwCapStopStream(m_Hw, (State == KSSTATE_STOP) ? TRUE : FALSE);
+        } else if (State == KSSTATE_STOP && m_State != KSSTATE_STOP) {
+            QcomAudHwCapStopStream(m_Hw, TRUE);
+        }
+        QcomAudLogFmt("[MIC-RT] SetState %d -> %d st=0x%x\r\n", (int)m_State, (int)State, (unsigned)st);
+        QcomAudLogFlush();
+        if (NT_SUCCESS(st)) m_State = State;
+        return st;
+    }
+
+    STDMETHODIMP_(NTSTATUS) GetPosition(_Out_ PKSAUDIO_POSITION Position) {
+        if (!Position) return STATUS_INVALID_PARAMETER;
+        ULONGLONG w = 0, r = 0;
+        QcomAudHwCapGetPosition(m_Hw, &w, &r);
+        Position->PlayOffset  = r;
+        Position->WriteOffset = w;
+        return STATUS_SUCCESS;
+    }
+
+    STDMETHODIMP_(NTSTATUS) AllocateAudioBuffer(
+        _In_ ULONG RequestedSize, _Out_ PMDL *AudioBufferMdl, _Out_ ULONG *ActualSize,
+        _Out_ ULONG *OffsetFromFirstPage, _Out_ MEMORY_CACHING_TYPE *CacheType
+    ) {
+        return AllocateRingCommon(0U, RequestedSize, AudioBufferMdl, ActualSize, OffsetFromFirstPage, CacheType);
+    }
+
+    STDMETHODIMP_(VOID) FreeAudioBuffer(_In_opt_ PMDL AudioBufferMdl, _In_ ULONG BufferSize) {
+        UNREFERENCED_PARAMETER(AudioBufferMdl); UNREFERENCED_PARAMETER(BufferSize);
+        CleanupBuffer();
+    }
+
+    STDMETHODIMP_(VOID) GetHWLatency(_Out_ KSRTAUDIO_HWLATENCY *hwLatency) {
+        if (!hwLatency) return;
+        hwLatency->FifoSize     = m_FifoBytes;
+        hwLatency->ChipsetDelay = 0U;
+        hwLatency->CodecDelay   = 0U;
+    }
+
+    STDMETHODIMP_(NTSTATUS) GetPositionRegister(_Out_ KSRTAUDIO_HWREGISTER *Register) {
+        UNREFERENCED_PARAMETER(Register);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    STDMETHODIMP_(NTSTATUS) GetClockRegister(_Out_ KSRTAUDIO_HWREGISTER *Register) {
+        UNREFERENCED_PARAMETER(Register);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    STDMETHODIMP_(NTSTATUS) AllocateBufferWithNotification(
+        _In_ ULONG NotificationCount, _In_ ULONG RequestedSize, _Out_ PMDL *AudioBufferMdl,
+        _Out_ ULONG *ActualSize, _Out_ ULONG *OffsetFromFirstPage, _Out_ MEMORY_CACHING_TYPE *CacheType
+    ) {
+        return AllocateRingCommon(NotificationCount, RequestedSize, AudioBufferMdl, ActualSize, OffsetFromFirstPage, CacheType);
+    }
+
+    STDMETHODIMP_(VOID) FreeBufferWithNotification(_In_ PMDL AudioBufferMdl, _In_ ULONG BufferSize) {
+        UNREFERENCED_PARAMETER(AudioBufferMdl); UNREFERENCED_PARAMETER(BufferSize);
+        CleanupBuffer();
+    }
+
+    STDMETHODIMP_(NTSTATUS) RegisterNotificationEvent(_In_ PKEVENT NotificationEvent) {
+        return QcomAudHwCapRegisterEvent(m_Hw, NotificationEvent);
+    }
+
+    STDMETHODIMP_(NTSTATUS) UnregisterNotificationEvent(_In_ PKEVENT NotificationEvent) {
+        return QcomAudHwCapUnregisterEvent(m_Hw, NotificationEvent);
+    }
+};
+
+static const PCPIN_DESCRIPTOR g_MicWavePins[] = {
+    /* Pin 0: Bridge In from TopoMic Pin 1 */
+    {
+        0, 0, 0, NULL,
+        {
+            0, NULL, 0, NULL,
+            RTL_NUMBER_OF(g_AnalogBridgeRanges), g_AnalogBridgeRanges,
+            KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE,
+            &g_GuidCatAudio, NULL, 0
+        }
+    },
+    /* Pin 1: WaveRT Host Capture Out (48kHz 16-bit 2ch Stereo PCM) */
+    {
+        1, 1, 0, NULL,
+        {
+            0, NULL, 0, NULL,
+            RTL_NUMBER_OF(g_WaveHostPinRanges), g_WaveHostPinRanges,
+            KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_SINK,
+            &g_GuidCatAudio, NULL, 0
+        }
+    }
+};
+
+static const PCNODE_DESCRIPTOR g_MicWaveNodes[] = {
+    { 0, NULL, &g_GuidNodeAdc, NULL }
+};
+
+static const PCCONNECTION_DESCRIPTOR g_MicWaveConnections[] = {
+    { PCFILTER_NODE, 0, 0, KSNODEPIN_STANDARD_IN },
+    { 0, KSNODEPIN_STANDARD_OUT, PCFILTER_NODE, 1 }
+};
+
+static const GUID g_MicWaveCategories[] = {
+    { STATIC_KSCATEGORY_AUDIO },
+    { STATIC_KSCATEGORY_CAPTURE },
+    { STATIC_KSCATEGORY_REALTIME }
+};
+
+static PCFILTER_DESCRIPTOR g_MicWaveFilterDesc = {
+    0, NULL,
+    sizeof(PCPIN_DESCRIPTOR), RTL_NUMBER_OF(g_MicWavePins), g_MicWavePins,
+    sizeof(PCNODE_DESCRIPTOR), RTL_NUMBER_OF(g_MicWaveNodes), g_MicWaveNodes,
+    RTL_NUMBER_OF(g_MicWaveConnections), g_MicWaveConnections,
+    RTL_NUMBER_OF(g_MicWaveCategories), g_MicWaveCategories
+};
+
+class CMicWaveRTMiniport : public CUnknownBase<CMicWaveRTMiniport, IMiniportWaveRT> {
+private:
+    QCOM_AUD_HW *m_Hw;
+    PPORTWAVERT  m_Port;
+
+public:
+    explicit CMicWaveRTMiniport(QCOM_AUD_HW *hw) : m_Hw(hw), m_Port(NULL) {}
+    ~CMicWaveRTMiniport() {
+        if (m_Port) { m_Port->Release(); m_Port = NULL; }
+    }
+
+    bool MatchesIID(REFIID iid) const {
+        return IsEqualGUIDAligned(iid, IID_IMiniport) ||
+               IsEqualGUIDAligned(iid, IID_IMiniportWaveRT);
+    }
+
+    STDMETHODIMP_(NTSTATUS) Init(
+        _In_ PUNKNOWN UnknownAdapter, _In_ PRESOURCELIST ResourceList, _In_ PPORTWAVERT Port
+    ) {
+        UNREFERENCED_PARAMETER(UnknownAdapter); UNREFERENCED_PARAMETER(ResourceList);
+        if (!Port) return STATUS_INVALID_PARAMETER;
+        m_Port = Port; m_Port->AddRef();
+        return STATUS_SUCCESS;
+    }
+
+    STDMETHODIMP_(NTSTATUS) GetDescription(_Out_ PPCFILTER_DESCRIPTOR *Description) {
+        if (!Description) return STATUS_INVALID_PARAMETER;
+        *Description = &g_MicWaveFilterDesc;
+        return STATUS_SUCCESS;
+    }
+
+    STDMETHODIMP_(NTSTATUS) DataRangeIntersection(
+        _In_ ULONG PinId, _In_ PKSDATARANGE DataRange, _In_ PKSDATARANGE MatchingDataRange,
+        _In_ ULONG OutputBufferLength,
+        _Out_writes_bytes_to_opt_(OutputBufferLength, *ResultantFormatLength) PVOID ResultantFormat,
+        _Out_ PULONG ResultantFormatLength
+    ) {
+        UNREFERENCED_PARAMETER(MatchingDataRange);
+        if (!DataRange || !ResultantFormatLength || PinId != 1U) return STATUS_NOT_IMPLEMENTED;
+        if ((!IsEqualGUIDAligned(DataRange->MajorFormat, g_GuidFmtAudio) &&
+             !IsEqualGUIDAligned(DataRange->MajorFormat, g_GuidWildcard)) ||
+            (!IsEqualGUIDAligned(DataRange->SubFormat, g_GuidSubPcm) &&
+             !IsEqualGUIDAligned(DataRange->SubFormat, g_GuidWildcard)) ||
+            DataRange->FormatSize < sizeof(KSDATARANGE_AUDIO)) {
+            return STATUS_NO_MATCH;
+        }
+        const KSDATARANGE_AUDIO *ar = (const KSDATARANGE_AUDIO *)DataRange;
+        if (ar->MaximumChannels < QCOMAUD_CHANNELS ||
+            ar->MinimumBitsPerSample > QCOMAUD_BITS_PER_SAMPLE ||
+            ar->MaximumBitsPerSample < QCOMAUD_BITS_PER_SAMPLE ||
+            ar->MinimumSampleFrequency > QCOMAUD_SAMPLE_RATE ||
+            ar->MaximumSampleFrequency < QCOMAUD_SAMPLE_RATE) {
+            return STATUS_NO_MATCH;
+        }
+        const ULONG needSize = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
+        *ResultantFormatLength = needSize;
+        if (OutputBufferLength == 0U) return STATUS_BUFFER_OVERFLOW;
+        if (OutputBufferLength < needSize || !ResultantFormat) return STATUS_BUFFER_TOO_SMALL;
+        KSDATAFORMAT_WAVEFORMATEXTENSIBLE *out = (KSDATAFORMAT_WAVEFORMATEXTENSIBLE *)ResultantFormat;
+        RtlZeroMemory(out, needSize);
+        out->DataFormat.FormatSize                     = needSize;
+        out->DataFormat.MajorFormat                    = g_GuidFmtAudio;
+        out->DataFormat.SubFormat                      = g_GuidSubPcm;
+        out->DataFormat.Specifier                      = g_GuidSpecWfx;
+        out->DataFormat.SampleSize                     = QCOMAUD_BLOCK_ALIGN;
+        out->WaveFormatExt.Format.wFormatTag           = WAVE_FORMAT_EXTENSIBLE;
+        out->WaveFormatExt.Format.nChannels            = QCOMAUD_CHANNELS;
+        out->WaveFormatExt.Format.nSamplesPerSec       = QCOMAUD_SAMPLE_RATE;
+        out->WaveFormatExt.Format.wBitsPerSample       = QCOMAUD_BITS_PER_SAMPLE;
+        out->WaveFormatExt.Format.nBlockAlign          = QCOMAUD_BLOCK_ALIGN;
+        out->WaveFormatExt.Format.nAvgBytesPerSec      = QCOMAUD_AVG_BYTES_PER_SEC;
+        out->WaveFormatExt.Format.cbSize               = 22U;
+        out->WaveFormatExt.Samples.wValidBitsPerSample = QCOMAUD_BITS_PER_SAMPLE;
+        out->WaveFormatExt.dwChannelMask               = KSAUDIO_SPEAKER_STEREO;
+        out->WaveFormatExt.SubFormat                   = g_GuidSubPcm;
+        return STATUS_SUCCESS;
+    }
+
+    STDMETHODIMP_(NTSTATUS) GetDeviceDescription(_Out_ PDEVICE_DESCRIPTION DeviceDescription) {
+        UNREFERENCED_PARAMETER(DeviceDescription);
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    STDMETHODIMP_(NTSTATUS) NewStream(
+        _Out_ PMINIPORTWAVERTSTREAM *Stream, _In_ PPORTWAVERTSTREAM PortStream,
+        _In_ ULONG Pin, _In_ BOOLEAN Capture, _In_ PKSDATAFORMAT DataFormat
+    ) {
+        if (!Stream || !PortStream || Pin != 1U || !Capture) return STATUS_INVALID_PARAMETER;
+        *Stream = NULL;
+        CMicWaveRTStream *s = CMicWaveRTStream::Create(m_Hw, PortStream);
+        if (!s) return STATUS_INSUFFICIENT_RESOURCES;
+        NTSTATUS st = s->SetFormat(DataFormat);
+        if (!NT_SUCCESS(st)) { s->Release(); return st; }
+        *Stream = s;
+        return STATUS_SUCCESS;
+    }
+};
+
+static NTSTATUS MicTopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
+    if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        const ULONG fullSize = sizeof(KSPROPERTY_DESCRIPTION) + sizeof(KSPROPERTY_MEMBERSHEADER) + sizeof(KSPROPERTY_STEPPING_LONG);
+        if (Req->ValueSize == 0U) { Req->ValueSize = fullSize; return STATUS_BUFFER_OVERFLOW; }
+        if (Req->ValueSize == sizeof(ULONG) && Req->Value) {
+            *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+            Req->ValueSize = sizeof(ULONG);
+            return STATUS_SUCCESS;
+        }
+        if (Req->ValueSize >= sizeof(KSPROPERTY_DESCRIPTION) && Req->Value) {
+            PKSPROPERTY_DESCRIPTION desc = (PKSPROPERTY_DESCRIPTION)Req->Value;
+            desc->AccessFlags        = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+            desc->DescriptionSize    = fullSize;
+            desc->PropTypeSet.Set    = g_GuidPropTypeGen;
+            desc->PropTypeSet.Id     = VT_I4;
+            desc->PropTypeSet.Flags  = 0U;
+            desc->MembersListCount   = 1U;
+            desc->Reserved           = 0U;
+            if (Req->ValueSize >= fullSize) {
+                PKSPROPERTY_MEMBERSHEADER mh = (PKSPROPERTY_MEMBERSHEADER)(desc + 1);
+                mh->MembersFlags = KSPROPERTY_MEMBER_STEPPEDRANGES;
+                mh->MembersSize  = sizeof(KSPROPERTY_STEPPING_LONG);
+                mh->MembersCount = 1U;
+                mh->Flags        = KSPROPERTY_MEMBER_FLAG_BASICSUPPORT_MULTICHANNEL;
+                PKSPROPERTY_STEPPING_LONG rng = (PKSPROPERTY_STEPPING_LONG)(mh + 1);
+                rng->SteppingDelta        = (ULONG)QCOMAUD_MIC_VOL_STEP_DB_FIXED;
+                rng->Reserved             = 0U;
+                rng->Bounds.SignedMinimum = QCOMAUD_MIC_VOL_MIN_DB_FIXED;
+                rng->Bounds.SignedMaximum = QCOMAUD_MIC_VOL_MAX_DB_FIXED;
+                Req->ValueSize = fullSize;
+            } else {
+                Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
+            }
+            return STATUS_SUCCESS;
+        }
+        Req->ValueSize = fullSize;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    LONG ch = (Req->InstanceSize >= sizeof(LONG) && Req->Instance) ? *(PLONG)Req->Instance : -1;
+    if (Req->ValueSize < sizeof(LONG) || !Req->Value) { Req->ValueSize = sizeof(LONG); return STATUS_BUFFER_TOO_SMALL; }
+    if (Req->Verb & KSPROPERTY_TYPE_GET) {
+        *(PLONG)Req->Value = QcomAudHwCapGetVolume(g_Hw, ch);
+        Req->ValueSize = sizeof(LONG);
+        return STATUS_SUCCESS;
+    }
+    if (Req->Verb & KSPROPERTY_TYPE_SET) {
+        QcomAudHwCapSetVolume(g_Hw, ch, *(PLONG)Req->Value);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS MicTopoPropMute(_In_ PPCPROPERTY_REQUEST Req) {
+    if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        if (Req->ValueSize == 0U) { Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION); return STATUS_BUFFER_OVERFLOW; }
+        if (Req->ValueSize == sizeof(ULONG) && Req->Value) {
+            *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+            Req->ValueSize = sizeof(ULONG);
+            return STATUS_SUCCESS;
+        }
+        if (Req->ValueSize >= sizeof(KSPROPERTY_DESCRIPTION) && Req->Value) {
+            PKSPROPERTY_DESCRIPTION desc = (PKSPROPERTY_DESCRIPTION)Req->Value;
+            desc->AccessFlags        = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
+            desc->DescriptionSize    = sizeof(KSPROPERTY_DESCRIPTION);
+            desc->PropTypeSet.Set    = g_GuidPropTypeGen;
+            desc->PropTypeSet.Id     = VT_BOOL;
+            desc->PropTypeSet.Flags  = 0U;
+            desc->MembersListCount   = 0U;
+            desc->Reserved           = 0U;
+            Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
+            return STATUS_SUCCESS;
+        }
+        Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    LONG ch = (Req->InstanceSize >= sizeof(LONG) && Req->Instance) ? *(PLONG)Req->Instance : -1;
+    if (Req->ValueSize < sizeof(BOOL) || !Req->Value) { Req->ValueSize = sizeof(BOOL); return STATUS_BUFFER_TOO_SMALL; }
+    if (Req->Verb & KSPROPERTY_TYPE_GET) {
+        *(PBOOL)Req->Value = QcomAudHwCapGetMute(g_Hw, ch) ? TRUE : FALSE;
+        Req->ValueSize = sizeof(BOOL);
+        return STATUS_SUCCESS;
+    }
+    if (Req->Verb & KSPROPERTY_TYPE_SET) {
+        QcomAudHwCapSetMute(g_Hw, ch, (*(PBOOL)Req->Value != 0) ? TRUE : FALSE);
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS MicTopoPropJackDescription(_In_ PPCPROPERTY_REQUEST Req) {
+    ULONG pinId = (Req->InstanceSize >= sizeof(ULONG) && Req->Instance) ? *(PULONG)Req->Instance : (ULONG)-1;
+    if (pinId != 0U) return STATUS_INVALID_PARAMETER;
+    const ULONG needSize = sizeof(KSMULTIPLE_ITEM) + sizeof(KSJACK_DESCRIPTION);
+    if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        if (Req->ValueSize >= sizeof(ULONG) && Req->Value) {
+            *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT;
+            Req->ValueSize = sizeof(ULONG);
+            return STATUS_SUCCESS;
+        }
+        Req->ValueSize = sizeof(ULONG);
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if (Req->Verb & KSPROPERTY_TYPE_GET) {
+        if (Req->ValueSize == 0U) { Req->ValueSize = needSize; return STATUS_BUFFER_OVERFLOW; }
+        if (Req->ValueSize < needSize || !Req->Value) { Req->ValueSize = needSize; return STATUS_BUFFER_TOO_SMALL; }
+        PKSMULTIPLE_ITEM mi = (PKSMULTIPLE_ITEM)Req->Value;
+        mi->Size = needSize; mi->Count = 1U;
+        PKSJACK_DESCRIPTION jd = (PKSJACK_DESCRIPTION)(mi + 1);
+        jd->ChannelMapping = KSAUDIO_SPEAKER_STEREO;
+        jd->Color          = 0U;
+        jd->ConnectionType = eConnTypeAtapiInternal;
+        jd->GeoLocation    = eGeoLocTop;
+        jd->GenLocation    = eGenLocPrimaryBox;
+        jd->PortConnection = ePortConnIntegratedDevice;
+        jd->IsConnected    = TRUE;
+        Req->ValueSize     = needSize;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static const PCPROPERTY_ITEM g_MicTopoVolProps[] = {
+    { &g_GuidPropAudio, KSPROPERTY_AUDIO_VOLUMELEVEL, PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_SET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT, MicTopoPropVolume },
+    { &g_GuidPropAudio, KSPROPERTY_AUDIO_CPU_RESOURCES, PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT, TopoPropCpuResources }
+};
+static const PCAUTOMATION_TABLE g_MicTopoVolAuto = {
+    sizeof(PCPROPERTY_ITEM), RTL_NUMBER_OF(g_MicTopoVolProps), g_MicTopoVolProps, 0, 0, NULL, 0, 0, NULL, 0
+};
+static const PCPROPERTY_ITEM g_MicTopoMuteProps[] = {
+    { &g_GuidPropAudio, KSPROPERTY_AUDIO_MUTE, PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_SET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT, MicTopoPropMute },
+    { &g_GuidPropAudio, KSPROPERTY_AUDIO_CPU_RESOURCES, PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT, TopoPropCpuResources }
+};
+static const PCAUTOMATION_TABLE g_MicTopoMuteAuto = {
+    sizeof(PCPROPERTY_ITEM), RTL_NUMBER_OF(g_MicTopoMuteProps), g_MicTopoMuteProps, 0, 0, NULL, 0, 0, NULL, 0
+};
+static const PCPROPERTY_ITEM g_MicTopoFilterProps[] = {
+    { &g_GuidPropJack, KSPROPERTY_JACK_DESCRIPTION, PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT, MicTopoPropJackDescription }
+};
+static const PCAUTOMATION_TABLE g_MicTopoFilterAuto = {
+    sizeof(PCPROPERTY_ITEM), RTL_NUMBER_OF(g_MicTopoFilterProps), g_MicTopoFilterProps, 0, 0, NULL, 0, 0, NULL, 0
+};
+
+static const PCPIN_DESCRIPTOR g_MicTopoPins[] = {
+    /* Pin 0: Physical Internal Microphone Input */
+    {
+        0, 0, 0, NULL,
+        {
+            0, NULL, 0, NULL,
+            RTL_NUMBER_OF(g_AnalogBridgeRanges), g_AnalogBridgeRanges,
+            KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE,
+            &g_GuidNodeMicrophone, NULL, 0
+        }
+    },
+    /* Pin 1: Bridge Out -> WaveMic Pin 0 */
+    {
+        0, 0, 0, NULL,
+        {
+            0, NULL, 0, NULL,
+            RTL_NUMBER_OF(g_AnalogBridgeRanges), g_AnalogBridgeRanges,
+            KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE,
+            &g_GuidCatAudio, NULL, 0
+        }
+    }
+};
+
+static const PCNODE_DESCRIPTOR g_MicTopoNodes[] = {
+    { 0, &g_MicTopoVolAuto,  &g_GuidNodeVolume, NULL },
+    { 0, &g_MicTopoMuteAuto, &g_GuidNodeMute,   NULL }
+};
+
+static PCFILTER_DESCRIPTOR g_MicTopoFilterDesc = {
+    0, &g_MicTopoFilterAuto,
+    sizeof(PCPIN_DESCRIPTOR), RTL_NUMBER_OF(g_MicTopoPins), g_MicTopoPins,
+    sizeof(PCNODE_DESCRIPTOR), RTL_NUMBER_OF(g_MicTopoNodes), g_MicTopoNodes,
+    RTL_NUMBER_OF(g_TopoConnections), g_TopoConnections,
+    RTL_NUMBER_OF(g_TopoCategories), g_TopoCategories
+};
+
+class CMicTopologyMiniport : public CUnknownBase<CMicTopologyMiniport, IMiniportTopology> {
+private:
+    PPORTTOPOLOGY m_Port;
+public:
+    CMicTopologyMiniport() : m_Port(NULL) {}
+    ~CMicTopologyMiniport() { if (m_Port) { m_Port->Release(); m_Port = NULL; } }
+    bool MatchesIID(REFIID iid) const {
+        return IsEqualGUIDAligned(iid, IID_IMiniport) || IsEqualGUIDAligned(iid, IID_IMiniportTopology);
+    }
+    STDMETHODIMP_(NTSTATUS) Init(_In_ PUNKNOWN UnknownAdapter, _In_ PRESOURCELIST ResourceList, _In_ PPORTTOPOLOGY Port) {
+        UNREFERENCED_PARAMETER(UnknownAdapter); UNREFERENCED_PARAMETER(ResourceList);
+        if (!Port) return STATUS_INVALID_PARAMETER;
+        m_Port = Port; m_Port->AddRef();
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP_(NTSTATUS) GetDescription(_Out_ PPCFILTER_DESCRIPTOR *Description) {
+        if (!Description) return STATUS_INVALID_PARAMETER;
+        *Description = &g_MicTopoFilterDesc;
+        return STATUS_SUCCESS;
+    }
+    STDMETHODIMP_(NTSTATUS) DataRangeIntersection(
+        _In_ ULONG PinId, _In_ PKSDATARANGE DataRange, _In_ PKSDATARANGE MatchingDataRange,
+        _In_ ULONG OutputBufferLength, _Out_writes_bytes_to_opt_(OutputBufferLength, *ResultantFormatLength) PVOID ResultantFormat,
+        _Out_ PULONG ResultantFormatLength
+    ) {
+        UNREFERENCED_PARAMETER(PinId); UNREFERENCED_PARAMETER(DataRange); UNREFERENCED_PARAMETER(MatchingDataRange);
+        UNREFERENCED_PARAMETER(OutputBufferLength); UNREFERENCED_PARAMETER(ResultantFormat); UNREFERENCED_PARAMETER(ResultantFormatLength);
+        return STATUS_NOT_IMPLEMENTED;
+    }
+};
+
+/* ============================================================================
  * Adapter StartDevice, AddDevice, PnP Cleanup, and DriverEntry
  * ========================================================================== */
 static NTSTATUS QcomAudioStartDevice(
@@ -1877,14 +2406,18 @@ static NTSTATUS QcomAudioStartDevice(
         }
     }
 
-    PPORT pWavePort   = NULL;
-    PPORT pTopoPort   = NULL;
-    PPORT pDpWavePort = NULL;
-    PPORT pDpTopoPort = NULL;
-    CSHENGWaveRTMiniport   *pWaveMini   = NULL;
-    CSHENGTopologyMiniport *pTopoMini   = NULL;
-    CDpWaveRTMiniport      *pDpWaveMini = NULL;
-    CDpTopologyMiniport    *pDpTopoMini = NULL;
+    PPORT pWavePort    = NULL;
+    PPORT pTopoPort    = NULL;
+    PPORT pDpWavePort  = NULL;
+    PPORT pDpTopoPort  = NULL;
+    PPORT pMicWavePort = NULL;
+    PPORT pMicTopoPort = NULL;
+    CSHENGWaveRTMiniport   *pWaveMini    = NULL;
+    CSHENGTopologyMiniport *pTopoMini    = NULL;
+    CDpWaveRTMiniport      *pDpWaveMini  = NULL;
+    CDpTopologyMiniport    *pDpTopoMini  = NULL;
+    CMicWaveRTMiniport     *pMicWaveMini = NULL;
+    CMicTopologyMiniport   *pMicTopoMini = NULL;
 
     /* 1. Built-in 6-Speaker AudioReach WaveRT subdevice ("WaveSpeaker") */
     st = PcNewPort(&pWavePort, CLSID_PortWaveRT);
@@ -1934,10 +2467,38 @@ static NTSTATUS QcomAudioStartDevice(
     st = PcRegisterPhysicalConnection(DeviceObject, pDpWavePort, 1U, pDpTopoPort, 0U);
     if (!NT_SUCCESS(st)) goto cleanup;
 
-    QcomAudLogFmt("[DRV] StartDevice registered WaveSpeaker+TopoSpeaker AND WaveDP+TopoDP OK!\r\n");
+    /* 7. Internal Stereo Microphone (WCD9380 + SoundWire TX + TX_CODEC_DMA_TX_3) WaveRT ("WaveMic") */
+    st = PcNewPort(&pMicWavePort, CLSID_PortWaveRT);
+    if (!NT_SUCCESS(st)) goto cleanup;
+    pMicWaveMini = CMicWaveRTMiniport::Create(g_Hw);
+    if (!pMicWaveMini) { st = STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
+    st = pMicWavePort->Init(DeviceObject, Irp, pMicWaveMini, NULL, ResourceList);
+    if (!NT_SUCCESS(st)) goto cleanup;
+    st = PcRegisterSubdevice(DeviceObject, L"WaveMic", pMicWavePort);
+    if (!NT_SUCCESS(st)) goto cleanup;
+
+    /* 8. Internal Stereo Microphone Topology ("TopoMic") */
+    st = PcNewPort(&pMicTopoPort, CLSID_PortTopology);
+    if (!NT_SUCCESS(st)) goto cleanup;
+    pMicTopoMini = CMicTopologyMiniport::Create();
+    if (!pMicTopoMini) { st = STATUS_INSUFFICIENT_RESOURCES; goto cleanup; }
+    st = pMicTopoPort->Init(DeviceObject, Irp, pMicTopoMini, NULL, ResourceList);
+    if (!NT_SUCCESS(st)) goto cleanup;
+    st = PcRegisterSubdevice(DeviceObject, L"TopoMic", pMicTopoPort);
+    if (!NT_SUCCESS(st)) goto cleanup;
+
+    /* 9. Physical connection (Capture): TopoMic Pin 1 -> WaveMic Pin 0 */
+    st = PcRegisterPhysicalConnection(DeviceObject, pMicTopoPort, 1U, pMicWavePort, 0U);
+    if (!NT_SUCCESS(st)) goto cleanup;
+
+    QcomAudLogFmt("[DRV] StartDevice registered WaveSpeaker+TopoSpeaker, WaveDP+TopoDP, AND WaveMic+TopoMic OK!\r\n");
     QcomAudLogFlush();
 
 cleanup:
+    if (pMicTopoMini) pMicTopoMini->Release();
+    if (pMicWaveMini) pMicWaveMini->Release();
+    if (pMicTopoPort) pMicTopoPort->Release();
+    if (pMicWavePort) pMicWavePort->Release();
     if (pDpTopoMini) pDpTopoMini->Release();
     if (pDpWaveMini) pDpWaveMini->Release();
     if (pDpTopoPort) pDpTopoPort->Release();

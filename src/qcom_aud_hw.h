@@ -140,6 +140,32 @@ VOID    QcomAudHwSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb);
 BOOLEAN QcomAudHwGetMute(QCOM_AUD_HW *Hw, LONG Channel);
 VOID    QcomAudHwSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted);
 
+/* Microphone Capture Stream Management (WCD9380 + SoundWire TX + LPASS TX Macro + AudioReach TX_CODEC_DMA_TX_3) */
+#define QCOMAUD_MIC_VOL_MIN_DB_FIXED     (-24 * 65536)
+#define QCOMAUD_MIC_VOL_MAX_DB_FIXED     (24 * 65536)
+#define QCOMAUD_MIC_VOL_STEP_DB_FIXED    (65536)       /* 1.0 dB */
+#define QCOMAUD_MIC_VOL_DEFAULT_DB_FIXED (6 * 65536)   /* +6 dB */
+
+NTSTATUS QcomAudHwCapAttachRing(
+    QCOM_AUD_HW *Hw,
+    PVOID        RingVa,
+    ULONGLONG    RingPa,
+    ULONG        RingSize,
+    ULONG        AllocSize,
+    ULONG        NotificationCount,
+    ULONG       *OutFifoBytes
+);
+VOID     QcomAudHwCapDetachRing(QCOM_AUD_HW *Hw);
+NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw);
+VOID     QcomAudHwCapStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition);
+VOID     QcomAudHwCapGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutWriteOffset, ULONGLONG *OutReadOffset);
+NTSTATUS QcomAudHwCapRegisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event);
+NTSTATUS QcomAudHwCapUnregisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event);
+LONG     QcomAudHwCapGetVolume(QCOM_AUD_HW *Hw, LONG Channel);
+VOID     QcomAudHwCapSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb);
+BOOLEAN  QcomAudHwCapGetMute(QCOM_AUD_HW *Hw, LONG Channel);
+VOID     QcomAudHwCapSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted);
+
 #ifdef __cplusplus
 }
 #endif

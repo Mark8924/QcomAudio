@@ -81,6 +81,9 @@ jobs:
           & $cl /nologo /c /TC /kernel /Zl /GS- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\qcom_qrtr_servloc.obj" src\qcom_qrtr_servloc.c
           if ($LASTEXITCODE -ne 0) { throw "cl qcom_qrtr_servloc.c failed" }
 
+          & $cl /nologo /c /TC /kernel /Zl /GS- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\qcom_mic_hw.obj" src\qcom_mic_hw.c
+          if ($LASTEXITCODE -ne 0) { throw "cl qcom_mic_hw.c failed" }
+
           & $cl /nologo /c /TC /kernel /Zl /GS- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\qcom_aud_hw.obj" src\qcom_aud_hw.c
           if ($LASTEXITCODE -ne 0) { throw "cl qcom_aud_hw.c failed" }
 
@@ -90,7 +93,7 @@ jobs:
           & $link /NOLOGO /NODEFAULTLIB /DRIVER /SUBSYSTEM:NATIVE,10.00 /MACHINE:ARM64 `
             /ENTRY:DriverEntry /FIXED:NO /DYNAMICBASE /TSAWARE:NO /RELEASE /OPT:REF /OPT:ICF `
             /MERGE:_TEXT=.text "/OUT:$outDir\QcomAudio.sys" `
-            "$outDir\qcom_audio.obj" "$outDir\qcom_aud_hw.obj" "$outDir\qcom_battmgr_mipps.obj" "$outDir\qcom_qrtr_servloc.obj" "$outDir\scm_arm64.obj" `
+            "$outDir\qcom_audio.obj" "$outDir\qcom_aud_hw.obj" "$outDir\qcom_mic_hw.obj" "$outDir\qcom_battmgr_mipps.obj" "$outDir\qcom_qrtr_servloc.obj" "$outDir\scm_arm64.obj" `
             "$kmLib\km\arm64\ntoskrnl.lib" "$kmLib\km\arm64\hal.lib" "$kmLib\km\arm64\portcls.lib" "$kmLib\km\arm64\libcntpr.lib"
           if ($LASTEXITCODE -ne 0) { throw "link QcomAudio.sys failed" }
           Copy-Item QcomAudio.inf "$outDir\QcomAudio.inf"
