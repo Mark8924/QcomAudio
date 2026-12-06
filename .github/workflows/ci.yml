@@ -73,7 +73,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "armasm64 failed" }
 
           $kmDefs = @('/D_ARM64_=1', '/DARM64=1', '/D_WIN64=1', '/DWINNT=1', '/D_WIN32_WINNT=0x0A00', '/DNTDDI_VERSION=0x0A000010', '/DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1')
-          $kmIncFlags = @("/I$kmInc\km", "/I$kmInc\km\crt", "/I$kmInc\shared", "/Isrc")
+          $kmIncFlags = @("/I$kmInc\km", "/I$kmInc\km\crt", "/I$kmInc\shared", "/I$env:MSVC_DIR\include", "/Isrc")
 
           & $cl /nologo /c /TC /kernel /Zl /GS- /W3 /Oi /O2 @kmDefs @kmIncFlags "/Fo$outDir\qcom_battmgr_mipps.obj" src\qcom_battmgr_mipps.c
           if ($LASTEXITCODE -ne 0) { throw "cl qcom_battmgr_mipps.c failed" }
