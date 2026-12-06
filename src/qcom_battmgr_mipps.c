@@ -518,6 +518,9 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     cli->ucsi_start_at_ms     = now_ms + cli->ucsi_start_delay_ms;
     cli->fg_start_at_ms       = now_ms + cli->fg_init_delay_ms;
     cli->pan_enable_sent      = 0;
+    cli->pan_enable_acked     = 0;
+    cli->pan_enable_retries   = 0U;
+    cli->pan_inflight_is_en   = 0;
     cli->pan_enable_at_ms     = now_ms + cli->pan_enable_delay_ms;
     cli->refresh_requested    = 1;
     cli->refresh_include_slow = 1;
@@ -533,7 +536,20 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
 static void bm_pan_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     if (cli->pan_inflight) {
         if (now_ms >= cli->pan_inflight_deadline_ms) {
+            int was_en = cli->pan_inflight_is_en;
             cli->pan_inflight = 0;
+            cli->pan_inflight_is_en = 0;
+            if (was_en && !cli->pan_enable_acked && cli->pan_enable_retries < 4U) {
+                cli->pan_enable_retries++;
+                cli->pan_enable_sent = 0;
+                cli->pan_enable_at_ms = now_ms + 1000ULL;
+                char msg[96];
+                bm_snprintf(msg, sizeof(msg) - 1U,
+                            "[USBC-PAN] ALTMODE_PAN_EN timeout -> retry #%u\r\n",
+                            (unsigned)cli->pan_enable_retries);
+                msg[sizeof(msg) - 1U] = 0;
+                bm_log(cli, msg);
+            }
         } else {
             return;
         }
@@ -552,6 +568,7 @@ static void bm_pan_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
         bm_wr_le32(req + 20, 0U);
         if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) == 0) {
             cli->pan_inflight = 1;
+            cli->pan_inflight_is_en = 0;
             cli->pan_inflight_deadline_ms = now_ms + BM_PAN_REQ_TIMEOUT_MS;
             char msg[96];
             bm_snprintf(msg, sizeof(msg) - 1U, "[USBC-PAN] sent PAN_ACK port=%u\r\n", (unsigned)port);
@@ -561,7 +578,7 @@ static void bm_pan_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
         return;
     }
 
-    /* Priority 2: Send ALTMODE_PAN_EN once after settle delay (Linux pmic_glink_altmode.c:551) */
+    /* Priority 2: Send ALTMODE_PAN_EN (Linux pmic_glink_altmode.c:551), retry on timeout */
     if (cli->pan_enable_requested && !cli->pan_enable_sent) {
         if (now_ms < cli->pan_enable_at_ms) {
             if (wait_ms) {
@@ -575,11 +592,14 @@ static void bm_pan_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
         bm_wr_le32(req + 12, ALTMODE_PAN_EN);
         bm_wr_le32(req + 16, 0U);
         bm_wr_le32(req + 20, 0U);
-        cli->pan_enable_sent = 1;
         if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) == 0) {
+            cli->pan_enable_sent = 1;
             cli->pan_inflight = 1;
+            cli->pan_inflight_is_en = 1;
             cli->pan_inflight_deadline_ms = now_ms + BM_PAN_REQ_TIMEOUT_MS;
             bm_log(cli, "[USBC-PAN] sent ALTMODE_PAN_EN (arg=0)\r\n");
+        } else {
+            cli->pan_enable_at_ms = now_ms + 500ULL;
         }
     }
 }
@@ -2622,10 +2642,16 @@ void bm_reactor_on_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len, uint
         uint32_t op_low = opcode & 0xFFU;
         uint32_t svid   = opcode >> 16;
         if (op_low == USBC_CMD_WRITE_REQ && cli->pan_inflight) {
+            if (cli->pan_inflight_is_en) {
+                cli->pan_enable_acked = 1;
+                cli->pan_inflight_is_en = 0;
+                bm_log(cli, "[USBC-PAN] ALTMODE_PAN_EN acked\r\n");
+            }
             cli->pan_inflight = 0;
             return;
         }
         if (op_low == USBC_NOTIFY_IND || op_low == USBC_SC8180X_NOTIFY_IND) {
+            cli->pan_enable_acked = 1;
             uint32_t port     = 0U;
             uint32_t wire_ori = 0xFFU;
             uint32_t mux      = 0U;
