@@ -129,6 +129,18 @@ extern "C" {
 #define USBC_NOTIFY_IND                 0x16U
 #define ALTMODE_PAN_EN                  0x10U
 #define ALTMODE_PAN_ACK                 0x11U
+#define USB_TYPEC_DP_SID                0xFF01U
+
+/* Shared DisplayPort Alt-Mode IPC (\\Callback\\WinShengDpAltMode <-> Adreno740-KMD) */
+#define WINSHENG_DP_ALTMODE_MAGIC       0x5AU
+#define WINSHENG_DP_ALTMODE_PACK(port, ori, mux, pin, hpd, irq) \
+    (((uint32_t)WINSHENG_DP_ALTMODE_MAGIC << 24) | \
+     (((uint32_t)((irq) ? 1U : 0U)) << 17) | \
+     (((uint32_t)((hpd) ? 1U : 0U)) << 16) | \
+     (((uint32_t)(pin) & 0x3FU) << 10) | \
+     (((uint32_t)(mux) & 0x0FU) << 6) | \
+     (((uint32_t)(ori) & 0x03U) << 4) | \
+     ((uint32_t)(port) & 0x0FU))
 
 /* Xiaomi SM8550 (sheng) battery property wire IDs (+1 after BATT_CHG_CTRL_LIM_MAX=11) */
 #define XM_WIRE_BATT_STATUS             0U
@@ -423,11 +435,19 @@ typedef struct _BM_CLIENT {
     uint64_t  ucsi_start_delay_ms;
     uint64_t  ucsi_start_at_ms;
 
-    /* Unsolicited Altmode PAN ACK (owner 32780; never proactively enables PAN) */
+    /* Altmode PAN (owner 32780): opt-in delayed PAN_EN + 1:1 Linux pmic_glink_altmode decode + PAN_ACK */
+    int       pan_enable_requested;
+    int       pan_enable_sent;
+    uint64_t  pan_enable_delay_ms;
+    uint64_t  pan_enable_at_ms;
     int       pan_ack_pending;
     int       pan_inflight;
     uint32_t  pan_ack_port;
     uint64_t  pan_inflight_deadline_ms;
+    uint32_t  pan_last_packed;
+    int       pan_has_state;
+    void    (*on_altmode)(void *ctx, uint32_t packed);
+    void     *altmode_ctx;
 
     /* Non-blocking Dual-FG + MiPPS 120W auth state machine */
     BM_AUTH_STATE auth_state;
@@ -514,6 +534,9 @@ void bm_reactor_set_fixed_seed(BM_CLIENT *cli, int fixed_seed_index);
 void bm_reactor_set_ucsi_delay(BM_CLIENT *cli, uint32_t delay_ms);
 void bm_reactor_set_fg_init_delay(BM_CLIENT *cli, uint32_t delay_ms);
 void bm_reactor_set_charge_limit(BM_CLIENT *cli, uint32_t limit_pct);
+void bm_reactor_enable_altmode_pan(BM_CLIENT *cli, uint32_t delay_ms,
+                                   void (*on_altmode)(void *ctx, uint32_t packed),
+                                   void *altmode_ctx);
 uint32_t bm_compute_adapter_watts(const WINSHENG_BATTMGR_SNAPSHOT *snap, uint32_t raw_power_max_w);
 
 #ifdef __cplusplus

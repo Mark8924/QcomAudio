@@ -94,11 +94,11 @@ QCOMAUD_INLINE uint32_t cirrus_halo_dsp_addr(uint16_t mem_type, uint32_t word_of
 #define QCOMAUD_STAGE_BYTES           8192U          /* 2x 4KB contiguous ADSP DMA staging ring */
 #define QCOMAUD_MAX_NOTIFY_EVENTS     8U
 
-/* Volume range in 1/65536 dB: -96 dB to 0 dB (mainline sheng CS35L43: 0.0 dB digital max, AMP_GAIN=18/+18.5 dB, Class-H default VBST, 4000 mA IPK) */
-#define QCOMAUD_VOL_MIN_DB_FIXED      (-96 * 65536)
-#define QCOMAUD_VOL_MAX_DB_FIXED      (0)
-#define QCOMAUD_VOL_STEP_DB_FIXED     (32768)        /* 0.5 dB */
-#define QCOMAUD_VOL_DEFAULT_DB_FIXED  (-18 * 65536)  /* -18 dB initial comfortable default at +18.5 dB AMP_GAIN */
+/* Volume range in 1/65536 dB: -102.0 dB to 0.0 dB in 0.125 dB steps (1:1 Linux cs35l41.c dig_vol_tlv + sheng HiFi.conf AMP_GAIN=18/+18.5 dB, 0.0 dB digital max) */
+#define QCOMAUD_VOL_MIN_DB_FIXED      QCOMAUD_CS35L43_VOL_MIN_DB_Q16
+#define QCOMAUD_VOL_MAX_DB_FIXED      QCOMAUD_CS35L43_VOL_MAX_DB_Q16
+#define QCOMAUD_VOL_STEP_DB_FIXED     QCOMAUD_CS35L43_VOL_STEP_Q16   /* 0.125 dB native CS35L43 step */
+#define QCOMAUD_VOL_DEFAULT_DB_FIXED  (-24 * 65536)                  /* -24 dB comfortable stereo default at +18.5 dB AMP_GAIN */
 
 typedef struct _QCOM_AUD_HW QCOM_AUD_HW;
 

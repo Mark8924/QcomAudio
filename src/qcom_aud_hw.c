@@ -895,6 +895,14 @@ struct _QCOM_AUD_HW {
     uint32_t            AlsLastLux;
     uint32_t            AlsLastAcc;
     BOOLEAN             AlsHasLive;
+    /* Shared ADSP PMIC GLink DP Alt-Mode publisher -> Adreno740-KMD (\\Callback\\WinShengDpAltMode) */
+    PCALLBACK_OBJECT    DpAltPubCb;
+    PCALLBACK_OBJECT    DpAltReqCb;
+    PVOID               DpAltReqReg;
+    volatile LONG       DpAltLastPacked;
+    volatile LONG       DpAltSeq;
+    volatile LONG       DpAltHasState;
+    volatile LONG       VolLogCount;
     /* SMMU-mapped FastRPC sensorspd listener (compute-cb@3 SID 0x1003/0x1063) */
     APPS_SMMU_AUDIO_CTX FrpcSmmu;
     uint8_t            *FrpcDmaVa;
@@ -3421,18 +3429,7 @@ static uint32_t CsUpdateBits32(volatile uint8_t *se, uint8_t addr7, uint32_t reg
 
 /* Convert Windows 1/65536 dB + mute to CS35L43 AMP_CTRL (0x6000) with 0.0 dB ceiling & 4ms soft ramp */
 static uint32_t ComputeCsAmpCtrl(LONG fixedDb, BOOLEAN muted) {
-    if (muted || fixedDb <= (-96 * 65536)) {
-        return CS35L43_AMP_CTRL_MUTE; /* HPF_EN | MUTE | 4ms soft ramp */
-    }
-    /* Match QCOMAUD_VOL_MAX_DB_FIXED (0.0 dB) & mainline sheng HiFi.conf (AMP_GAIN=18, 0.0 dB digital max). */
-    if (fixedDb > 0) fixedDb = 0;
-    if (fixedDb < (-96 * 65536)) fixedDb = -96 * 65536;
-    /* CS35L43 step = 0.125 dB = 8192 units of 1/65536 dB (signed 11-bit two's complement) */
-    LONG steps = fixedDb / 8192;
-    if (steps > 0) steps = 0;       /* <= 0.0 dB */
-    if (steps < -768) steps = -768; /* >= -96.0 dB */
-    uint32_t vol11 = ((uint32_t)steps) & 0x7FFU;
-    return CS35L43_AMP_CTRL_BASE | (vol11 << 3);
+    return qcomaud_cs35l43_amp_ctrl((int32_t)fixedDb, muted ? 1 : 0);
 }
 
 static VOID CsApplyChannelVolumeLocked(QCOM_AUD_HW *Hw, int ch) {
@@ -4171,6 +4168,28 @@ static VOID QcomAudAlsReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argume
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
     if (Hw && Hw->AlsHasLive && Hw->AlsPubCb) {
         ExNotifyCallback(Hw->AlsPubCb, (PVOID)(ULONG_PTR)Hw->AlsLastLux, (PVOID)(ULONG_PTR)Hw->AlsLastAcc);
+    }
+}
+
+static void QcomAudOnAltmodeInd(void *ctx, uint32_t packed) {
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+    if (!Hw) return;
+    ULONG seq = (ULONG)InterlockedIncrement(&Hw->DpAltSeq);
+    InterlockedExchange(&Hw->DpAltLastPacked, (LONG)packed);
+    InterlockedExchange(&Hw->DpAltHasState, 1L);
+    if (Hw->DpAltPubCb) {
+        ExNotifyCallback(Hw->DpAltPubCb, (PVOID)(ULONG_PTR)packed, (PVOID)(ULONG_PTR)seq);
+    }
+}
+
+static VOID QcomAudDpAltReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    UNREFERENCED_PARAMETER(Argument1);
+    UNREFERENCED_PARAMETER(Argument2);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
+    if (Hw && InterlockedCompareExchange(&Hw->DpAltHasState, 0L, 0L) != 0L && Hw->DpAltPubCb) {
+        ULONG packed = (ULONG)InterlockedCompareExchange(&Hw->DpAltLastPacked, 0L, 0L);
+        ULONG seq    = (ULONG)InterlockedCompareExchange(&Hw->DpAltSeq, 0L, 0L);
+        ExNotifyCallback(Hw->DpAltPubCb, (PVOID)(ULONG_PTR)packed, (PVOID)(ULONG_PTR)seq);
     }
 }
 
@@ -5265,6 +5284,8 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             if (Hw->ChargeLimitPct >= 60U && Hw->ChargeLimitPct <= 95U) {
                 bm_reactor_set_charge_limit(&cli, Hw->ChargeLimitPct);
             }
+            /* Enable Alt-Mode PAN 4s post-reactor-start (after UCSI/Battmgr/Kbd settle) -> \\Callback\\WinShengDpAltMode */
+            bm_reactor_enable_altmode_pan(&cli, 4000U, QcomAudOnAltmodeInd, Hw);
             bm_reactor_start(&cli, reactorStartMs);
             /* Query NanosicKeyboard synchronously if already loaded; fallback to TLMM GPIO 56 (KBD_STATUS) */
             if (Hw->KbdReqCb) {
@@ -5574,7 +5595,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.3.0.0 starting (Linux-1:1 WCD9380+SoundWire-TX+LPASS-TX/VA Mic + SMMU FastRPC sensorspd + QSH ALS IPC + SC8581 XM_BATT_KEYBOARD_PLUGIN 0xe4 WPCGATE=0 + AudioReach + SMP2P + RPMh USB PHY + IPCRTR/TFTP + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.3.1.0 starting (Linux-1:1 CS35L43 Stereo -102..0dB Volume + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC sensorspd + QSH ALS IPC + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -5747,6 +5768,18 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
             hw->AlsReqReg = ExRegisterCallback(hw->AlsReqCb, QcomAudAlsReqCb, hw);
         }
 
+        /* Shared ADSP PMIC GLink DP Alt-Mode publisher -> Adreno740-KMD (\\Callback\\WinShengDpAltMode) */
+        UNICODE_STRING uDpAltPub, uDpAltReq;
+        OBJECT_ATTRIBUTES oaDpAltPub, oaDpAltReq;
+        RtlInitUnicodeString(&uDpAltPub, L"\\Callback\\WinShengDpAltMode");
+        InitializeObjectAttributes(&oaDpAltPub, &uDpAltPub, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&hw->DpAltPubCb, &oaDpAltPub, TRUE, TRUE);
+        RtlInitUnicodeString(&uDpAltReq, L"\\Callback\\WinShengDpAltModeReq");
+        InitializeObjectAttributes(&oaDpAltReq, &uDpAltReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&hw->DpAltReqCb, &oaDpAltReq, TRUE, TRUE)) && hw->DpAltReqCb) {
+            hw->DpAltReqReg = ExRegisterCallback(hw->DpAltReqCb, QcomAudDpAltReqCb, hw);
+        }
+
         (void)PoRegisterPowerSettingCallback(NULL, &kQcomAudGuidConsoleDisplayState,
                                              QcomAudDispPowerCb, hw, &hw->DispPowerReg);
     }
@@ -5810,6 +5843,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
         ExUnregisterCallback(Hw->AlsReqReg);
         Hw->AlsReqReg = NULL;
     }
+    if (Hw->DpAltReqReg) {
+        ExUnregisterCallback(Hw->DpAltReqReg);
+        Hw->DpAltReqReg = NULL;
+    }
     if (Hw->BattmgrThreadObj) {
         InterlockedExchange(&Hw->BattmgrTerminate, 1);
         KeSetEvent(&Hw->BattmgrStopEvent, IO_NO_INCREMENT, FALSE);
@@ -5821,6 +5858,14 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     }
     qcom_tftp_shutdown(&Hw->Tftp);
     QaudFrpcCleanup(Hw);
+    if (Hw->DpAltReqCb) {
+        ObDereferenceObject(Hw->DpAltReqCb);
+        Hw->DpAltReqCb = NULL;
+    }
+    if (Hw->DpAltPubCb) {
+        ObDereferenceObject(Hw->DpAltPubCb);
+        Hw->DpAltPubCb = NULL;
+    }
     if (Hw->AlsReqCb) {
         ObDereferenceObject(Hw->AlsReqCb);
         Hw->AlsReqCb = NULL;
@@ -6315,7 +6360,21 @@ VOID QcomAudHwSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb) {
         Hw->VolFixedDb[Channel] = LevelFixedDb;
         CsApplyChannelVolumeLocked(Hw, Channel);
     }
+    uint32_t rL = ComputeCsAmpCtrl(Hw->VolFixedDb[0], Hw->Muted[0]);
+    uint32_t rR = ComputeCsAmpCtrl(Hw->VolFixedDb[1], Hw->Muted[1]);
+    LONG vL = Hw->VolFixedDb[0], vR = Hw->VolFixedDb[1];
+    BOOLEAN mL = Hw->Muted[0], mR = Hw->Muted[1];
     UnlockMutex(&Hw->I2cLock);
+
+    if (InterlockedIncrement(&Hw->VolLogCount) <= 80L) {
+        ULONG aL = (vL < 0) ? (ULONG)(-vL) : (ULONG)vL;
+        ULONG aR = (vR < 0) ? (ULONG)(-vR) : (ULONG)vR;
+        QcomAudLogFmt("[VOL] ch=%ld L=%s%u.%02u(m=%d reg=0x%04x) R=%s%u.%02u(m=%d reg=0x%04x)\r\n",
+                      Channel,
+                      (vL < 0) ? "-" : "", aL >> 16, ((aL & 0xFFFFU) * 100U) >> 16, mL ? 1 : 0, rL,
+                      (vR < 0) ? "-" : "", aR >> 16, ((aR & 0xFFFFU) * 100U) >> 16, mR ? 1 : 0, rR);
+        QcomAudLogFlush();
+    }
 }
 
 BOOLEAN QcomAudHwGetMute(QCOM_AUD_HW *Hw, LONG Channel) {
@@ -6336,7 +6395,16 @@ VOID QcomAudHwSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted) {
         Hw->Muted[Channel] = Muted;
         CsApplyChannelVolumeLocked(Hw, Channel);
     }
+    uint32_t rL = ComputeCsAmpCtrl(Hw->VolFixedDb[0], Hw->Muted[0]);
+    uint32_t rR = ComputeCsAmpCtrl(Hw->VolFixedDb[1], Hw->Muted[1]);
+    BOOLEAN mL = Hw->Muted[0], mR = Hw->Muted[1];
     UnlockMutex(&Hw->I2cLock);
+
+    if (InterlockedIncrement(&Hw->VolLogCount) <= 80L) {
+        QcomAudLogFmt("[MUTE] ch=%ld L=%d(reg=0x%04x) R=%d(reg=0x%04x)\r\n",
+                      Channel, mL ? 1 : 0, rL, mR ? 1 : 0, rR);
+        QcomAudLogFlush();
+    }
 }
 
 /* ============================================================================

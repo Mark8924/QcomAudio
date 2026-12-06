@@ -496,6 +496,16 @@ static void bm_cancel_adapter_auth(BM_CLIENT *cli, const char *reason) {
     cli->icl_last_port_type = 0U;
 }
 
+void bm_reactor_enable_altmode_pan(BM_CLIENT *cli, uint32_t delay_ms,
+                                   void (*on_altmode)(void *ctx, uint32_t packed),
+                                   void *altmode_ctx) {
+    if (!cli) return;
+    cli->pan_enable_requested = 1;
+    cli->pan_enable_delay_ms  = (uint64_t)delay_ms;
+    cli->on_altmode           = on_altmode;
+    cli->altmode_ctx          = altmode_ctx;
+}
+
 void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     if (!cli) return;
     cli->started              = 1;
@@ -507,6 +517,8 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
     cli->ucsi_connect_change_latched = 0;
     cli->ucsi_start_at_ms     = now_ms + cli->ucsi_start_delay_ms;
     cli->fg_start_at_ms       = now_ms + cli->fg_init_delay_ms;
+    cli->pan_enable_sent      = 0;
+    cli->pan_enable_at_ms     = now_ms + cli->pan_enable_delay_ms;
     cli->refresh_requested    = 1;
     cli->refresh_include_slow = 1;
     cli->refresh_include_diag = 1;
@@ -516,32 +528,59 @@ void bm_reactor_start(BM_CLIENT *cli, uint64_t now_ms) {
 }
 
 /* ============================================================================
- * Unsolicited Altmode PAN ACK (owner 32780; NEVER proactively writes PAN_EN)
+ * Altmode PAN (owner 32780): delayed PAN_EN (when opted in) + PAN_ACK
  * ========================================================================== */
-static void bm_pan_tick(BM_CLIENT *cli, uint64_t now_ms) {
+static void bm_pan_tick(BM_CLIENT *cli, uint64_t now_ms, uint32_t *wait_ms) {
     if (cli->pan_inflight) {
         if (now_ms >= cli->pan_inflight_deadline_ms) {
             cli->pan_inflight = 0;
+        } else {
+            return;
+        }
+    }
+    if (!cli->ops.send_pkt) return;
+
+    /* Priority 1: ACK any pending PAN indication (keeps ADSP PAN queue draining) */
+    if (cli->pan_ack_pending) {
+        uint32_t port = cli->pan_ack_port;
+        cli->pan_ack_pending = 0;
+        uint8_t req[24];
+        memset(req, 0, sizeof(req));
+        bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC_PAN, PMIC_GLINK_REQ_RESP, USBC_CMD_WRITE_REQ);
+        bm_wr_le32(req + 12, ALTMODE_PAN_ACK);
+        bm_wr_le32(req + 16, port);
+        bm_wr_le32(req + 20, 0U);
+        if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) == 0) {
+            cli->pan_inflight = 1;
+            cli->pan_inflight_deadline_ms = now_ms + BM_PAN_REQ_TIMEOUT_MS;
+            char msg[96];
+            bm_snprintf(msg, sizeof(msg) - 1U, "[USBC-PAN] sent PAN_ACK port=%u\r\n", (unsigned)port);
+            msg[sizeof(msg) - 1U] = 0;
+            bm_log(cli, msg);
         }
         return;
     }
-    if (!cli->pan_ack_pending || !cli->ops.send_pkt) return;
 
-    uint32_t port = cli->pan_ack_port;
-    cli->pan_ack_pending = 0;
-    uint8_t req[24];
-    memset(req, 0, sizeof(req));
-    bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC_PAN, PMIC_GLINK_REQ_RESP, USBC_CMD_WRITE_REQ);
-    bm_wr_le32(req + 12, ALTMODE_PAN_ACK);
-    bm_wr_le32(req + 16, port);
-    bm_wr_le32(req + 20, 0U);
-    if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) == 0) {
-        cli->pan_inflight = 1;
-        cli->pan_inflight_deadline_ms = now_ms + BM_PAN_REQ_TIMEOUT_MS;
-        char msg[96];
-        bm_snprintf(msg, sizeof(msg) - 1U, "[USBC-PAN] sent PAN_ACK port=%u\r\n", (unsigned)port);
-        msg[sizeof(msg) - 1U] = 0;
-        bm_log(cli, msg);
+    /* Priority 2: Send ALTMODE_PAN_EN once after settle delay (Linux pmic_glink_altmode.c:551) */
+    if (cli->pan_enable_requested && !cli->pan_enable_sent) {
+        if (now_ms < cli->pan_enable_at_ms) {
+            if (wait_ms) {
+                *wait_ms = bm_min_wait(*wait_ms, now_ms, cli->pan_enable_at_ms);
+            }
+            return;
+        }
+        uint8_t req[24];
+        memset(req, 0, sizeof(req));
+        bm_write_hdr_ex(req, PMIC_GLINK_OWNER_USBC_PAN, PMIC_GLINK_REQ_RESP, USBC_CMD_WRITE_REQ);
+        bm_wr_le32(req + 12, ALTMODE_PAN_EN);
+        bm_wr_le32(req + 16, 0U);
+        bm_wr_le32(req + 20, 0U);
+        cli->pan_enable_sent = 1;
+        if (cli->ops.send_pkt(cli->ops.ctx, req, sizeof(req)) == 0) {
+            cli->pan_inflight = 1;
+            cli->pan_inflight_deadline_ms = now_ms + BM_PAN_REQ_TIMEOUT_MS;
+            bm_log(cli, "[USBC-PAN] sent ALTMODE_PAN_EN (arg=0)\r\n");
+        }
     }
 }
 
@@ -2578,31 +2617,62 @@ void bm_reactor_on_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len, uint
         return;
     }
 
-    /* ---- Owner 32780: Unsolicited Altmode PAN ---- */
+    /* ---- Owner 32780: Altmode PAN (1:1 Linux pmic_glink_altmode.c decode) ---- */
     if (owner == PMIC_GLINK_OWNER_USBC_PAN) {
         uint32_t op_low = opcode & 0xFFU;
+        uint32_t svid   = opcode >> 16;
         if (op_low == USBC_CMD_WRITE_REQ && cli->pan_inflight) {
             cli->pan_inflight = 0;
             return;
         }
         if (op_low == USBC_NOTIFY_IND || op_low == USBC_SC8180X_NOTIFY_IND) {
-            uint32_t port = (len >= 13U) ? (uint32_t)pkt[12] : 0U;
-            uint32_t ori  = (len >= 14U) ? (uint32_t)pkt[13] : 0U;
-            uint32_t mux  = (len >= 15U) ? (uint32_t)pkt[14] : 0U;
+            uint32_t port     = 0U;
+            uint32_t wire_ori = 0xFFU;
+            uint32_t mux      = 0U;
+            uint32_t pin      = 0U;
+            uint32_t hpd      = 0U;
+            uint32_t irq      = 0U;
             if (op_low == USBC_SC8180X_NOTIFY_IND && len >= 16U) {
                 uint32_t n = bm_rd_le32(pkt + 12);
-                port = n & 0xFFU;
-                ori  = (n >> 8) & 0xFFU;
-                mux  = (n >> 16) & 0xFFU;
+                port     = n & 0xFFU;
+                wire_ori = (n >> 8) & 0xFFU;
+                mux      = (n >> 16) & 0xFFU;
+                pin      = (n >> 24) & 0x3FU;
+                hpd      = (n >> 30) & 1U;
+                irq      = (n >> 31) & 1U;
+                if (mux == 2U) svid = USB_TYPEC_DP_SID;
+            } else {
+                if (len >= 13U) port     = (uint32_t)pkt[12];
+                if (len >= 14U) wire_ori = (uint32_t)pkt[13];
+                if (len >= 15U) mux      = (uint32_t)pkt[14];
+                if (svid == 0U && len >= 20U) {
+                    svid = (uint32_t)pkt[18] | ((uint32_t)pkt[19] << 8);
+                }
+                if (svid == USB_TYPEC_DP_SID && len >= 21U) {
+                    uint8_t dp0 = pkt[20];
+                    pin = (uint32_t)(dp0 & 0x3FU);
+                    hpd = (uint32_t)((dp0 >> 6) & 1U);
+                    irq = (uint32_t)((dp0 >> 7) & 1U);
+                }
             }
+            /* Linux pmic_glink_altmode_orientation(): wire 0 -> NORMAL(1), wire 1 -> REVERSE(2), else NONE(0) */
+            uint32_t ori = (wire_ori == 0U) ? 1U : ((wire_ori == 1U) ? 2U : 0U);
+            uint32_t packed = WINSHENG_DP_ALTMODE_PACK(port, ori, mux, pin, hpd, irq);
+            cli->pan_last_packed = packed;
+            cli->pan_has_state   = 1;
             cli->pan_ack_port    = port;
             cli->pan_ack_pending = 1;
-            char msg[112];
+            char msg[144];
             bm_snprintf(msg, sizeof(msg) - 1U,
-                        "[USBC-PAN] ind op=0x%02x port=%u ori=%u mux=%u\r\n",
-                        (unsigned)op_low, (unsigned)port, (unsigned)ori, (unsigned)mux);
+                        "[USBC-PAN] ind op=0x%02x svid=0x%04x port=%u ori=%u(w=%u) mux=%u pin=%u hpd=%u irq=%u pack=0x%08x\r\n",
+                        (unsigned)op_low, (unsigned)svid, (unsigned)port,
+                        (unsigned)ori, (unsigned)wire_ori, (unsigned)mux,
+                        (unsigned)pin, (unsigned)hpd, (unsigned)irq, (unsigned)packed);
             msg[sizeof(msg) - 1U] = 0;
             bm_log(cli, msg);
+            if (cli->on_altmode) {
+                cli->on_altmode(cli->altmode_ctx, packed);
+            }
         }
         return;
     }
@@ -2660,8 +2730,8 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
     uint32_t wait_ms = display_off ? (uint32_t)BM_REFRESH_SCREENOFF_MS
                                    : (uint32_t)BM_REFRESH_ACTIVE_MS;
 
-    /* 1. Service unsolicited Altmode PAN ACK (owner 32780) */
-    bm_pan_tick(cli, now_ms);
+    /* 1. Service Altmode PAN (owner 32780: PAN_ACK + delayed opt-in PAN_EN) */
+    bm_pan_tick(cli, now_ms, &wait_ms);
     if (cli->pan_inflight) {
         wait_ms = bm_min_wait(wait_ms, now_ms, cli->pan_inflight_deadline_ms);
     }

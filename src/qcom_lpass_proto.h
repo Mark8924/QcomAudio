@@ -308,4 +308,39 @@ QCOMAUD_INLINE int qcomaud_capture_fmt_check(uint32_t rate, uint32_t channels, u
     return 0;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * 7. CS35L43 Digital Volume Mapping (Linux mainline sound/soc/codecs/cs35l41.c 1:1 parity)
+ *    Register AMP_DIG_VOL_CTRL (0x6000):
+ *      - bit 15     : AMP_HPF_EN (1)
+ *      - bits [13:3]: 11-bit signed two's complement PCM volume (0.125 dB/step)
+ *                     0x4CF (-817) = Hardware MUTE
+ *                     0x4D0 (-816) = -102.000 dB
+ *                     0x7FF (-1)   = -0.125 dB
+ *                     0x000 (0)    = 0.000 dB (digital max matching mainline sheng HiFi.conf)
+ *      - bits [2:0] : PCM Soft Ramp = 0x04 (4 ms)
+ * ------------------------------------------------------------------------------------------- */
+#define QCOMAUD_CS35L43_AMP_CTRL_BASE  ((1u << 15) | 0x04u)
+#define QCOMAUD_CS35L43_AMP_CTRL_MUTE  (QCOMAUD_CS35L43_AMP_CTRL_BASE | (0x4CFu << 3))
+#define QCOMAUD_CS35L43_VOL_MIN_DB_Q16 (-102 * 65536)
+#define QCOMAUD_CS35L43_VOL_MAX_DB_Q16 (0)
+#define QCOMAUD_CS35L43_VOL_STEP_Q16   (8192) /* 0.125 dB */
+
+QCOMAUD_INLINE uint32_t qcomaud_cs35l43_amp_ctrl(int32_t fixed_db_q16, int muted)
+{
+    int32_t steps;
+    uint32_t vol11;
+    if (muted != 0 || fixed_db_q16 <= QCOMAUD_CS35L43_VOL_MIN_DB_Q16) {
+        return QCOMAUD_CS35L43_AMP_CTRL_MUTE;
+    }
+    if (fixed_db_q16 > QCOMAUD_CS35L43_VOL_MAX_DB_Q16) {
+        fixed_db_q16 = QCOMAUD_CS35L43_VOL_MAX_DB_Q16;
+    }
+    /* Round negative fixed-point dB to nearest 0.125 dB step (8192 Q16 units). */
+    steps = (fixed_db_q16 - (QCOMAUD_CS35L43_VOL_STEP_Q16 / 2)) / QCOMAUD_CS35L43_VOL_STEP_Q16;
+    if (steps > 0) steps = 0;
+    if (steps < -816) steps = -816;
+    vol11 = ((uint32_t)steps) & 0x7FFu;
+    return QCOMAUD_CS35L43_AMP_CTRL_BASE | (vol11 << 3);
+}
+
 #endif /* QCOMAUD_LPASS_PROTO_H */

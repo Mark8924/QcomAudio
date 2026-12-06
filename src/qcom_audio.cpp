@@ -627,7 +627,7 @@ static NTSTATUS TopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
     if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
         const ULONG fullSize = sizeof(KSPROPERTY_DESCRIPTION) +
                                sizeof(KSPROPERTY_MEMBERSHEADER) +
-                               sizeof(KSPROPERTY_STEPPING_LONG);
+                               (QCOMAUD_CHANNELS * sizeof(KSPROPERTY_STEPPING_LONG));
         if (Req->ValueSize == 0U) {
             Req->ValueSize = fullSize;
             return STATUS_BUFFER_OVERFLOW;
@@ -650,13 +650,15 @@ static NTSTATUS TopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
                 PKSPROPERTY_MEMBERSHEADER mh = (PKSPROPERTY_MEMBERSHEADER)(desc + 1);
                 mh->MembersFlags = KSPROPERTY_MEMBER_STEPPEDRANGES;
                 mh->MembersSize  = sizeof(KSPROPERTY_STEPPING_LONG);
-                mh->MembersCount = 1U;
+                mh->MembersCount = QCOMAUD_CHANNELS;
                 mh->Flags        = KSPROPERTY_MEMBER_FLAG_BASICSUPPORT_MULTICHANNEL;
                 PKSPROPERTY_STEPPING_LONG rng = (PKSPROPERTY_STEPPING_LONG)(mh + 1);
-                rng->SteppingDelta        = (ULONG)QCOMAUD_VOL_STEP_DB_FIXED;
-                rng->Reserved             = 0U;
-                rng->Bounds.SignedMinimum = QCOMAUD_VOL_MIN_DB_FIXED;
-                rng->Bounds.SignedMaximum = QCOMAUD_VOL_MAX_DB_FIXED;
+                for (ULONG i = 0U; i < QCOMAUD_CHANNELS; i++) {
+                    rng[i].SteppingDelta        = (ULONG)QCOMAUD_VOL_STEP_DB_FIXED;
+                    rng[i].Reserved             = 0U;
+                    rng[i].Bounds.SignedMinimum = QCOMAUD_VOL_MIN_DB_FIXED;
+                    rng[i].Bounds.SignedMaximum = QCOMAUD_VOL_MAX_DB_FIXED;
+                }
                 Req->ValueSize = fullSize;
             } else {
                 Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
@@ -668,6 +670,9 @@ static NTSTATUS TopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
     }
 
     LONG ch = (Req->InstanceSize >= sizeof(LONG) && Req->Instance) ? *(PLONG)Req->Instance : -1;
+    if (ch < -1 || ch >= (LONG)QCOMAUD_CHANNELS) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if (Req->ValueSize < sizeof(LONG) || !Req->Value) {
         Req->ValueSize = sizeof(LONG);
         return STATUS_BUFFER_TOO_SMALL;
@@ -712,6 +717,9 @@ static NTSTATUS TopoPropMute(_In_ PPCPROPERTY_REQUEST Req) {
     }
 
     LONG ch = (Req->InstanceSize >= sizeof(LONG) && Req->Instance) ? *(PLONG)Req->Instance : -1;
+    if (ch < -1 || ch >= (LONG)QCOMAUD_CHANNELS) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if (Req->ValueSize < sizeof(BOOL) || !Req->Value) {
         Req->ValueSize = sizeof(BOOL);
         return STATUS_BUFFER_TOO_SMALL;
@@ -1546,7 +1554,7 @@ static NTSTATUS DpTopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
     if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
         const ULONG fullSize = sizeof(KSPROPERTY_DESCRIPTION) +
                                sizeof(KSPROPERTY_MEMBERSHEADER) +
-                               sizeof(KSPROPERTY_STEPPING_LONG);
+                               (QCOMAUD_CHANNELS * sizeof(KSPROPERTY_STEPPING_LONG));
         if (Req->ValueSize == 0U) {
             Req->ValueSize = fullSize;
             return STATUS_BUFFER_OVERFLOW;
@@ -1569,13 +1577,15 @@ static NTSTATUS DpTopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
                 PKSPROPERTY_MEMBERSHEADER mh = (PKSPROPERTY_MEMBERSHEADER)(desc + 1);
                 mh->MembersFlags = KSPROPERTY_MEMBER_STEPPEDRANGES;
                 mh->MembersSize  = sizeof(KSPROPERTY_STEPPING_LONG);
-                mh->MembersCount = 1U;
+                mh->MembersCount = QCOMAUD_CHANNELS;
                 mh->Flags        = KSPROPERTY_MEMBER_FLAG_BASICSUPPORT_MULTICHANNEL;
                 PKSPROPERTY_STEPPING_LONG rng = (PKSPROPERTY_STEPPING_LONG)(mh + 1);
-                rng->SteppingDelta        = (ULONG)QCOMAUD_VOL_STEP_DB_FIXED;
-                rng->Reserved             = 0U;
-                rng->Bounds.SignedMinimum = QCOMAUD_VOL_MIN_DB_FIXED;
-                rng->Bounds.SignedMaximum = QCOMAUD_VOL_MAX_DB_FIXED;
+                for (ULONG i = 0U; i < QCOMAUD_CHANNELS; i++) {
+                    rng[i].SteppingDelta        = (ULONG)QCOMAUD_VOL_STEP_DB_FIXED;
+                    rng[i].Reserved             = 0U;
+                    rng[i].Bounds.SignedMinimum = QCOMAUD_VOL_MIN_DB_FIXED;
+                    rng[i].Bounds.SignedMaximum = QCOMAUD_VOL_MAX_DB_FIXED;
+                }
                 Req->ValueSize = fullSize;
             } else {
                 Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
@@ -1587,6 +1597,9 @@ static NTSTATUS DpTopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
     }
 
     LONG ch = (Req->InstanceSize >= sizeof(LONG) && Req->Instance) ? *(PLONG)Req->Instance : -1;
+    if (ch < -1 || ch >= (LONG)QCOMAUD_CHANNELS) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if (Req->ValueSize < sizeof(LONG) || !Req->Value) {
         Req->ValueSize = sizeof(LONG);
         return STATUS_BUFFER_TOO_SMALL;
@@ -1639,6 +1652,9 @@ static NTSTATUS DpTopoPropMute(_In_ PPCPROPERTY_REQUEST Req) {
     }
 
     LONG ch = (Req->InstanceSize >= sizeof(LONG) && Req->Instance) ? *(PLONG)Req->Instance : -1;
+    if (ch < -1 || ch >= (LONG)QCOMAUD_CHANNELS) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if (Req->ValueSize < sizeof(BOOL) || !Req->Value) {
         Req->ValueSize = sizeof(BOOL);
         return STATUS_BUFFER_TOO_SMALL;
@@ -2181,7 +2197,8 @@ public:
 
 static NTSTATUS MicTopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
     if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
-        const ULONG fullSize = sizeof(KSPROPERTY_DESCRIPTION) + sizeof(KSPROPERTY_MEMBERSHEADER) + sizeof(KSPROPERTY_STEPPING_LONG);
+        const ULONG fullSize = sizeof(KSPROPERTY_DESCRIPTION) + sizeof(KSPROPERTY_MEMBERSHEADER) +
+                               (QCOMAUD_CHANNELS * sizeof(KSPROPERTY_STEPPING_LONG));
         if (Req->ValueSize == 0U) { Req->ValueSize = fullSize; return STATUS_BUFFER_OVERFLOW; }
         if (Req->ValueSize == sizeof(ULONG) && Req->Value) {
             *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
@@ -2201,13 +2218,15 @@ static NTSTATUS MicTopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
                 PKSPROPERTY_MEMBERSHEADER mh = (PKSPROPERTY_MEMBERSHEADER)(desc + 1);
                 mh->MembersFlags = KSPROPERTY_MEMBER_STEPPEDRANGES;
                 mh->MembersSize  = sizeof(KSPROPERTY_STEPPING_LONG);
-                mh->MembersCount = 1U;
+                mh->MembersCount = QCOMAUD_CHANNELS;
                 mh->Flags        = KSPROPERTY_MEMBER_FLAG_BASICSUPPORT_MULTICHANNEL;
                 PKSPROPERTY_STEPPING_LONG rng = (PKSPROPERTY_STEPPING_LONG)(mh + 1);
-                rng->SteppingDelta        = (ULONG)QCOMAUD_MIC_VOL_STEP_DB_FIXED;
-                rng->Reserved             = 0U;
-                rng->Bounds.SignedMinimum = QCOMAUD_MIC_VOL_MIN_DB_FIXED;
-                rng->Bounds.SignedMaximum = QCOMAUD_MIC_VOL_MAX_DB_FIXED;
+                for (ULONG i = 0U; i < QCOMAUD_CHANNELS; i++) {
+                    rng[i].SteppingDelta        = (ULONG)QCOMAUD_MIC_VOL_STEP_DB_FIXED;
+                    rng[i].Reserved             = 0U;
+                    rng[i].Bounds.SignedMinimum = QCOMAUD_MIC_VOL_MIN_DB_FIXED;
+                    rng[i].Bounds.SignedMaximum = QCOMAUD_MIC_VOL_MAX_DB_FIXED;
+                }
                 Req->ValueSize = fullSize;
             } else {
                 Req->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
@@ -2218,6 +2237,7 @@ static NTSTATUS MicTopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     LONG ch = (Req->InstanceSize >= sizeof(LONG) && Req->Instance) ? *(PLONG)Req->Instance : -1;
+    if (ch < -1 || ch >= (LONG)QCOMAUD_CHANNELS) return STATUS_INVALID_PARAMETER;
     if (Req->ValueSize < sizeof(LONG) || !Req->Value) { Req->ValueSize = sizeof(LONG); return STATUS_BUFFER_TOO_SMALL; }
     if (Req->Verb & KSPROPERTY_TYPE_GET) {
         *(PLONG)Req->Value = QcomAudHwCapGetVolume(g_Hw, ch);
@@ -2255,6 +2275,7 @@ static NTSTATUS MicTopoPropMute(_In_ PPCPROPERTY_REQUEST Req) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     LONG ch = (Req->InstanceSize >= sizeof(LONG) && Req->Instance) ? *(PLONG)Req->Instance : -1;
+    if (ch < -1 || ch >= (LONG)QCOMAUD_CHANNELS) return STATUS_INVALID_PARAMETER;
     if (Req->ValueSize < sizeof(BOOL) || !Req->Value) { Req->ValueSize = sizeof(BOOL); return STATUS_BUFFER_TOO_SMALL; }
     if (Req->Verb & KSPROPERTY_TYPE_GET) {
         *(PBOOL)Req->Value = QcomAudHwCapGetMute(g_Hw, ch) ? TRUE : FALSE;
