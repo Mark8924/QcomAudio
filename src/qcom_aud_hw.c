@@ -898,6 +898,19 @@ struct _QCOM_AUD_HW {
     uint32_t            AlsLastLux;
     uint32_t            AlsLastAcc;
     BOOLEAN             AlsHasLive;
+    /* Shared ADSP QSH 3D Accelerometer (SNS_CLIENT_SVC 400) -> \\Callback\\WinShengAccel */
+    PCALLBACK_OBJECT    AccPubCb;
+    PCALLBACK_OBJECT    AccReqCb;
+    PVOID               AccReqReg;
+    uint8_t             AccSuidSent;
+    uint8_t             AccSuidValid;
+    uint8_t             AccEnabled;
+    QSH_SUID            AccSuid;
+    uint32_t            AccEvents;
+    uint64_t            AccLastPacked;
+    int16_t             AccLastMg[3];
+    uint32_t            AccLastAcc;
+    BOOLEAN             AccHasLive;
     /* Shared ADSP PMIC GLink DP Alt-Mode publisher -> Adreno740-KMD (\\Callback\\WinShengDpAltMode) */
     PCALLBACK_OBJECT    DpAltPubCb;
     PCALLBACK_OBJECT    DpAltReqCb;
@@ -4159,13 +4172,18 @@ static void QaudQrtrOnNewSvc(void *ctx, uint32_t svc, uint32_t ins, uint32_t nod
     Hw->AlsSvcFound = 1U;
     Hw->AlsSvcNode  = node;
     Hw->AlsSvcPort  = port;
-    QcomAudLogFmt("[ALS] SNS_CLIENT_SVC(400) found at node=%u port=%u -> querying ambient_light SUID\r\n", node, port);
+    QcomAudLogFmt("[SNS] SNS_CLIENT_SVC(400) found at node=%u port=%u -> querying ambient_light + accel SUIDs\r\n", node, port);
     QcomAudLogFlush();
     uint8_t req[128];
     size_t rlen = qsh_pb_encode_suid_lookup(req, sizeof(req), "ambient_light");
     if (rlen > 0U) {
         QaudAlsSendPb(Hw, req, (uint16_t)rlen);
         Hw->AlsSuidSent = 1U;
+    }
+    rlen = qsh_pb_encode_suid_lookup(req, sizeof(req), "accel");
+    if (rlen > 0U) {
+        QaudAlsSendPb(Hw, req, (uint16_t)rlen);
+        Hw->AccSuidSent = 1U;
     }
 }
 
@@ -4199,21 +4217,61 @@ static void QaudQrtrOnData(void *ctx, uint32_t dstPort, uint32_t srcNode, uint32
                 Hw->AlsEnabled = 1U;
             }
         }
-        if (ev.has_sensor_data && ev.data_count >= 1U) {
-            float lf = ev.data[0];
-            if (lf < 0.0f) lf = 0.0f;
-            if (lf > 100000.0f) lf = 100000.0f;
-            uint32_t lux = (uint32_t)(lf + 0.5f);
-            Hw->AlsEvents++;
-            Hw->AlsLastLux = lux;
-            Hw->AlsLastAcc = ev.accuracy;
-            Hw->AlsHasLive = TRUE;
-            if (Hw->AlsEvents <= 5U) {
-                QcomAudLogFmt("[ALS] live lux=%u acc=%u (ev=%u)\r\n", lux, ev.accuracy, Hw->AlsEvents);
-                QcomAudLogFlush();
+        if (ev.has_suid_resp && !Hw->AccSuidValid && strcmp(ev.suid_data_type, "accel") == 0 &&
+            (ev.found_suid.low || ev.found_suid.high)) {
+            Hw->AccSuid = ev.found_suid;
+            Hw->AccSuidValid = 1U;
+            QcomAudLogFmt("[ACCEL] accel SUID=0x%016llx_%016llx -> enabling STD_SENSOR_CFG 10 Hz\r\n",
+                          (unsigned long long)Hw->AccSuid.high, (unsigned long long)Hw->AccSuid.low);
+            QcomAudLogFlush();
+            uint8_t cfg[96];
+            size_t clen = qsh_pb_encode_std_sensor_cfg(cfg, sizeof(cfg), Hw->AccSuid, 10.0f);
+            if (clen > 0U) {
+                QaudAlsSendPb(Hw, cfg, (uint16_t)clen);
+                Hw->AccEnabled = 1U;
             }
-            if (Hw->AlsPubCb) {
-                ExNotifyCallback(Hw->AlsPubCb, (PVOID)(ULONG_PTR)lux, (PVOID)(ULONG_PTR)ev.accuracy);
+        }
+        if (ev.has_sensor_data) {
+            if (Hw->AccSuidValid && qsh_suid_eq(ev.src_suid, Hw->AccSuid) && ev.data_count >= 3U) {
+                int16_t mg[3];
+                qsh_accel_ms2_to_win_mg(ev.data[0], ev.data[1], ev.data[2], mg);
+                uint64_t packed = qsh_accel_pack(mg);
+                int dx = (int)mg[0] - (int)Hw->AccLastMg[0]; if (dx < 0) dx = -dx;
+                int dy = (int)mg[1] - (int)Hw->AccLastMg[1]; if (dy < 0) dy = -dy;
+                int dz = (int)mg[2] - (int)Hw->AccLastMg[2]; if (dz < 0) dz = -dz;
+                BOOLEAN notify = (!Hw->AccHasLive) || (Hw->AccEvents < 5U) ||
+                                 (dx >= 15 || dy >= 15 || dz >= 15) ||
+                                 ((Hw->AccEvents % 10U) == 0U);
+                Hw->AccEvents++;
+                Hw->AccLastPacked = packed;
+                Hw->AccLastMg[0] = mg[0]; Hw->AccLastMg[1] = mg[1]; Hw->AccLastMg[2] = mg[2];
+                Hw->AccLastAcc = ev.accuracy;
+                Hw->AccHasLive = TRUE;
+                if (Hw->AccEvents <= 5U) {
+                    int rx = (int)(ev.data[0] * 1000.0f), ry = (int)(ev.data[1] * 1000.0f), rz = (int)(ev.data[2] * 1000.0f);
+                    QcomAudLogFmt("[ACCEL] live raw_mms2=(%d,%d,%d) win_mg=(%d,%d,%d) acc=%u (ev=%u)\r\n",
+                                  rx, ry, rz, (int)mg[0], (int)mg[1], (int)mg[2], ev.accuracy, Hw->AccEvents);
+                    QcomAudLogFlush();
+                }
+                if (notify && Hw->AccPubCb) {
+                    ExNotifyCallback(Hw->AccPubCb, (PVOID)(ULONG_PTR)packed, (PVOID)(ULONG_PTR)ev.accuracy);
+                }
+            } else if ((!Hw->AlsSuidValid || qsh_suid_eq(ev.src_suid, Hw->AlsSuid)) && ev.data_count >= 1U) {
+                float lf = ev.data[0];
+                if (lf < 0.0f) lf = 0.0f;
+                if (lf > 100000.0f) lf = 100000.0f;
+                uint32_t lux = (uint32_t)(lf + 0.5f);
+                Hw->AlsEvents++;
+                Hw->AlsLastLux = lux;
+                Hw->AlsLastAcc = ev.accuracy;
+                Hw->AlsHasLive = TRUE;
+                if (Hw->AlsEvents <= 5U) {
+                    QcomAudLogFmt("[ALS] live lux=%u acc=%u (ev=%u)\r\n", lux, ev.accuracy, Hw->AlsEvents);
+                    QcomAudLogFlush();
+                }
+                if (Hw->AlsPubCb) {
+                    ExNotifyCallback(Hw->AlsPubCb, (PVOID)(ULONG_PTR)lux, (PVOID)(ULONG_PTR)ev.accuracy);
+                }
             }
         }
     }
@@ -4225,6 +4283,15 @@ static VOID QcomAudAlsReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argume
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
     if (Hw && Hw->AlsHasLive && Hw->AlsPubCb) {
         ExNotifyCallback(Hw->AlsPubCb, (PVOID)(ULONG_PTR)Hw->AlsLastLux, (PVOID)(ULONG_PTR)Hw->AlsLastAcc);
+    }
+}
+
+static VOID QcomAudAccReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    UNREFERENCED_PARAMETER(Argument1);
+    UNREFERENCED_PARAMETER(Argument2);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)CallbackContext;
+    if (Hw && Hw->AccHasLive && Hw->AccPubCb) {
+        ExNotifyCallback(Hw->AccPubCb, (PVOID)(ULONG_PTR)Hw->AccLastPacked, (PVOID)(ULONG_PTR)Hw->AccLastAcc);
     }
 }
 
@@ -5652,7 +5719,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.3.2.0 starting (Linux-1:1 CS35L43 Stereo -102..0dB Volume + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC sensorspd + QSH ALS IPC + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.3.3.0 starting (Linux-1:1 CS35L43 Stereo -102..0dB Volume + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC sensorspd + QSH ALS+Accel IPC + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -5825,6 +5892,18 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
             hw->AlsReqReg = ExRegisterCallback(hw->AlsReqCb, QcomAudAlsReqCb, hw);
         }
 
+        /* Shared ADSP QSH 3D Accelerometer publisher -> QcomSensors (\\Callback\\WinShengAccel) */
+        UNICODE_STRING uAccPub, uAccReq;
+        OBJECT_ATTRIBUTES oaAccPub, oaAccReq;
+        RtlInitUnicodeString(&uAccPub, L"\\Callback\\WinShengAccel");
+        InitializeObjectAttributes(&oaAccPub, &uAccPub, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&hw->AccPubCb, &oaAccPub, TRUE, TRUE);
+        RtlInitUnicodeString(&uAccReq, L"\\Callback\\WinShengAccelReq");
+        InitializeObjectAttributes(&oaAccReq, &uAccReq, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&hw->AccReqCb, &oaAccReq, TRUE, TRUE)) && hw->AccReqCb) {
+            hw->AccReqReg = ExRegisterCallback(hw->AccReqCb, QcomAudAccReqCb, hw);
+        }
+
         /* Shared ADSP PMIC GLink DP Alt-Mode publisher -> Adreno740-KMD (\\Callback\\WinShengDpAltMode) */
         UNICODE_STRING uDpAltPub, uDpAltReq;
         OBJECT_ATTRIBUTES oaDpAltPub, oaDpAltReq;
@@ -5900,6 +5979,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
         ExUnregisterCallback(Hw->AlsReqReg);
         Hw->AlsReqReg = NULL;
     }
+    if (Hw->AccReqReg) {
+        ExUnregisterCallback(Hw->AccReqReg);
+        Hw->AccReqReg = NULL;
+    }
     if (Hw->DpAltReqReg) {
         ExUnregisterCallback(Hw->DpAltReqReg);
         Hw->DpAltReqReg = NULL;
@@ -5930,6 +6013,14 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     if (Hw->AlsPubCb) {
         ObDereferenceObject(Hw->AlsPubCb);
         Hw->AlsPubCb = NULL;
+    }
+    if (Hw->AccReqCb) {
+        ObDereferenceObject(Hw->AccReqCb);
+        Hw->AccReqCb = NULL;
+    }
+    if (Hw->AccPubCb) {
+        ObDereferenceObject(Hw->AccPubCb);
+        Hw->AccPubCb = NULL;
     }
     if (Hw->KbdReqCb) {
         ObDereferenceObject(Hw->KbdReqCb);
