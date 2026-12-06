@@ -25,6 +25,7 @@
 #include "qcom_fastrpc_proto.h"
 #include "qcom_fastrpc_listener.h"
 #include "qcom_mic_hw.h"
+#include "qcom_aud_refcount.h"
 
 #define MAX_CAP_DONE_Q           32U
 #define SG_CAP_STREAM_ID         0x00004011U
@@ -794,6 +795,8 @@ struct _QCOM_AUD_HW {
 
     GLINK_CTX           Glink;
     APPS_SMMU_AUDIO_CTX Smmu;
+    QAUD_SHARED_RES     SmmuRes;
+    QAUD_SHARED_RES     LpassCoreRes;
     BOOLEAN             AdspReady;
     BOOLEAN             GlinkOpen;
     volatile LONG       AdspGen;
@@ -2852,19 +2855,51 @@ static int GlinkRecvPmicData(GLINK_CTX *g, uint8_t *outBuf, uint32_t cap, uint32
     }
 }
 
+static uint32_t GlinkGetWrDoneTotal(GLINK_CTX *g) {
+    uint32_t total = 0U;
+    GlinkLockAcquire(g);
+    total = g->wr_done_cnt + g->wr_done_err_cnt;
+    GlinkLockRelease(g);
+    return total;
+}
+
+static BOOLEAN GlinkPopCapDone(GLINK_CTX *g, uint32_t *outAddrLo, uint32_t *outDataSz,
+                               uint32_t *outDataOff, uint32_t *outToken) {
+    BOOLEAN got = FALSE;
+    GlinkLockAcquire(g);
+    if (g->rd_done_tail != g->rd_done_head) {
+        uint32_t ti = g->rd_done_tail;
+        if (outAddrLo)  *outAddrLo  = g->rd_done_q[ti].addr_lo;
+        if (outDataSz)  *outDataSz  = g->rd_done_q[ti].data_sz;
+        if (outDataOff) *outDataOff = g->rd_done_q[ti].data_off;
+        if (outToken)   *outToken   = g->rd_done_q[ti].token;
+        g->rd_done_tail = (ti + 1U) % MAX_CAP_DONE_Q;
+        got = TRUE;
+    }
+    GlinkLockRelease(g);
+    return got;
+}
+
 static BOOLEAN GprSendSync(GLINK_CTX *g, uint32_t dstPort, uint32_t srcPort, uint32_t token,
                            uint32_t opcode, const void *pay, uint32_t plen, uint32_t expRspOp) {
     UNREFERENCED_PARAMETER(token);
-    uint32_t seqTok = ++g->next_gpr_token;
-    if (seqTok == 0U) seqTok = ++g->next_gpr_token;
-
-    /* Drain any queued idle/DATA_DONE packets before sending a synchronous GPR command */
-    g->awaiting_rsp = FALSE;
-    GlinkPollOnce(g);
 
     uint32_t total = 24U + plen;
     uint8_t *pkt = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, total, QCOM_AUDIO_TAG);
     if (!pkt) return FALSE;
+
+    /* Atomically allocate sequence token, drain stale packets, and arm response matcher under GlinkLock
+     * so concurrent playback/capture/battmgr GlinkPollOnce() threads cannot race on awaiting_rsp/rsp_valid. */
+    GlinkLockAcquire(g);
+    uint32_t seqTok = ++g->next_gpr_token;
+    if (seqTok == 0U) seqTok = ++g->next_gpr_token;
+    g->awaiting_rsp = FALSE;
+    GlinkPollOnceLocked(g);
+    g->expected_token = seqTok;
+    g->rsp_valid      = FALSE;
+    g->awaiting_rsp   = TRUE;
+    GlinkLockRelease(g);
+
     uint32_t hdr0 = (6U << 4) | ((total & 0xFFFFFFU) << 8);
     RtlCopyMemory(pkt + 0, &hdr0, 4);
     pkt[4] = GPR_DOMAIN_ADSP; pkt[5] = GPR_DOMAIN_APPS; pkt[6] = 0; pkt[7] = 0;
@@ -2874,35 +2909,57 @@ static BOOLEAN GprSendSync(GLINK_CTX *g, uint32_t dstPort, uint32_t srcPort, uin
     RtlCopyMemory(pkt + 20, &opcode,  4);
     if (plen > 0U && pay) RtlCopyMemory(pkt + 24, pay, plen);
 
-    g->expected_token = seqTok;
-    g->rsp_valid      = FALSE;
-    g->awaiting_rsp   = TRUE;
     BOOLEAN ok = GlinkSendData(g, pkt, total);
     ExFreePoolWithTag(pkt, QCOM_AUDIO_TAG);
     if (!ok) {
+        GlinkLockAcquire(g);
         g->awaiting_rsp = FALSE;
+        GlinkLockRelease(g);
         return FALSE;
     }
 
-    for (ULONG w = 0; w < 150U && !g->rsp_valid; w++) { GlinkPollOnce(g); SleepMs(5U); }
-    g->awaiting_rsp = FALSE;
-    if (!g->rsp_valid) {
-        uint32_t freeRiid = 0U, smp2p = 0U;
+    BOOLEAN  gotRsp    = FALSE;
+    uint32_t rspHdrOp  = 0U;
+    uint32_t rspStatus = 0U;
+    for (ULONG w = 0; w < 150U; w++) {
+        GlinkLockAcquire(g);
+        GlinkPollOnceLocked(g);
+        if (g->rsp_valid) {
+            gotRsp    = TRUE;
+            rspHdrOp  = g->rsp_hdr_op;
+            rspStatus = g->rsp_status;
+            g->awaiting_rsp = FALSE;
+            GlinkLockRelease(g);
+            break;
+        }
+        GlinkLockRelease(g);
+        SleepMs(5U);
+    }
+    if (!gotRsp) {
+        uint32_t freeRiid = 0U, smp2p = 0U, riidCnt = 0U, liidCnt = 0U;
+        uint32_t txH = 0U, txT = 0U, rxH = 0U, rxT = 0U;
+        BOOLEAN chLoc = FALSE, chRem = FALSE;
+        GlinkLockAcquire(g);
+        g->awaiting_rsp = FALSE;
+        riidCnt = g->riid_cnt;
+        liidCnt = g->liid_cnt;
+        chLoc   = g->ch_opened_local;
+        chRem   = g->ch_opened_remote;
+        txH = g->tx_head ? *g->tx_head : 0U; txT = g->tx_tail ? *g->tx_tail : 0U;
+        rxH = g->rx_head ? *g->rx_head : 0U; rxT = g->rx_tail ? *g->rx_tail : 0U;
         for (uint32_t i = 0; i < g->riid_cnt; i++) {
             if (!g->riid_used[i] && g->riid_sz[i] > 0U) freeRiid++;
         }
         if (g->smem) (void)ReadSmp2pEntry(g->smem, SMEM_SMP2P_ADSP_IN, "slave-kernel", &smp2p);
+        GlinkLockRelease(g);
         QcomAudLogFmt("[GPR] Timeout op=0x%08x dst=0x%x tok=%u tx=(%u/%u) rx=(%u/%u) freeRiid=%u/%u liid=%u ch=(%d/%d) smp2p=0x%x\r\n",
-                      opcode, dstPort, seqTok,
-                      g->tx_head ? *g->tx_head : 0U, g->tx_tail ? *g->tx_tail : 0U,
-                      g->rx_head ? *g->rx_head : 0U, g->rx_tail ? *g->rx_tail : 0U,
-                      freeRiid, g->riid_cnt, g->liid_cnt,
-                      g->ch_opened_local ? 1 : 0, g->ch_opened_remote ? 1 : 0, smp2p);
+                      opcode, dstPort, seqTok, txH, txT, rxH, rxT,
+                      freeRiid, riidCnt, liidCnt, chLoc ? 1 : 0, chRem ? 1 : 0, smp2p);
         return FALSE;
     }
-    if (expRspOp != 0U && g->rsp_hdr_op != expRspOp && g->rsp_hdr_op != GPR_IBASIC_RSP_RESULT) return FALSE;
-    if (opcode != APM_CMD_GET_SPF_STATE && g->rsp_status != 0U) {
-        QcomAudLogFmt("[GPR] Err op=0x%08x st=0x%x\r\n", opcode, g->rsp_status);
+    if (expRspOp != 0U && rspHdrOp != expRspOp && rspHdrOp != GPR_IBASIC_RSP_RESULT) return FALSE;
+    if (opcode != APM_CMD_GET_SPF_STATE && rspStatus != 0U) {
+        QcomAudLogFmt("[GPR] Err op=0x%08x st=0x%x\r\n", opcode, rspStatus);
         return FALSE;
     }
     return TRUE;
@@ -3741,7 +3798,7 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
         KeClearEvent(&Hw->PumpIdleEvent);
 
         uint32_t inFlight = 0U;
-        uint32_t lastDoneSeen = Hw->Glink.wr_done_cnt + Hw->Glink.wr_done_err_cnt;
+        uint32_t lastDoneSeen = GlinkGetWrDoneTotal(&Hw->Glink);
         Hw->PumpUnderruns = 0U;
         Hw->PumpMaxPollGapUs = 0U;
 
@@ -3776,7 +3833,7 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
             prevPollQpc = nowQpc;
 
             GlinkPollOnce(&Hw->Glink);
-            uint32_t curDone = Hw->Glink.wr_done_cnt + Hw->Glink.wr_done_err_cnt;
+            uint32_t curDone = GlinkGetWrDoneTotal(&Hw->Glink);
             if (curDone != lastDoneSeen) {
                 uint32_t delta = curDone - lastDoneSeen;
                 lastDoneSeen = curDone;
@@ -5595,7 +5652,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.3.1.0 starting (Linux-1:1 CS35L43 Stereo -102..0dB Volume + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC sensorspd + QSH ALS IPC + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.3.2.0 starting (Linux-1:1 CS35L43 Stereo -102..0dB Volume + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC sensorspd + QSH ALS IPC + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -5915,6 +5972,11 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
 
     LockMutex(&Hw->CtrlLock);
     qcom_mic_hw_shutdown(&Hw->Mic);
+    if (Hw->Smmu.active || Hw->Smmu.smmu) {
+        AppsSmmuUnmapAudio(&Hw->Smmu);
+    }
+    qaud_shared_res_init(&Hw->SmmuRes);
+    qaud_shared_res_init(&Hw->LpassCoreRes);
     if (Hw->GlinkOpen) {
         GlinkClose(&Hw->Glink);
         Hw->GlinkOpen = FALSE;
@@ -6037,6 +6099,30 @@ VOID QcomAudHwDetachRing(QCOM_AUD_HW *Hw) {
     UnlockMutex(&Hw->CtrlLock);
 }
 
+static int QaudSmmuEnableCb(void *ctx) {
+    QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ctx;
+    return AppsSmmuMapAudio(&hw->Smmu) ? 1 : 0;
+}
+
+static int QaudSmmuDisableCb(void *ctx) {
+    QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ctx;
+    if (hw->Smmu.active || hw->Smmu.smmu) {
+        AppsSmmuUnmapAudio(&hw->Smmu);
+    }
+    return 1;
+}
+
+static int QaudLpassCoreEnableCb(void *ctx) {
+    QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ctx;
+    return PrmHwCoreReq(&hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, TRUE) ? 1 : 0;
+}
+
+static int QaudLpassCoreDisableCb(void *ctx) {
+    QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ctx;
+    (void)PrmHwCoreReq(&hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
+    return 1;
+}
+
 NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     if (!Hw) return STATUS_INVALID_PARAMETER;
     LockMutex(&Hw->CtrlLock);
@@ -6054,18 +6140,38 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
         return STATUS_DEVICE_NOT_READY;
     }
 
-    /* 1. PRM Clocks: LPASS_CORE + PRI_MI2S_IBIT (1.536 MHz), with automatic clean ADSP recovery on stall/reset */
-    BOOLEAN prmOk = PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, TRUE) &&
-                    PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE);
+    /* 1. PRM Clocks: refcounted LPASS_CORE + playback-owned PRI_MI2S_IBIT (1.536 MHz).
+     *    NEVER tear down GLink/ADSP if microphone capture is currently active! */
+    BOOLEAN lpassOk = (qaud_shared_res_acquire(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK,
+                                               QaudLpassCoreEnableCb, Hw) != 0);
+    BOOLEAN prmOk = lpassOk && PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE);
     if (!prmOk) {
-        QcomAudLogFmt("[HW] PRM clock enable failed -> attempting clean ADSP recovery\r\n");
-        QcomAudLogFlush();
-        GlinkCloseFast(&Hw->Glink);
-        Hw->GlinkOpen = FALSE;
-        Hw->AdspReady = FALSE;
-        if (EnsureAdspReadyLocked(Hw)) {
-            prmOk = PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, TRUE) &&
-                    PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE);
+        if (lpassOk) {
+            qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK,
+                                    QaudLpassCoreDisableCb, Hw);
+            lpassOk = FALSE;
+        }
+        BOOLEAN capBusy = (InterlockedCompareExchange(&Hw->CapStreamActive, 0, 0) != 0) ||
+                          Hw->CapGraphOpen ||
+                          (qaud_shared_res_client_holds(&Hw->LpassCoreRes, QAUD_RES_CLIENT_CAPTURE) != 0);
+        if (!capBusy) {
+            QcomAudLogFmt("[HW] PRM clock enable failed -> attempting clean ADSP recovery\r\n");
+            QcomAudLogFlush();
+            GlinkCloseFast(&Hw->Glink);
+            Hw->GlinkOpen = FALSE;
+            Hw->AdspReady = FALSE;
+            if (EnsureAdspReadyLocked(Hw)) {
+                lpassOk = (qaud_shared_res_acquire(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK,
+                                                   QaudLpassCoreEnableCb, Hw) != 0);
+                prmOk = lpassOk && PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 1536000U, TRUE);
+                if (!prmOk && lpassOk) {
+                    qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK,
+                                            QaudLpassCoreDisableCb, Hw);
+                }
+            }
+        } else {
+            QcomAudLogFmt("[HW] PRM clock enable failed while mic capture active -> skipping ADSP reset\r\n");
+            QcomAudLogFlush();
         }
     }
     if (!prmOk) {
@@ -6088,11 +6194,11 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     }
     KeStallExecutionProcessor(100U);
 
-    /* 3. APPS-SMMU Identity Bypass for ADSP SIDs 0x1001/0x1061 */
-    if (!AppsSmmuMapAudio(&Hw->Smmu)) {
+    /* 3. Refcounted APPS-SMMU Identity Bypass for ADSP SIDs 0x1001/0x1061 (shared with mic capture) */
+    if (!qaud_shared_res_acquire(&Hw->SmmuRes, QAUD_RES_CLIENT_PLAYBACK, QaudSmmuEnableCb, Hw)) {
         QcomAudLogFmt("[HW] AppsSmmuMapAudio failed\r\n");
         (void)PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 0U, FALSE);
-        (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
+        qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK, QaudLpassCoreDisableCb, Hw);
         Hw->ClocksOn = FALSE;
         QcomAudLogFlush();
         UnlockMutex(&Hw->CtrlLock);
@@ -6103,9 +6209,9 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     Hw->MemHandle = 0U;
     if (!ArOpenAndStartGraph(&Hw->Glink, Hw->StageDmaAddr, Hw->StageSize, &Hw->MemHandle)) {
         QcomAudLogFmt("[HW] ArOpenAndStartGraph failed\r\n");
-        AppsSmmuUnmapAudio(&Hw->Smmu);
+        qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_PLAYBACK, QaudSmmuDisableCb, Hw);
         (void)PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 0U, FALSE);
-        (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
+        qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK, QaudLpassCoreDisableCb, Hw);
         Hw->ClocksOn = FALSE;
         QcomAudLogFlush();
         UnlockMutex(&Hw->CtrlLock);
@@ -6136,9 +6242,11 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     } else {
         Hw->NextSubmitOff = 0U;
     }
-    Hw->StageSlotIdx          = 0U;
+    Hw->StageSlotIdx = 0U;
+    GlinkLockAcquire(&Hw->Glink);
     Hw->Glink.wr_done_cnt     = 0U;
     Hw->Glink.wr_done_err_cnt = 0U;
+    GlinkLockRelease(&Hw->Glink);
 
     QcomAudLogFmt("[HW] Stream STARTED (handle=0x%08x stageDma=0x%llx nextOff=%u bytes=%lld)\r\n",
                   Hw->MemHandle, Hw->StageDmaAddr, Hw->NextSubmitOff, startBytes);
@@ -6212,13 +6320,11 @@ VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
         for (int i = 0; i < 10; i++) { GlinkPollOnce(&Hw->Glink); SleepMs(2U); }
     }
 
-    if (Hw->Smmu.active) {
-        AppsSmmuUnmapAudio(&Hw->Smmu);
-    }
+    qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_PLAYBACK, QaudSmmuDisableCb, Hw);
 
     if (Hw->ClocksOn) {
         (void)PrmAudioClkReq(&Hw->Glink, CLOCK_ID_PRI_MI2S_IBIT, 0U, FALSE);
-        (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
+        qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_PLAYBACK, QaudLpassCoreDisableCb, Hw);
         Hw->ClocksOn = FALSE;
     }
 
@@ -6738,13 +6844,8 @@ static VOID QcomAudCapPumpThreadProc(PVOID Context) {
                !InterlockedCompareExchange(&Hw->CapPumpTerminate, 0, 0)) {
             GlinkPollOnce(&Hw->Glink);
             BOOLEAN gotAny = FALSE;
-            while (Hw->Glink.rd_done_tail != Hw->Glink.rd_done_head) {
-                uint32_t ti = Hw->Glink.rd_done_tail;
-                uint32_t addrLo  = Hw->Glink.rd_done_q[ti].addr_lo;
-                uint32_t dataSz  = Hw->Glink.rd_done_q[ti].data_sz;
-                uint32_t dataOff = Hw->Glink.rd_done_q[ti].data_off;
-                uint32_t rtok    = Hw->Glink.rd_done_q[ti].token;
-                Hw->Glink.rd_done_tail = (ti + 1U) % MAX_CAP_DONE_Q;
+            uint32_t addrLo = 0U, dataSz = 0U, dataOff = 0U, rtok = 0U;
+            while (GlinkPopCapDone(&Hw->Glink, &addrLo, &dataSz, &dataOff, &rtok)) {
                 gotAny = TRUE;
                 doneOk++;
 
@@ -6854,23 +6955,31 @@ NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
     if (InterlockedCompareExchange(&Hw->CapStreamActive, 0, 0)) return STATUS_SUCCESS;
 
     LockMutex(&Hw->CtrlLock);
+    if (InterlockedCompareExchange(&Hw->CapStreamActive, 0, 0)) {
+        UnlockMutex(&Hw->CtrlLock);
+        return STATUS_SUCCESS;
+    }
     if (!EnsureAdspReadyLocked(Hw)) {
         UnlockMutex(&Hw->CtrlLock);
         QcomAudLogFmt("[MIC] CapStart: ADSP not ready\r\n");
         QcomAudLogFlush();
         return STATUS_DEVICE_NOT_READY;
     }
-    if (!Hw->Smmu.active) {
-        if (!AppsSmmuMapAudio(&Hw->Smmu)) {
-            UnlockMutex(&Hw->CtrlLock);
-            QcomAudLogFmt("[MIC] CapStart: APPS-SMMU Audio map failed\r\n");
-            QcomAudLogFlush();
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
+    if (!qaud_shared_res_acquire(&Hw->SmmuRes, QAUD_RES_CLIENT_CAPTURE, QaudSmmuEnableCb, Hw)) {
+        UnlockMutex(&Hw->CtrlLock);
+        QcomAudLogFmt("[MIC] CapStart: APPS-SMMU Audio map failed\r\n");
+        QcomAudLogFlush();
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     MicEnsureCtxInitLocked(Hw);
-    (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, TRUE);
+    if (!qaud_shared_res_acquire(&Hw->LpassCoreRes, QAUD_RES_CLIENT_CAPTURE, QaudLpassCoreEnableCb, Hw)) {
+        qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_CAPTURE, QaudSmmuDisableCb, Hw);
+        UnlockMutex(&Hw->CtrlLock);
+        QcomAudLogFmt("[MIC] CapStart: PRM LPASS_CORE enable failed\r\n");
+        QcomAudLogFlush();
+        return STATUS_IO_DEVICE_ERROR;
+    }
     int mrc = qcom_mic_hw_start(&Hw->Mic);
     QcomAudLogFmt("[MIC] qcom_mic_hw_start rc=%d swrm=0x%08x wcd_dev=%u efuse=0x%02x bank=%u "
                   "(link5064=0x%x link4064=0x%x comp14=0x%x cfg04=0x%x ee18=0x%x clk5060=0x%x mcp4c=0x%x slv90=0x%x int5000=0x%x)\r\n",
@@ -6886,19 +6995,23 @@ NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
                   Hw->SwrTx ? Rd32(Hw->SwrTx, 0x5000U) : 0U);
     QcomAudLogFlush();
     if (mrc != 0) {
-        (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
+        qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_CAPTURE, QaudLpassCoreDisableCb, Hw);
+        qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_CAPTURE, QaudSmmuDisableCb, Hw);
         UnlockMutex(&Hw->CtrlLock);
         return STATUS_IO_DEVICE_ERROR;
     }
 
+    GlinkLockAcquire(&Hw->Glink);
     Hw->Glink.rd_done_head = 0U;
     Hw->Glink.rd_done_tail = 0U;
     Hw->Glink.rd_done_cnt  = 0U;
     Hw->Glink.rd_done_err_cnt = 0U;
+    GlinkLockRelease(&Hw->Glink);
 
     if (!ArOpenAndStartCaptureGraph(&Hw->Glink, Hw->CapStageDmaAddr, Hw->CapStageSize, &Hw->CapMemHandle)) {
         qcom_mic_hw_stop(&Hw->Mic);
-        (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
+        qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_CAPTURE, QaudLpassCoreDisableCb, Hw);
+        qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_CAPTURE, QaudSmmuDisableCb, Hw);
         UnlockMutex(&Hw->CtrlLock);
         return STATUS_IO_DEVICE_ERROR;
     }
@@ -6917,14 +7030,17 @@ NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
 
 VOID QcomAudHwCapStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
     if (!Hw) return;
+    LockMutex(&Hw->CtrlLock);
     if (InterlockedCompareExchange(&Hw->CapStreamActive, 0, 0)) {
         InterlockedExchange(&Hw->CapStreamStopReq, 1);
-        InterlockedExchange(&Hw->CapStreamActive, 0);
         KeSetEvent(&Hw->CapPumpStopEvent, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&Hw->CapPumpWakeEvent, IO_NO_INCREMENT, FALSE);
-        (void)KeWaitForSingleObject(&Hw->CapPumpIdleEvent, Executive, KernelMode, FALSE, NULL);
+        if (Hw->CapPumpThreadObj) {
+            LARGE_INTEGER timeout; timeout.QuadPart = -500LL * 10000LL;
+            (void)KeWaitForSingleObject(&Hw->CapPumpIdleEvent, Executive, KernelMode, FALSE, &timeout);
+        }
+        InterlockedExchange(&Hw->CapStreamActive, 0);
     }
-    LockMutex(&Hw->CtrlLock);
     if (Hw->CapGraphOpen) {
         ArStopAndCloseCaptureGraph(&Hw->Glink, Hw->CapMemHandle);
         Hw->CapGraphOpen = FALSE;
@@ -6932,8 +7048,9 @@ VOID QcomAudHwCapStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
     }
     if (Hw->Mic.streaming) {
         qcom_mic_hw_stop(&Hw->Mic);
-        (void)PrmHwCoreReq(&Hw->Glink, PARAM_ID_RSC_LPASS_CORE, 1U, FALSE);
     }
+    qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_CAPTURE, QaudLpassCoreDisableCb, Hw);
+    qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_CAPTURE, QaudSmmuDisableCb, Hw);
     if (ResetPosition) {
         KIRQL irql;
         KeAcquireSpinLock(&Hw->CapPosLock, &irql);
