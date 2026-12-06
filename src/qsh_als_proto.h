@@ -194,13 +194,15 @@ static inline int16_t qsh_clamp_accel_mg(float v) {
     return (v >= 0.0f) ? (int16_t)(v + 0.5f) : (int16_t)(v - 0.5f);
 }
 
-/* Convert Android/QSH proper acceleration (m/s^2, flat face-up = (0, 0, +9.81))
- * to Windows HID Sensor 3D Accelerometer gravity vector (milli-G, flat face-up = (0, 0, -1000)). */
+/* Convert Xiaomi Pad 6S Pro (sheng) QSH proper acceleration (m/s^2, calibrated Android
+ * portrait frame: +X_qsh = landscape UP, +Y_qsh = landscape LEFT, +Z_qsh = out of screen)
+ * to Windows Landscape HID 3D Accelerometer gravity vector (milli-G: +X = right, +Y = up,
+ * +Z = out of screen; upright landscape = (0, -1000, 0), flat face-up = (0, 0, -1000)). */
 static inline void qsh_accel_ms2_to_win_mg(float ax_ms2, float ay_ms2, float az_ms2, int16_t out_mg[3]) {
-    const float scale = -1000.0f / 9.80665f;
-    out_mg[0] = qsh_clamp_accel_mg(ax_ms2 * scale);
-    out_mg[1] = qsh_clamp_accel_mg(ay_ms2 * scale);
-    out_mg[2] = qsh_clamp_accel_mg(az_ms2 * scale);
+    const float scale = 1000.0f / 9.80665f;
+    out_mg[0] = qsh_clamp_accel_mg( ay_ms2 * scale);
+    out_mg[1] = qsh_clamp_accel_mg(-ax_ms2 * scale);
+    out_mg[2] = qsh_clamp_accel_mg(-az_ms2 * scale);
 }
 
 static inline uint64_t qsh_accel_pack(const int16_t mg[3]) {
