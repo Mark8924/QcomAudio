@@ -5408,8 +5408,9 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             if (Hw->ChargeLimitPct >= 60U && Hw->ChargeLimitPct <= 95U) {
                 bm_reactor_set_charge_limit(&cli, Hw->ChargeLimitPct);
             }
-            /* Enable Alt-Mode PAN 4s post-reactor-start (after UCSI/Battmgr/Kbd settle) -> \\Callback\\WinShengDpAltMode */
-            bm_reactor_enable_altmode_pan(&cli, 4000U, QcomAudOnAltmodeInd, Hw);
+            /* Enable Alt-Mode PAN 200ms post-reactor-start (BEFORE UCSI at 1500ms, matching Linux
+             * pmic_glink_altmode.c) so cold-boot C2DP cables never miss ADSP PAN notification! */
+            bm_reactor_enable_altmode_pan(&cli, 200U, QcomAudOnAltmodeInd, Hw);
             bm_reactor_start(&cli, reactorStartMs);
             /* Query NanosicKeyboard synchronously if already loaded; fallback to TLMM GPIO 56 (KBD_STATUS) */
             if (Hw->KbdReqCb) {

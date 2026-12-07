@@ -435,13 +435,16 @@ typedef struct _BM_CLIENT {
     uint64_t  ucsi_start_delay_ms;
     uint64_t  ucsi_start_at_ms;
 
-    /* Altmode PAN (owner 32780): opt-in delayed PAN_EN + 1:1 Linux pmic_glink_altmode decode + PAN_ACK */
+    /* Altmode PAN (owner 32780): opt-in PAN_EN (with ACK retry) + 1:1 Linux pmic_glink_altmode decode + PAN_ACK */
     int       pan_enable_requested;
     int       pan_enable_sent;
+    int       pan_enable_acked;
+    uint32_t  pan_enable_retries;
     uint64_t  pan_enable_delay_ms;
     uint64_t  pan_enable_at_ms;
     int       pan_ack_pending;
     int       pan_inflight;
+    int       pan_inflight_is_en;
     uint32_t  pan_ack_port;
     uint64_t  pan_inflight_deadline_ms;
     uint32_t  pan_last_packed;
