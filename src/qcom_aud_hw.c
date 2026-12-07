@@ -309,7 +309,12 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
  * Uses FILE_APPEND_DATA + FILE_OPEN_IF + FILE_WRITE_THROUGH so sudden power
  * loss / battery UVLO never truncates or zero-fills prior log lines.
  * ========================================================================== */
+#ifndef QCOMAUD_VERBOSE_LOG
+#define QCOMAUD_VERBOSE_LOG 0
+#endif
+
 #define LOG_CAP 32768U
+#define QCOMAUD_LOG_MAX_BYTES (64ULL * 1024ULL)
 static KSPIN_LOCK g_logLock;
 static BOOLEAN    g_logLockInit = FALSE;
 static char       g_logBuf[LOG_CAP];
@@ -369,10 +374,15 @@ VOID QcomAudLogFlush(VOID) {
         BOOLEAN written = FALSE;
         RtlInitUnicodeString(&u, L"\\??\\C:\\Users\\Public\\qcom_audio.log");
         InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-        if (NT_SUCCESS(ZwCreateFile(&fh, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &isb, NULL,
+        if (NT_SUCCESS(ZwCreateFile(&fh, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &isb, NULL,
                                     FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                     FILE_OPEN_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_WRITE_THROUGH, NULL, 0))) {
-            if (NT_SUCCESS(ZwWriteFile(fh, NULL, NULL, NULL, &isb, copy, len, NULL, NULL))) {
+            FILE_STANDARD_INFORMATION fsi;
+            RtlZeroMemory(&fsi, sizeof(fsi));
+            if (NT_SUCCESS(ZwQueryInformationFile(fh, &isb, &fsi, sizeof(fsi), FileStandardInformation)) &&
+                (ULONGLONG)fsi.EndOfFile.QuadPart >= QCOMAUD_LOG_MAX_BYTES) {
+                written = TRUE; /* Cap reached: silently drop to prevent unbounded disk growth */
+            } else if (NT_SUCCESS(ZwWriteFile(fh, NULL, NULL, NULL, &isb, copy, len, NULL, NULL))) {
                 written = TRUE;
             }
             ZwClose(fh);
@@ -4147,10 +4157,15 @@ static void QaudTftpFreeCb(void *ctx, uint8_t *buf) {
 
 static void QaudTftpLogCb(void *ctx, const char *op, const char *path, uint32_t a, uint32_t b) {
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ctx;
+#if QCOMAUD_VERBOSE_LOG
     if (!Hw || Hw->TftpLogs >= 24U) return;
     Hw->TftpLogs++;
     QcomAudLogFmt("[TFTP] %s '%s' (%u, %u)\r\n", op ? op : "", path ? path : "", a, b);
     QcomAudLogFlush();
+#else
+    UNREFERENCED_PARAMETER(Hw); UNREFERENCED_PARAMETER(op); UNREFERENCED_PARAMETER(path);
+    UNREFERENCED_PARAMETER(a); UNREFERENCED_PARAMETER(b);
+#endif
 }
 
 /* ---- Shared ADSP QSH ALS Client (SNS_CLIENT_SVC = 400) -> \\Callback\\WinShengAlsLux ---- */
@@ -4247,12 +4262,14 @@ static void QaudQrtrOnData(void *ctx, uint32_t dstPort, uint32_t srcNode, uint32
                 Hw->AccLastMg[0] = mg[0]; Hw->AccLastMg[1] = mg[1]; Hw->AccLastMg[2] = mg[2];
                 Hw->AccLastAcc = ev.accuracy;
                 Hw->AccHasLive = TRUE;
+#if QCOMAUD_VERBOSE_LOG
                 if (Hw->AccEvents <= 5U) {
                     int rx = (int)(ev.data[0] * 1000.0f), ry = (int)(ev.data[1] * 1000.0f), rz = (int)(ev.data[2] * 1000.0f);
                     QcomAudLogFmt("[ACCEL] live raw_mms2=(%d,%d,%d) win_mg=(%d,%d,%d) acc=%u (ev=%u)\r\n",
                                   rx, ry, rz, (int)mg[0], (int)mg[1], (int)mg[2], ev.accuracy, Hw->AccEvents);
                     QcomAudLogFlush();
                 }
+#endif
                 if (notify && Hw->AccPubCb) {
                     ExNotifyCallback(Hw->AccPubCb, (PVOID)(ULONG_PTR)packed, (PVOID)(ULONG_PTR)ev.accuracy);
                 }
@@ -4265,10 +4282,12 @@ static void QaudQrtrOnData(void *ctx, uint32_t dstPort, uint32_t srcNode, uint32
                 Hw->AlsLastLux = lux;
                 Hw->AlsLastAcc = ev.accuracy;
                 Hw->AlsHasLive = TRUE;
+#if QCOMAUD_VERBOSE_LOG
                 if (Hw->AlsEvents <= 5U) {
                     QcomAudLogFmt("[ALS] live lux=%u acc=%u (ev=%u)\r\n", lux, ev.accuracy, Hw->AlsEvents);
                     QcomAudLogFlush();
                 }
+#endif
                 if (Hw->AlsPubCb) {
                     ExNotifyCallback(Hw->AlsPubCb, (PVOID)(ULONG_PTR)lux, (PVOID)(ULONG_PTR)ev.accuracy);
                 }
@@ -5502,21 +5521,28 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
                 if (changed || (pollTicks % 12U) == 0U) {
                     prevPct = snap.Percent; prevUsb = snap.UsbOnline; prevSt = snap.BattStatus;
                     prevPdVer = snap.PdVerified; prevFast = snap.FastchgMode; prevPmax = snap.PowerMaxW;
-                    QcomAudLogFmt("[BATTMGR] %ssoc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u hlth=%u soh=%u schg=%u inh=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
-                                  isFirst ? "INIT " : "",
-                                  snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
-                                  snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
-                                  (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
-                                  snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
-                                  snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
-                                  snap.UsbType, snap.UsbAdapType, cli.usb_moisture_en, cli.usb_moisture_sts,
-                                  cli.input_suspend, snap.Health, snap.SohPercent, snap.SmartChgRaw,
-                                  snap.ChargeInhibited, snap.Pdo2, snap.AdapterSvid,
-                                  cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
-                                  snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode,
-                                  (unsigned)cli.ucsi_connected, (unsigned)cli.ucsi_power_op_mode,
-                                  (unsigned)cli.ucsi_partner_type);
-                    QcomAudLogFlush();
+#if QCOMAUD_VERBOSE_LOG
+                    BOOLEAN doBattLog = TRUE;
+#else
+                    BOOLEAN doBattLog = isFirst;
+#endif
+                    if (doBattLog) {
+                        QcomAudLogFmt("[BATTMGR] %ssoc=%u%% fg1=%u/%u fg2=%u/%u mv=%u ma=%d T=%d.%02dC st=%u usb=%u rtype=%u pmax=%uW uv=%u ui=%u ulim=%u ut=%u/%u moist=%u/%u susp=%u hlth=%u soh=%u schg=%u inh=%u pdo2=%08x svid=%04x bq=%u/%u+%u auth=%u/%u pdv=%u fast=%u ucsi=%u/%u/%u\r\n",
+                                      isFirst ? "INIT " : "",
+                                      snap.Percent, snap.Fg1RmMah, snap.Fg1FccMah, snap.Fg2RmMah, snap.Fg2FccMah,
+                                      snap.VoltageMv, snap.CurrentMa, snap.TempC_x100 / 100,
+                                      (snap.TempC_x100 >= 0 ? snap.TempC_x100 : -snap.TempC_x100) % 100,
+                                      snap.BattStatus, snap.UsbOnline, snap.RealType, snap.PowerMaxW,
+                                      snap.UsbVoltageMv, snap.UsbCurrentMa, snap.UsbInputLimitMa,
+                                      snap.UsbType, snap.UsbAdapType, cli.usb_moisture_en, cli.usb_moisture_sts,
+                                      cli.input_suspend, snap.Health, snap.SohPercent, snap.SmartChgRaw,
+                                      snap.ChargeInhibited, snap.Pdo2, snap.AdapterSvid,
+                                      cli.bq_vbus_mv, cli.bq_ibus_ma, cli.bq_sibus_ma,
+                                      snap.Authentic, snap.SlaveAuthentic, snap.PdVerified, snap.FastchgMode,
+                                      (unsigned)cli.ucsi_connected, (unsigned)cli.ucsi_power_op_mode,
+                                      (unsigned)cli.ucsi_partner_type);
+                        QcomAudLogFlush();
+                    }
                 }
 
                 /* If SC8581 latched WPCGATE before PMIC_RTR opened and VBUS is still 0V after 0xe4=1, pulse OVPGATE once */
@@ -5720,7 +5746,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.3.3.0 starting (Linux-1:1 CS35L43 Stereo -102..0dB Volume + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC sensorspd + QSH ALS+Accel IPC + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.3.5.0 starting (Linux-1:1 CS35L43 Stereo -102..0dB Volume + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC sensorspd + QSH ALS+Accel IPC + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -6174,9 +6200,11 @@ NTSTATUS QcomAudHwAttachRing(
     Hw->NextSubmitOff = 0U;
     Hw->StageSlotIdx  = 0U;
 
+#if QCOMAUD_VERBOSE_LOG
     QcomAudLogFmt("[HW] AttachRing va=%p pa=0x%llx sz=%u alloc=%u n=%u period=%u chunk=%u inflight=%u fifo=%u\r\n",
                  RingVa, RingPa, RingSize, AllocSize, Hw->NotifyCount, Hw->PeriodBytes, Hw->ChunkBytes, Hw->MaxInFlight, Hw->FifoBytes);
     QcomAudLogFlush();
+#endif
     UnlockMutex(&Hw->CtrlLock);
     return STATUS_SUCCESS;
 }
@@ -6340,9 +6368,11 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
     Hw->Glink.wr_done_err_cnt = 0U;
     GlinkLockRelease(&Hw->Glink);
 
+#if QCOMAUD_VERBOSE_LOG
     QcomAudLogFmt("[HW] Stream STARTED (handle=0x%08x stageDma=0x%llx nextOff=%u bytes=%lld)\r\n",
                   Hw->MemHandle, Hw->StageDmaAddr, Hw->NextSubmitOff, startBytes);
     QcomAudLogFlush();
+#endif
 
     /* 7. Launch real-time pump loop (zero blocking I/O after StreamActive=1!) */
     KeClearEvent(&Hw->PumpStopEvent);
@@ -6397,10 +6427,13 @@ VOID QcomAudHwStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
             totalBytes = Hw->CompletedBytes;
             KeReleaseSpinLock(&Hw->PosLock, irql);
         }
-        QcomAudLogFmt("[HW] Stream stopped (done_ok=%u done_err=%u underruns=%u max_gap_us=%u hires=%d bytes=%lld e12Top=0x%x/0x%x e12Bot=0x%x/0x%x)\r\n",
-                     Hw->Glink.wr_done_cnt, Hw->Glink.wr_done_err_cnt,
-                     Hw->PumpUnderruns, Hw->PumpMaxPollGapUs, Hw->PumpHighResTimer ? 1 : 0,
-                     totalBytes, e1TopOr, e2TopOr, e1BotOr, e2BotOr);
+        if (Hw->Glink.wr_done_err_cnt > 0U || Hw->PumpUnderruns > 0U || QCOMAUD_VERBOSE_LOG) {
+            QcomAudLogFmt("[HW] Stream stopped (done_ok=%u done_err=%u underruns=%u max_gap_us=%u hires=%d bytes=%lld e12Top=0x%x/0x%x e12Bot=0x%x/0x%x)\r\n",
+                         Hw->Glink.wr_done_cnt, Hw->Glink.wr_done_err_cnt,
+                         Hw->PumpUnderruns, Hw->PumpMaxPollGapUs, Hw->PumpHighResTimer ? 1 : 0,
+                         totalBytes, e1TopOr, e2TopOr, e1BotOr, e2BotOr);
+            QcomAudLogFlush();
+        }
     }
 
     CsPowerDownPair(Hw);
@@ -6564,6 +6597,7 @@ VOID QcomAudHwSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb) {
     BOOLEAN mL = Hw->Muted[0], mR = Hw->Muted[1];
     UnlockMutex(&Hw->I2cLock);
 
+#if QCOMAUD_VERBOSE_LOG
     if (InterlockedIncrement(&Hw->VolLogCount) <= 80L) {
         ULONG aL = (vL < 0) ? (ULONG)(-vL) : (ULONG)vL;
         ULONG aR = (vR < 0) ? (ULONG)(-vR) : (ULONG)vR;
@@ -6573,6 +6607,11 @@ VOID QcomAudHwSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb) {
                       (vR < 0) ? "-" : "", aR >> 16, ((aR & 0xFFFFU) * 100U) >> 16, mR ? 1 : 0, rR);
         QcomAudLogFlush();
     }
+#else
+    UNREFERENCED_PARAMETER(rL); UNREFERENCED_PARAMETER(rR);
+    UNREFERENCED_PARAMETER(vL); UNREFERENCED_PARAMETER(vR);
+    UNREFERENCED_PARAMETER(mL); UNREFERENCED_PARAMETER(mR);
+#endif
 }
 
 BOOLEAN QcomAudHwGetMute(QCOM_AUD_HW *Hw, LONG Channel) {
@@ -6598,11 +6637,16 @@ VOID QcomAudHwSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted) {
     BOOLEAN mL = Hw->Muted[0], mR = Hw->Muted[1];
     UnlockMutex(&Hw->I2cLock);
 
+#if QCOMAUD_VERBOSE_LOG
     if (InterlockedIncrement(&Hw->VolLogCount) <= 80L) {
         QcomAudLogFmt("[MUTE] ch=%ld L=%d(reg=0x%04x) R=%d(reg=0x%04x)\r\n",
                       Channel, mL ? 1 : 0, rL, mR ? 1 : 0, rR);
         QcomAudLogFlush();
     }
+#else
+    UNREFERENCED_PARAMETER(rL); UNREFERENCED_PARAMETER(rR);
+    UNREFERENCED_PARAMETER(mL); UNREFERENCED_PARAMETER(mR);
+#endif
 }
 
 /* ============================================================================
@@ -7025,9 +7069,11 @@ NTSTATUS QcomAudHwCapAttachRing(
     Hw->CapWriteBytes  = 0LL;
     UnlockMutex(&Hw->CtrlLock);
     if (OutFifoBytes) *OutFifoBytes = QCOMAUD_HW_FIFO_BYTES;
+#if QCOMAUD_VERBOSE_LOG
     QcomAudLogFmt("[MIC] CapAttachRing va=%p sz=%u notif=%u period=%u fifo=%u\r\n",
                   RingVa, RingSize, Hw->CapNotifyCount, Hw->CapPeriodBytes, QCOMAUD_HW_FIFO_BYTES);
     QcomAudLogFlush();
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -7073,19 +7119,21 @@ NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
         return STATUS_IO_DEVICE_ERROR;
     }
     int mrc = qcom_mic_hw_start(&Hw->Mic);
-    QcomAudLogFmt("[MIC] qcom_mic_hw_start rc=%d swrm=0x%08x wcd_dev=%u efuse=0x%02x bank=%u "
-                  "(link5064=0x%x link4064=0x%x comp14=0x%x cfg04=0x%x ee18=0x%x clk5060=0x%x mcp4c=0x%x slv90=0x%x int5000=0x%x)\r\n",
-                  mrc, Hw->Mic.swrm_version, Hw->Mic.wcd_dev_num, Hw->Mic.wcd_efuse_id, Hw->Mic.cur_bank,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x5064U) : 0U,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x4064U) : 0U,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x0014U) : 0U,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x0004U) : 0U,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x0018U) : 0U,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x5060U) : 0U,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x104CU) : 0U,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x1090U) : 0U,
-                  Hw->SwrTx ? Rd32(Hw->SwrTx, 0x5000U) : 0U);
-    QcomAudLogFlush();
+    if (mrc != 0 || QCOMAUD_VERBOSE_LOG) {
+        QcomAudLogFmt("[MIC] qcom_mic_hw_start rc=%d swrm=0x%08x wcd_dev=%u efuse=0x%02x bank=%u "
+                      "(link5064=0x%x link4064=0x%x comp14=0x%x cfg04=0x%x ee18=0x%x clk5060=0x%x mcp4c=0x%x slv90=0x%x int5000=0x%x)\r\n",
+                      mrc, Hw->Mic.swrm_version, Hw->Mic.wcd_dev_num, Hw->Mic.wcd_efuse_id, Hw->Mic.cur_bank,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x5064U) : 0U,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x4064U) : 0U,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x0014U) : 0U,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x0004U) : 0U,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x0018U) : 0U,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x5060U) : 0U,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x104CU) : 0U,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x1090U) : 0U,
+                      Hw->SwrTx ? Rd32(Hw->SwrTx, 0x5000U) : 0U);
+        QcomAudLogFlush();
+    }
     if (mrc != 0) {
         qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_CAPTURE, QaudLpassCoreDisableCb, Hw);
         qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_CAPTURE, QaudSmmuDisableCb, Hw);
@@ -7115,8 +7163,10 @@ NTSTATUS QcomAudHwCapStartStream(QCOM_AUD_HW *Hw) {
     KeSetEvent(&Hw->CapPumpWakeEvent, IO_NO_INCREMENT, FALSE);
     UnlockMutex(&Hw->CtrlLock);
 
+#if QCOMAUD_VERBOSE_LOG
     QcomAudLogFmt("[MIC] Capture stream STARTED (TX_CODEC_DMA_TX_3 memH=0x%x)\r\n", Hw->CapMemHandle);
     QcomAudLogFlush();
+#endif
     return STATUS_SUCCESS;
 }
 

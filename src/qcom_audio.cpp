@@ -109,11 +109,17 @@ public:
         if (m_PortStream) m_PortStream->AddRef();
     }
 
+#ifndef QCOMAUD_VERBOSE_LOG
+#define QCOMAUD_VERBOSE_LOG 0
+#endif
+
     ~CSHENGWaveRTStream() {
+#if QCOMAUD_VERBOSE_LOG
         if (InterlockedIncrement(&g_MiscLogCnt) <= 40) {
             QcomAudLogFmt("[RT] ~Stream this=%p\r\n", this);
             QcomAudLogFlush();
         }
+#endif
         CleanupBuffer();
         if (m_PortStream) {
             m_PortStream->Release();
@@ -219,11 +225,13 @@ public:
         *ActualSize          = sz;
         *OffsetFromFirstPage = 0U;
         *CacheType           = MmNonCached;
+#if QCOMAUD_VERBOSE_LOG
         if (InterlockedIncrement(&g_RingLogCnt) <= 12) {
             QcomAudLogFmt("[RT] AllocRing ok n=%u req=%u sz=%u alloc=%u mdl=%p pa=0x%llx cache=%d\r\n",
                          nCount, RequestedSize, sz, allocSz, mdl, basePa, (int)*CacheType);
             QcomAudLogFlush();
         }
+#endif
         return STATUS_SUCCESS;
     }
 
@@ -245,7 +253,9 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::SetFormat(_In_ PKSDATAFORMAT DataFor
 }
 
 STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::SetState(_In_ KSSTATE State) {
+#if QCOMAUD_VERBOSE_LOG
     QcomAudLogFmt("[RT] SetState %d -> %d\r\n", (int)m_State, (int)State);
+#endif
     NTSTATUS st = STATUS_SUCCESS;
     if (State == KSSTATE_RUN) {
         if (m_State != KSSTATE_RUN) {
@@ -294,10 +304,12 @@ STDMETHODIMP_(VOID) CSHENGWaveRTStream::FreeAudioBuffer(
 }
 
 STDMETHODIMP_(VOID) CSHENGWaveRTStream::GetHWLatency(_Out_ KSRTAUDIO_HWLATENCY *hwLatency) {
+#if QCOMAUD_VERBOSE_LOG
     if (InterlockedIncrement(&g_MiscLogCnt) <= 40) {
         QcomAudLogFmt("[RT] GetHWLatency fifo=%u\r\n", m_FifoBytes);
         QcomAudLogFlush();
     }
+#endif
     if (!hwLatency) return;
     hwLatency->FifoSize     = m_FifoBytes;
     hwLatency->ChipsetDelay = 0U;
@@ -305,19 +317,23 @@ STDMETHODIMP_(VOID) CSHENGWaveRTStream::GetHWLatency(_Out_ KSRTAUDIO_HWLATENCY *
 }
 
 STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::GetPositionRegister(_Out_ KSRTAUDIO_HWREGISTER *Register) {
+#if QCOMAUD_VERBOSE_LOG
     if (InterlockedIncrement(&g_MiscLogCnt) <= 40) {
         QcomAudLogFmt("[RT] GetPositionRegister -> NOT_SUPPORTED\r\n");
         QcomAudLogFlush();
     }
+#endif
     UNREFERENCED_PARAMETER(Register);
     return STATUS_NOT_SUPPORTED;
 }
 
 STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::GetClockRegister(_Out_ KSRTAUDIO_HWREGISTER *Register) {
+#if QCOMAUD_VERBOSE_LOG
     if (InterlockedIncrement(&g_MiscLogCnt) <= 40) {
         QcomAudLogFmt("[RT] GetClockRegister -> NOT_SUPPORTED\r\n");
         QcomAudLogFlush();
     }
+#endif
     UNREFERENCED_PARAMETER(Register);
     return STATUS_NOT_SUPPORTED;
 }
@@ -337,24 +353,30 @@ STDMETHODIMP_(VOID) CSHENGWaveRTStream::FreeBufferWithNotification(
     _In_ PMDL  AudioBufferMdl,
     _In_ ULONG BufferSize
 ) {
+#if QCOMAUD_VERBOSE_LOG
     if (InterlockedIncrement(&g_RingLogCnt) <= 12) {
         QcomAudLogFmt("[RT] FreeBufferWithNotification mdl=%p sz=%u\r\n", AudioBufferMdl, BufferSize);
         QcomAudLogFlush();
     }
+#endif
     UNREFERENCED_PARAMETER(AudioBufferMdl);
     UNREFERENCED_PARAMETER(BufferSize);
     CleanupBuffer();
 }
 
 STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::RegisterNotificationEvent(_In_ PKEVENT NotificationEvent) {
+#if QCOMAUD_VERBOSE_LOG
     QcomAudLogFmt("[RT] RegisterNotificationEvent(%p)\r\n", NotificationEvent);
     QcomAudLogFlush();
+#endif
     return QcomAudHwRegisterEvent(m_Hw, NotificationEvent);
 }
 
 STDMETHODIMP_(NTSTATUS) CSHENGWaveRTStream::UnregisterNotificationEvent(_In_ PKEVENT NotificationEvent) {
+#if QCOMAUD_VERBOSE_LOG
     QcomAudLogFmt("[RT] UnregisterNotificationEvent(%p)\r\n", NotificationEvent);
     QcomAudLogFlush();
+#endif
     return QcomAudHwUnregisterEvent(m_Hw, NotificationEvent);
 }
 
@@ -526,6 +548,7 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTMiniport::DataRangeIntersection(
 
     const ULONG needSize = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
     *ResultantFormatLength = needSize;
+#if QCOMAUD_VERBOSE_LOG
     if (InterlockedIncrement(&g_MiscLogCnt) <= 40) {
         QcomAudLogFmt("[RT] DataRangeIntersection outLen=%u ch=%u hz=%u..%u bits=%u..%u\r\n",
                      OutputBufferLength, ar->MaximumChannels,
@@ -533,6 +556,7 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTMiniport::DataRangeIntersection(
                      ar->MinimumBitsPerSample, ar->MaximumBitsPerSample);
         QcomAudLogFlush();
     }
+#endif
     if (OutputBufferLength == 0U) {
         return STATUS_BUFFER_OVERFLOW;
     }
@@ -581,6 +605,7 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTMiniport::NewStream(
     if (!s) return STATUS_INSUFFICIENT_RESOURCES;
 
     NTSTATUS st = s->SetFormat(DataFormat);
+#if QCOMAUD_VERBOSE_LOG
     if (InterlockedIncrement(&g_MiscLogCnt) <= 40) {
         const WAVEFORMATEX *w = (DataFormat && DataFormat->FormatSize >= sizeof(KSDATAFORMAT_WAVEFORMATEX))
             ? &((const KSDATAFORMAT_WAVEFORMATEX *)DataFormat)->WaveFormatEx : NULL;
@@ -590,6 +615,7 @@ STDMETHODIMP_(NTSTATUS) CSHENGWaveRTMiniport::NewStream(
                      w ? w->nSamplesPerSec : 0U, w ? w->wBitsPerSample : 0U, st);
         QcomAudLogFlush();
     }
+#endif
     if (!NT_SUCCESS(st)) {
         s->Release();
         return st;
@@ -1155,9 +1181,11 @@ public:
         *ActualSize          = sz;
         *OffsetFromFirstPage = 0U;
         *CacheType           = MmNonCached;
+#if QCOMAUD_VERBOSE_LOG
         QcomAudLogFmt("[DP-RT] AllocRing ok n=%u sz=%u period=%ums rate=%u bits=%u\r\n",
                       nCount, sz, periodMs, m_SampleRate, m_BitsPerSample);
         QcomAudLogFlush();
+#endif
         return STATUS_SUCCESS;
     }
 
@@ -1986,8 +2014,10 @@ public:
         } else if (State == KSSTATE_STOP && m_State != KSSTATE_STOP) {
             QcomAudHwCapStopStream(m_Hw, TRUE);
         }
-        QcomAudLogFmt("[MIC-RT] SetState %d -> %d st=0x%x\r\n", (int)m_State, (int)State, (unsigned)st);
-        QcomAudLogFlush();
+        if (!NT_SUCCESS(st) || QCOMAUD_VERBOSE_LOG) {
+            QcomAudLogFmt("[MIC-RT] SetState %d -> %d st=0x%x\r\n", (int)m_State, (int)State, (unsigned)st);
+            QcomAudLogFlush();
+        }
         if (NT_SUCCESS(st)) m_State = State;
         return st;
     }
