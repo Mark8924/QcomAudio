@@ -22,22 +22,24 @@
 #define QCOM_FASTRPC_SCALARS(method, inbufs, outbufs) \
     ((((uint32_t)(method) & 0x1FU) << 24) | (((uint32_t)(inbufs) & 0xFFU) << 16) | (((uint32_t)(outbufs) & 0xFFU) << 8))
 
-typedef struct __attribute__((packed)) {
+#pragma pack(push, 1)
+
+typedef struct {
     uint64_t pv;
     uint64_t len;
 } QCOM_FASTRPC_REMOTE_BUF;
 
-typedef struct __attribute__((packed)) {
+typedef struct {
     uint32_t num;
     uint32_t pgidx;
 } QCOM_FASTRPC_INVOKE_BUF;
 
-typedef struct __attribute__((packed)) {
+typedef struct {
     uint64_t addr;
     uint64_t size;
 } QCOM_FASTRPC_PHY_PAGE;
 
-typedef struct __attribute__((packed)) {
+typedef struct {
     int32_t  client_id;
     int32_t  tid;
     uint64_t ctx;
@@ -47,16 +49,18 @@ typedef struct __attribute__((packed)) {
     uint64_t size;
 } QCOM_FASTRPC_MSG;
 
-typedef struct __attribute__((packed)) {
+typedef struct {
     uint64_t ctx;
     int32_t  retval;
 } QCOM_FASTRPC_INVOKE_RSP;
 
-typedef struct __attribute__((packed)) {
+typedef struct {
     int32_t  client_id;
     uint32_t namelen;
     uint32_t pageslen;
 } QCOM_FASTRPC_STATIC_INBUF;
+
+#pragma pack(pop)
 
 static inline uint32_t qcom_fastrpc_align_up(uint32_t v, uint32_t a) {
     return (v + a - 1U) & ~(a - 1U);

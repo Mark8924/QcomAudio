@@ -69,7 +69,11 @@ typedef struct _QRTR_HDR_V1 {
     uint32_t dst_node_id;
     uint32_t dst_port_id;
 } QRTR_HDR_V1;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(QRTR_HDR_V1) == 32, "QRTR_HDR_V1 size");
+#else
+typedef char qsh_qrtr_hdr_v1_size_check[(sizeof(QRTR_HDR_V1) == 32) ? 1 : -1];
+#endif
 
 typedef struct _QRTR_CTRL_PKT {
     uint32_t cmd;
@@ -78,7 +82,11 @@ typedef struct _QRTR_CTRL_PKT {
     uint32_t node;
     uint32_t port;
 } QRTR_CTRL_PKT;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(QRTR_CTRL_PKT) == 20, "QRTR_CTRL_PKT size");
+#else
+typedef char qsh_qrtr_ctrl_pkt_size_check[(sizeof(QRTR_CTRL_PKT) == 20) ? 1 : -1];
+#endif
 
 static inline uint16_t qsh_rd16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);

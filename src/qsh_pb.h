@@ -99,7 +99,11 @@ static inline int64_t qshpb_zigzag_dec64(uint64_t n)
 }
 
 /* float <-> IEEE-754 bits for fixed32 "float" fields (union punning is defined behaviour in C11). */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(float) == 4, "protobuf float is 32-bit IEEE-754");
+#else
+typedef char qshpb_float_size_check[(sizeof(float) == 4) ? 1 : -1];
+#endif
 static inline float qshpb_f32_from_bits(uint32_t u)
 {
     union { uint32_t u; float f; } c;
