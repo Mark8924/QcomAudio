@@ -4337,18 +4337,20 @@ static VOID QcomAudDpAltReqCb(PVOID CallbackContext, PVOID Argument1, PVOID Argu
 }
 
 /* ---- SMMU-mapped FastRPC sensorspd listener (compute-cb@3 SID 0x1003/0x1063) ---- */
+extern void QcomCleanInvCacheRange(const void *addr, size_t len);
+
 static void QaudFrpcCleanPoC(const void *addr, size_t len) {
     if (!addr || len == 0U) return;
+#if defined(_MSC_VER) && !defined(__clang__)
+    QcomCleanInvCacheRange(addr, len);
+#else
     uintptr_t p   = (uintptr_t)addr & ~(uintptr_t)63U;
     uintptr_t end = (uintptr_t)addr + len;
     for (; p < end; p += 64U) {
-#if defined(_MSC_VER) && !defined(__clang__)
-        __dc("civac", (void *)p);
-#else
         __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
-#endif
     }
     __dsb(_ARM64_BARRIER_SY);
+#endif
 }
 
 static int QaudFsTryStat(const WCHAR *fullPath, int *outIsDir, uint64_t *outSize) {

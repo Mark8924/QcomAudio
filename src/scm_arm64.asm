@@ -5,6 +5,7 @@
     EXPORT  QcomMmioWr32
     EXPORT  QcomMmioWr64
     EXPORT  QcomCleanCacheRange
+    EXPORT  QcomCleanInvCacheRange
 
 QcomSmcCall PROC
     stp     x19, lr, [sp, #-16]!
@@ -53,6 +54,20 @@ clean_loop
     cmp     x0, x1
     blo     clean_loop
 clean_done
+    dsb     sy
+    ret
+    ENDP
+
+QcomCleanInvCacheRange PROC
+    cbz     x1, civac_done
+    add     x1, x0, x1
+    bic     x0, x0, #63
+civac_loop
+    dc      civac, x0
+    add     x0, x0, #64
+    cmp     x0, x1
+    blo     civac_loop
+civac_done
     dsb     sy
     ret
     ENDP
