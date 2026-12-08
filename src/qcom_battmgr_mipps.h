@@ -253,6 +253,7 @@ typedef struct _BM_IO_OPS {
     void    (*rand_bytes)(void *ctx, uint8_t *out, size_t len);
     int     (*is_stopping)(void *ctx);
     void    (*log_line)(void *ctx, const char *line);
+    void    (*pen_sample)(uint32_t valid, const uint32_t raw[7]);
 } BM_IO_OPS;
 
 /* Non-blocking UCSI state machine */
@@ -374,6 +375,8 @@ typedef struct _BM_CLIENT {
     int       refresh_include_slow;
     int       refresh_include_diag;
     uint32_t  refresh_idx;
+    uint32_t  pen_raw[7]; /* consecutive XM properties 0x55..0x5b */
+    uint32_t  pen_valid;
     int       refresh_got_any;
     uint32_t  refresh_fg1_rm;
     uint32_t  refresh_fg1_fcc;

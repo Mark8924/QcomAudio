@@ -5227,6 +5227,26 @@ static int BmIoIsStopping(void *ctx) {
     return (InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0) != 0) ? 1 : 0;
 }
 
+/* Publish one little-endian sample from the PASSIVE_LEVEL
+ * battmgr worker. A volatile key keeps refreshes out of the capped audio log. */
+static void BmIoPenSample(uint32_t valid, const uint32_t raw[7]) {
+    UNICODE_STRING path, value;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    ULONGLONG stamp = KeQueryInterruptTime();
+    UCHAR sample[40];
+    RtlCopyMemory(sample, &stamp, 8);
+    RtlCopyMemory(sample + 8, &valid, 4);
+    RtlCopyMemory(sample + 12, raw, 28);
+    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomAudio\\PenTelemetry");
+    InitializeObjectAttributes(&oa, &path, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (NT_SUCCESS(ZwCreateKey(&key, KEY_SET_VALUE, &oa, 0, NULL, REG_OPTION_VOLATILE, NULL))) {
+        RtlInitUnicodeString(&value, L"SampleV1");
+        (void)ZwSetValueKey(key, &value, 0, REG_BINARY, sample, sizeof(sample));
+        ZwClose(key);
+    }
+}
+
 static void BmIoLogLine(void *ctx, const char *line) {
     UNREFERENCED_PARAMETER(ctx);
     if (line) {
@@ -5303,6 +5323,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
     ops.rand_bytes  = BmIoRandBytes;
     ops.is_stopping = BmIoIsStopping;
     ops.log_line    = BmIoLogLine;
+    ops.pen_sample  = BmIoPenSample;
 
     BM_CLIENT cli;
     bm_client_init(&cli, &ops);
