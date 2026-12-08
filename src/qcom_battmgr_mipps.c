@@ -2630,6 +2630,7 @@ void bm_reactor_on_packet(BM_CLIENT *cli, const uint8_t *pkt, uint32_t len, uint
             uint32_t notif = (len >= 16U) ? bm_rd_le32(pkt + 12) : 0U;
             uint32_t rcv   = (len >= 20U) ? bm_rd_le32(pkt + 16) : 0U;
             cli->ucsi_ind_pending = 1;
+            cli->ucsi_ind_count++;
             char msg[112];
             bm_snprintf(msg, sizeof(msg) - 1U,
                         "[UCSI-IND] notif=0x%08x recv=%u len=%u\r\n",
@@ -2929,4 +2930,60 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
     }
 
     return wait_ms;
+}
+
+uint32_t bm_compute_idle_poll_cap_ms(int has_inflight, int sm_busy, int display_off, int ipcc_irq_active) {
+    if (has_inflight) {
+        return 5U;
+    }
+    if (sm_busy) {
+        return 20U;
+    }
+    if (ipcc_irq_active) {
+        /* Hardware SM8550 IPCC LPASS GLink IRQ verified firing -> event-driven wakeup */
+        return display_off ? 30000U : 5000U;
+    }
+    /* Adaptive fallback when ACPI AUD0 has no IPCC interrupt resource yet */
+    return display_off ? 2000U : 500U;
+}
+
+int64_t bm_compute_pump_wait_100ns(uint32_t chunk_bytes, uint32_t bytes_per_ms,
+                                   uint32_t in_flight, uint32_t max_in_flight,
+                                   int ipcc_irq_active) {
+    if (bytes_per_ms == 0U) bytes_per_ms = 192U;
+    if (chunk_bytes == 0U)  chunk_bytes  = 384U;
+
+    int64_t chunk_100ns = ((int64_t)chunk_bytes * 10000LL) / (int64_t)bytes_per_ms;
+    if (chunk_100ns < 10000LL) chunk_100ns = 10000LL;
+
+    /* Underrun shield: when ADSP staging queue is down to <=1 chunk, check promptly */
+    if (in_flight <= 1U) {
+        return 10000LL; /* 1.0 ms */
+    }
+
+    if (ipcc_irq_active) {
+        /* Event-driven: IPCC LPASS GLink ISR/DPC wakes PumpTickEvent immediately on every
+         * GPR_CMD_DATA_WRITE_DONE; timer is strictly a 4..10 ms safety watchdog. */
+        int64_t wd = (chunk_100ns >= 40000LL) ? chunk_100ns : 40000LL;
+        if (wd > 100000LL) wd = 100000LL;
+        return wd;
+    }
+
+    /* Timer-paced fallback (no hardware IPCC IRQ yet):
+     *  - 2ms chunks x 4 in-flight (8ms ADSP staging queue): 3.0ms at full queue (5ms cushion),
+     *    2.0ms at 3 in-flight (4ms cushion), 1.5ms at 2 in-flight -> ~6x fewer wakeups than 0.5ms.
+     *  - 5ms/10ms chunks x 2 in-flight: 70% of chunk period clamped [2.0ms, 5.0ms]. */
+    if (chunk_100ns <= 25000LL && max_in_flight >= 4U) {
+        if (in_flight >= 4U) return 30000LL; /* 3.0 ms */
+        if (in_flight == 3U) return 20000LL; /* 2.0 ms */
+        return 15000LL;                      /* 1.5 ms */
+    }
+
+    if (in_flight >= max_in_flight && max_in_flight >= 2U) {
+        int64_t w = (chunk_100ns * 7LL) / 10LL;
+        if (w < 20000LL) w = 20000LL;
+        if (w > 50000LL) w = 50000LL;
+        return w;
+    }
+    return 15000LL; /* 1.5 ms */
 }

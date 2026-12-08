@@ -108,6 +108,7 @@ VOID QcomAudLogFlush(VOID);
 
 /* Lifecycle */
 NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw);
+NTSTATUS QcomAudHwAttachIpccIrq(QCOM_AUD_HW *Hw, PCM_PARTIAL_RESOURCE_DESCRIPTOR IrqDesc);
 VOID     QcomAudHwDestroy(QCOM_AUD_HW *Hw);
 
 /* Stream management (PASSIVE_LEVEL) */

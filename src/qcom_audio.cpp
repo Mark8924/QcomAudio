@@ -2457,6 +2457,13 @@ static NTSTATUS QcomAudioStartDevice(
         }
     }
 
+    /* Optional SM8550 IPCC LPASS GLink+SMP2P hardware interrupt (GSIV 0x105) if exposed by ACPI AUD0 */
+    {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR irqDesc =
+            ResourceList ? ResourceList->FindTranslatedEntry(CmResourceTypeInterrupt, 0) : NULL;
+        (void)QcomAudHwAttachIpccIrq(g_Hw, irqDesc);
+    }
+
     PPORT pWavePort    = NULL;
     PPORT pTopoPort    = NULL;
     PPORT pDpWavePort  = NULL;

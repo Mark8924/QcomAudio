@@ -496,6 +496,7 @@ typedef struct _BM_CLIENT {
     uint32_t  raw_power_max_w;           /* raw XM_BATT_POWER_MAX before non-PD sanity clamp */
 
     uint32_t  attach_gen;          /* unified attach generation (UCSI + USB online edge) */
+    uint32_t  ucsi_ind_count;      /* monotonic count of UC_UCSI_USBC_NOTIFY_IND packets */
     uint32_t  last_usb_online;
     uint32_t  auth_done_for_gen;
     uint32_t  auth_active_gen;
@@ -544,6 +545,16 @@ void bm_reactor_enable_altmode_pan(BM_CLIENT *cli, uint32_t delay_ms,
                                    void (*on_altmode)(void *ctx, uint32_t packed),
                                    void *altmode_ctx);
 uint32_t bm_compute_adapter_watts(const WINSHENG_BATTMGR_SNAPSHOT *snap, uint32_t raw_power_max_w);
+
+/* Power-optimization scheduling policies (pure-C, host unit-tested):
+ *  - bm_compute_idle_poll_cap_ms: caps SMEM GLink fallback sleep based on active RPCs,
+ *    state-machine activity, display state, and verified hardware IPCC LPASS IRQ presence.
+ *  - bm_compute_pump_wait_100ns: adaptive audio DMA pump timer interval (100ns ticks),
+ *    replacing legacy 0.5 ms (2000 Hz) fixed polling while preserving zero underruns. */
+uint32_t bm_compute_idle_poll_cap_ms(int has_inflight, int sm_busy, int display_off, int ipcc_irq_active);
+int64_t  bm_compute_pump_wait_100ns(uint32_t chunk_bytes, uint32_t bytes_per_ms,
+                                    uint32_t in_flight, uint32_t max_in_flight,
+                                    int ipcc_irq_active);
 
 #ifdef __cplusplus
 }
