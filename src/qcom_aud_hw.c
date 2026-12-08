@@ -71,8 +71,15 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define PA_IPCC_BASE            0x00408000ULL
 #define SZ_IPCC                 0x00001000U
 #define IPCC_SEND_ID_OFF        0x00CU
+#define IPCC_RECV_ID_OFF        0x010U
+#define IPCC_RECV_ENABLE_OFF    0x014U
+#define IPCC_RECV_DISABLE_OFF   0x018U
+#define IPCC_RECV_CLEAR_OFF     0x01CU
+#define IPCC_RECV_NONE          0xFFFFFFFFU
 #define IPCC_CLIENT_LPASS       3U
+#define IPCC_SIGNAL_GLINK       0U
 #define IPCC_SIGNAL_SMP2P       2U
+#define IPCC_MAKE_ID(cli, sig)  ((((uint32_t)(cli)) << 16) | ((uint32_t)(sig) & 0xFFFFU))
 
 #define PA_QMP_BASE             0x0C300000ULL
 #define SZ_QMP                  0x00001000U
@@ -942,6 +949,13 @@ struct _QCOM_AUD_HW {
     QCOM_FASTRPC_MSG    FrpcMsg;
     QCOM_FASTRPC_LISTENER FrpcLis;
     uint32_t            FrpcLogs;
+
+    /* Optional hardware SM8550 IPCC LPASS GLink+SMP2P IRQ (GSIV 0x105) + USB event callback */
+    volatile uint8_t   *IpccIrqVa;
+    PKINTERRUPT         IpccIrqObj;
+    KDPC                IpccDpc;
+    volatile LONG       IpccIrqCount;
+    PCALLBACK_OBJECT    UsbEventPubCb;
 };
 
 /* ============================================================================
@@ -3906,8 +3920,12 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
             }
 
             if (Hw->PumpTimer) {
+                int ipccActive = (Hw->IpccIrqObj != NULL &&
+                                  InterlockedCompareExchange(&Hw->IpccIrqCount, 0, 0) > 0) ? 1 : 0;
+                LONGLONG wait100ns = bm_compute_pump_wait_100ns(
+                    Hw->ChunkBytes, QCOMAUD_1MS_BYTES, inFlight, Hw->MaxInFlight, ipccActive);
                 KeClearEvent(&Hw->PumpTickEvent);
-                (void)ExSetTimer(Hw->PumpTimer, -5000LL, 0LL, &timerParams); /* 0.5 ms high-resolution wait */
+                (void)ExSetTimer(Hw->PumpTimer, -wait100ns, 0LL, &timerParams);
                 (void)KeWaitForMultipleObjects(2U, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
             } else {
                 SleepMs(1U);
@@ -3917,6 +3935,10 @@ static VOID QcomAudPumpThreadProc(PVOID Context) {
         if (Hw->PumpTimer) {
             (void)ExCancelTimer(Hw->PumpTimer, NULL);
         }
+        QcomAudLogFmt("[PUMP] stop chunk=%u inflightMax=%u underruns=%u maxGapUs=%u ipccIrq=%ld\r\n",
+                      Hw->ChunkBytes, Hw->MaxInFlight, Hw->PumpUnderruns, Hw->PumpMaxPollGapUs,
+                      InterlockedCompareExchange(&Hw->IpccIrqCount, 0, 0));
+        QcomAudLogFlush();
         KeSetEvent(&Hw->PumpIdleEvent, IO_NO_INCREMENT, FALSE);
     }
 
@@ -5349,6 +5371,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
     BOOLEAN ucsiReadyDumped = FALSE;
     uint32_t prevPct = 0xFFFFFFFFU, prevUsb = 0xFFFFFFFFU, prevSt = 0xFFFFFFFFU;
     uint32_t prevPdVer = 0xFFFFFFFFU, prevFast = 0xFFFFFFFFU, prevPmax = 0xFFFFFFFFU;
+    uint32_t prevUcsiIndCount = 0U, prevAttachGen = 0U;
 
     while (!InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) {
         /* 1. Ensure ADSP + GLink are up (serialised with audio via CtrlLock) */
@@ -5443,6 +5466,7 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             ucsiReadyDumped = FALSE;
             prevPct = 0xFFFFFFFFU; prevUsb = 0xFFFFFFFFU; prevSt = 0xFFFFFFFFU;
             prevPdVer = 0xFFFFFFFFU; prevFast = 0xFFFFFFFFU; prevPmax = 0xFFFFFFFFU;
+            prevUcsiIndCount = 0U; prevAttachGen = 0U;
             RtlZeroMemory(&snap, sizeof(snap));
             bm_client_init(&cli, &ops);
             bm_reactor_set_ucsi_delay(&cli, Hw->UcsiStartDelayMs);
@@ -5508,6 +5532,14 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             while ((rxLen = GlinkRecvPmicData(&Hw->Glink, tmp, sizeof(tmp), 0U, &Hw->BattmgrStopEvent)) > 0) {
                 bm_reactor_on_packet(&cli, tmp, (uint32_t)rxLen, nowMs);
                 rxCount++;
+            }
+
+            if (cli.ucsi_ind_count != prevUcsiIndCount || cli.attach_gen != prevAttachGen) {
+                prevUcsiIndCount = cli.ucsi_ind_count;
+                prevAttachGen    = cli.attach_gen;
+                if (Hw->UsbEventPubCb) {
+                    ExNotifyCallback(Hw->UsbEventPubCb, (PVOID)(ULONG_PTR)1U, NULL);
+                }
             }
 
             int dispOff = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0) ? 1 : 0;
@@ -5635,16 +5667,14 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
 
         if (InterlockedCompareExchange(&Hw->BattmgrTerminate, 0, 0)) break;
 
-        /* 6. Cap SMEM GLink poll sleep so in-flight responses and async [UCSI-IND]
-         *    are serviced promptly even when audio playback is idle (no GLink IRQ). */
-        uint32_t maxPollMs;
-        if (cli.bm_inflight || cli.ucsi_inflight_op || cli.pan_inflight) {
-            maxPollMs = 5U;
-        } else if (cli.ucsi_step != UCSI_STEP_READY || cli.auth_state != AUTH_ST_IDLE) {
-            maxPollMs = 20U;
-        } else {
-            maxPollMs = InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) ? 250U : 100U;
-        }
+        /* 6. Cap SMEM GLink poll sleep using verified IPCC hardware IRQ if active,
+         *    else adaptive fallback (500ms screen-on / 2000ms screen-off). */
+        int hasInflight = (cli.bm_inflight || cli.ucsi_inflight_op || cli.pan_inflight) ? 1 : 0;
+        int smBusy      = (cli.ucsi_step != UCSI_STEP_READY || cli.auth_state != AUTH_ST_IDLE) ? 1 : 0;
+        int dispOffNow  = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0) ? 1 : 0;
+        int ipccActive  = (Hw->IpccIrqObj != NULL &&
+                           InterlockedCompareExchange(&Hw->IpccIrqCount, 0, 0) > 0) ? 1 : 0;
+        uint32_t maxPollMs = bm_compute_idle_poll_cap_ms(hasInflight, smBusy, dispOffNow, ipccActive);
         if (waitMs > maxPollMs) waitMs = maxPollMs;
         if (waitMs < 1U) waitMs = 1U;
 
@@ -5764,12 +5794,103 @@ static VOID QcomAudCapPumpThreadProc(PVOID Context);
 /* ============================================================================
  * Public Hardware Engine API
  * ========================================================================== */
+static KDEFERRED_ROUTINE QcomAudIpccDpc;
+static VOID QcomAudIpccDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgument1, PVOID SystemArgument2) {
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)DeferredContext;
+    if (!Hw) return;
+    KeSetEvent(&Hw->PmicRxEvent, IO_NO_INCREMENT, FALSE);
+    if (InterlockedCompareExchange(&Hw->StreamActive, 0, 0) != 0) {
+        KeSetEvent(&Hw->PumpTickEvent, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+static KSERVICE_ROUTINE QcomAudIpccIsr;
+static BOOLEAN QcomAudIpccIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
+    UNREFERENCED_PARAMETER(Interrupt);
+    QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)ServiceContext;
+    if (!Hw || !Hw->IpccIrqVa) return FALSE;
+
+    BOOLEAN claimed = FALSE;
+    BOOLEAN lpassHit = FALSE;
+    for (ULONG n = 0U; n < 32U; n++) {
+        uint32_t id = Rd32(Hw->IpccIrqVa, IPCC_RECV_ID_OFF);
+        if (id == IPCC_RECV_NONE) break;
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_CLEAR_OFF, id);
+        claimed = TRUE;
+        if (id == IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK) ||
+            id == IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P)) {
+            lpassHit = TRUE;
+        }
+    }
+    if (lpassHit) {
+        InterlockedIncrement(&Hw->IpccIrqCount);
+        KeInsertQueueDpc(&Hw->IpccDpc, NULL, NULL);
+    }
+    return claimed;
+}
+
+NTSTATUS QcomAudHwAttachIpccIrq(QCOM_AUD_HW *Hw, PCM_PARTIAL_RESOURCE_DESCRIPTOR IrqDesc) {
+    if (!Hw) return STATUS_INVALID_PARAMETER;
+    if (Hw->IpccIrqObj) return STATUS_SUCCESS;
+    if (!IrqDesc || IrqDesc->Type != CmResourceTypeInterrupt) {
+        QcomAudLogFmt("[IPCC] no ACPI interrupt resource on AUD0 -> adaptive poll fallback\r\n");
+        QcomAudLogFlush();
+        return STATUS_SUCCESS;
+    }
+
+    Hw->IpccIrqVa = MapIo(PA_IPCC_BASE, SZ_IPCC);
+    if (!Hw->IpccIrqVa) {
+        QcomAudLogFmt("[IPCC] MapIo(0x%llx) failed -> adaptive poll fallback\r\n", PA_IPCC_BASE);
+        QcomAudLogFlush();
+        return STATUS_SUCCESS;
+    }
+
+    /* Drain any stale latched IPCC RX IDs before connecting & enabling LPASS GLink+SMP2P */
+    for (ULONG n = 0U; n < 32U; n++) {
+        uint32_t id = Rd32(Hw->IpccIrqVa, IPCC_RECV_ID_OFF);
+        if (id == IPCC_RECV_NONE) break;
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_CLEAR_OFF, id);
+    }
+
+    KeInitializeDpc(&Hw->IpccDpc, QcomAudIpccDpc, Hw);
+    KINTERRUPT_MODE mode = (IrqDesc->Flags & CM_RESOURCE_INTERRUPT_LATCHED) ? Latched : LevelSensitive;
+    BOOLEAN share = (IrqDesc->ShareDisposition == CmResourceShareShared) ? TRUE : FALSE;
+    NTSTATUS st = IoConnectInterrupt(
+        &Hw->IpccIrqObj,
+        QcomAudIpccIsr,
+        Hw,
+        NULL,
+        IrqDesc->u.Interrupt.Vector,
+        (KIRQL)IrqDesc->u.Interrupt.Level,
+        (KIRQL)IrqDesc->u.Interrupt.Level,
+        mode,
+        share,
+        IrqDesc->u.Interrupt.Affinity,
+        FALSE);
+    if (NT_SUCCESS(st) && Hw->IpccIrqObj) {
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_ENABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK));
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_ENABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P));
+        QcomAudLogFmt("[IPCC] LPASS GLink+SMP2P IRQ connected vec=0x%x lvl=%u mode=%u share=%u\r\n",
+                      IrqDesc->u.Interrupt.Vector, (ULONG)IrqDesc->u.Interrupt.Level,
+                      (ULONG)mode, (ULONG)share);
+    } else {
+        Hw->IpccIrqObj = NULL;
+        UnmapIo(&Hw->IpccIrqVa, SZ_IPCC);
+        QcomAudLogFmt("[IPCC] IoConnectInterrupt failed st=0x%08x -> adaptive poll fallback\r\n", st);
+    }
+    QcomAudLogFlush();
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     if (!g_logLockInit) {
         KeInitializeSpinLock(&g_logLock);
         g_logLockInit = TRUE;
     }
-    QcomAudLogFmt("=== QcomAudio.sys v2.3.5.0 starting (Linux-1:1 CS35L43 Stereo -102..0dB Volume + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC sensorspd + QSH ALS+Accel IPC + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
+    QcomAudLogFmt("=== QcomAudio.sys v2.3.6.0 starting (Power-Opt IPCC LPASS IRQ + Adaptive Pump + WinShengUsbEvent + PenTelemetry + Linux-1:1 CS35L43 + Full-Duplex Refcounted SMMU/LPASS_CORE + DP Alt-Mode PAN IPC + WCD9380 Mic + SMMU FastRPC + QSH ALS+Accel + SC8581 KBD 0xe4 + AudioReach + UCSI 6.5.4 + Battmgr v2 + MiPPS 120W) ===\r\n");
     QcomAudLogFlush();
 
     QCOM_AUD_HW *hw = (QCOM_AUD_HW *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(QCOM_AUD_HW), QCOM_AUDIO_TAG);
@@ -5966,6 +6087,13 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
             hw->DpAltReqReg = ExRegisterCallback(hw->DpAltReqCb, QcomAudDpAltReqCb, hw);
         }
 
+        /* Shared USB Type-C event wakeup publisher -> QcomUsb (\\Callback\\WinShengUsbEvent) */
+        UNICODE_STRING uUsbEv;
+        OBJECT_ATTRIBUTES oaUsbEv;
+        RtlInitUnicodeString(&uUsbEv, L"\\Callback\\WinShengUsbEvent");
+        InitializeObjectAttributes(&oaUsbEv, &uUsbEv, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        (void)ExCreateCallback(&hw->UsbEventPubCb, &oaUsbEv, TRUE, TRUE);
+
         (void)PoRegisterPowerSettingCallback(NULL, &kQcomAudGuidConsoleDisplayState,
                                              QcomAudDispPowerCb, hw, &hw->DispPowerReg);
     }
@@ -6013,6 +6141,17 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     QcomAudHwStopStream(Hw, TRUE);
     QcomAudHwCapStopStream(Hw, TRUE);
 
+    if (Hw->IpccIrqVa) {
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_DISABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK));
+        Wr32(Hw->IpccIrqVa, IPCC_RECV_DISABLE_OFF, IPCC_MAKE_ID(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P));
+    }
+    if (Hw->IpccIrqObj) {
+        IoDisconnectInterrupt(Hw->IpccIrqObj);
+        Hw->IpccIrqObj = NULL;
+        KeFlushQueuedDpcs();
+    }
+    UnmapIo(&Hw->IpccIrqVa, SZ_IPCC);
+
     if (Hw->DispPowerReg) {
         (void)PoUnregisterPowerSettingCallback(Hw->DispPowerReg);
         Hw->DispPowerReg = NULL;
@@ -6055,6 +6194,10 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     if (Hw->DpAltPubCb) {
         ObDereferenceObject(Hw->DpAltPubCb);
         Hw->DpAltPubCb = NULL;
+    }
+    if (Hw->UsbEventPubCb) {
+        ObDereferenceObject(Hw->UsbEventPubCb);
+        Hw->UsbEventPubCb = NULL;
     }
     if (Hw->AlsReqCb) {
         ObDereferenceObject(Hw->AlsReqCb);

@@ -1238,6 +1238,64 @@ static void test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch(void) {
     assert(snap.SlaveAuthentic == 1U);
 }
 
+static void test_power_poll_caps_and_adaptive_pump_timer(void) {
+    /* 1. Idle GLink poll cap: in-flight RPCs always stay fast (5ms); busy state machines stay 20ms */
+    assert(bm_compute_idle_poll_cap_ms(1, 0, 0, 0) == 5U);
+    assert(bm_compute_idle_poll_cap_ms(1, 0, 1, 1) == 5U);
+    assert(bm_compute_idle_poll_cap_ms(0, 1, 0, 0) == 20U);
+    assert(bm_compute_idle_poll_cap_ms(0, 1, 1, 1) == 20U);
+
+    /* 2. With verified hardware IPCC LPASS IRQ: 5s screen-on, 30s screen-off */
+    assert(bm_compute_idle_poll_cap_ms(0, 0, 0, 1) == 5000U);
+    assert(bm_compute_idle_poll_cap_ms(0, 0, 1, 1) == 30000U);
+
+    /* 3. Without ACPI IPCC IRQ (older UEFI fallback): 500ms screen-on, 2000ms screen-off */
+    assert(bm_compute_idle_poll_cap_ms(0, 0, 0, 0) == 500U);
+    assert(bm_compute_idle_poll_cap_ms(0, 0, 1, 0) == 2000U);
+
+    /* 4. Audio DMA pump timer (no IPCC IRQ):
+     *    2ms chunks (384B @ 192B/ms) x 4 in-flight -> 3ms full, 2ms @ 3, 1.5ms @ 2, 1ms underrun shield */
+    assert(bm_compute_pump_wait_100ns(384U, 192U, 4U, 4U, 0) == 30000LL);
+    assert(bm_compute_pump_wait_100ns(384U, 192U, 3U, 4U, 0) == 20000LL);
+    assert(bm_compute_pump_wait_100ns(384U, 192U, 2U, 4U, 0) == 15000LL);
+    assert(bm_compute_pump_wait_100ns(384U, 192U, 1U, 4U, 0) == 10000LL);
+    assert(bm_compute_pump_wait_100ns(384U, 192U, 0U, 4U, 0) == 10000LL);
+
+    /*    5ms chunks (960B) x 2 in-flight -> 3.5ms full, 1ms shield */
+    assert(bm_compute_pump_wait_100ns(960U, 192U, 2U, 2U, 0) == 35000LL);
+    assert(bm_compute_pump_wait_100ns(960U, 192U, 1U, 2U, 0) == 10000LL);
+
+    /*    10ms chunks (1920B) x 2 in-flight -> 5.0ms full (clamped), 1ms shield */
+    assert(bm_compute_pump_wait_100ns(1920U, 192U, 2U, 2U, 0) == 50000LL);
+    assert(bm_compute_pump_wait_100ns(1920U, 192U, 1U, 2U, 0) == 10000LL);
+
+    /* 5. Audio DMA pump timer WITH verified IPCC IRQ: 4..10ms safety watchdog (event-driven wake) */
+    assert(bm_compute_pump_wait_100ns(384U, 192U, 4U, 4U, 1) == 40000LL);
+    assert(bm_compute_pump_wait_100ns(960U, 192U, 2U, 2U, 1) == 50000LL);
+    assert(bm_compute_pump_wait_100ns(1920U, 192U, 2U, 2U, 1) == 100000LL);
+    assert(bm_compute_pump_wait_100ns(384U, 192U, 1U, 4U, 1) == 10000LL);
+
+    /* 6. Zero-division safety */
+    assert(bm_compute_pump_wait_100ns(0U, 0U, 4U, 4U, 0) == 30000LL);
+
+    /* 7. UCSI notify counter increments on UC_UCSI_USBC_NOTIFY_IND */
+    MockEnv m;
+    memset(&m, 0, sizeof(m));
+    BM_IO_OPS ops;
+    init_ops(&ops, &m);
+    BM_CLIENT cli;
+    bm_client_init(&cli, &ops);
+    assert(cli.ucsi_ind_count == 0U);
+    uint8_t ind[20];
+    memset(ind, 0, sizeof(ind));
+    wr_le32(ind + 0, PMIC_GLINK_OWNER_USBC);
+    wr_le32(ind + 4, PMIC_GLINK_NOTIFY);
+    wr_le32(ind + 8, UC_UCSI_USBC_NOTIFY_IND);
+    bm_reactor_on_packet(&cli, ind, sizeof(ind), 1000ULL);
+    assert(cli.ucsi_ind_count == 1U);
+    assert(cli.ucsi_ind_pending == 1);
+}
+
 int main(void) {
     test_ucsi_strict_654_and_no_pan_en();
     test_mipps_120w_full_ordering_and_concurrent_ucsi();
@@ -1248,6 +1306,7 @@ int main(void) {
     test_pr174_ac_debounce_nonpd_watts_health_soh();
     test_pr174_smart_chg_bypass_state_machine();
     test_fg1_delay_no_zero_write_late_retry_and_ucsi_delay_latch();
-    printf("PASS: test_battmgr_ucsi_host (All 9 suites: UCSI 6.5.4 + SET_UOR + MiPPS 120W + PR#174 AC Debounce/Non-PD/Health/SmartChg + FG1 Delay/LateRetry + UCSI Delay/Latch)\n");
+    test_power_poll_caps_and_adaptive_pump_timer();
+    printf("PASS: test_battmgr_ucsi_host (All 10 suites: UCSI 6.5.4 + SET_UOR + MiPPS 120W + PR#174 + FG1/UCSI Delay + Power Poll/Pump Policy)\n");
     return 0;
 }
