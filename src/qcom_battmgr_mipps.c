@@ -1357,6 +1357,14 @@ static const BM_REFRESH_ITEM kRefreshItems[] = {
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_PD_VERIFED,             BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_FASTCHGMODE,            BM_TIER_FAST },
     { BATTMGR_XM_PROPERTY_GET,  XM_PROP_SMART_CHG,              BM_TIER_FAST },
+    /* sheng battmgr: raw transmitter output, SOC, Hall, SS and placement. */
+    { BATTMGR_XM_PROPERTY_GET, 0x55U, BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET, 0x56U, BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET, 0x57U, BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET, 0x58U, BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET, 0x59U, BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET, 0x5aU, BM_TIER_FAST },
+    { BATTMGR_XM_PROPERTY_GET, 0x5bU, BM_TIER_FAST },
     /* Heavy diagnostics (throttled to 30s once authenticated) */
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_ADAPTER_ID,             BM_TIER_DIAG },
     { BATTMGR_XM_PROPERTY_GET,  XM_BATT_ADAPTER_SVID,           BM_TIER_DIAG },
@@ -1372,6 +1380,11 @@ static const BM_REFRESH_ITEM kRefreshItems[] = {
 
 static void bm_refresh_apply_prop(BM_CLIENT *cli, uint32_t opcode, uint32_t prop, uint32_t v) {
     WINSHENG_BATTMGR_SNAPSHOT *cur = &cli->work_snap;
+    if (opcode == BATTMGR_XM_PROPERTY_GET && prop >= 0x55U && prop <= 0x5bU) {
+        cli->pen_raw[prop - 0x55U] = v;
+        cli->pen_valid |= 1U << (prop - 0x55U);
+        return;
+    }
     if (opcode == BATTMGR_BAT_PROPERTY_GET) {
         switch (prop) {
         case XM_WIRE_BATT_STATUS:
@@ -1692,6 +1705,8 @@ static void bm_refresh_finish(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *out_sna
                               uint64_t now_ms, int display_off, int *out_snap_updated) {
     WINSHENG_BATTMGR_SNAPSHOT *cur = &cli->work_snap;
     cli->refresh_active = 0;
+
+    if (cli->ops.pen_sample) cli->ops.pen_sample(cli->pen_valid, cli->pen_raw);
 
     if (cli->refresh_got_any) {
         if ((cli->refresh_fg_mask == 0x0FU) &&
@@ -2886,6 +2901,8 @@ uint32_t bm_reactor_tick(BM_CLIENT *cli, WINSHENG_BATTMGR_SNAPSHOT *snap,
             cli->refresh_requested = 0;
             cli->refresh_active    = 1;
             cli->refresh_idx       = 0U;
+            cli->pen_valid = 0;
+            memset(cli->pen_raw, 0, sizeof(cli->pen_raw));
             cli->refresh_got_any   = 0;
             cli->refresh_fg_mask   = 0U;
             cli->refresh_cap_ok    = 0;
