@@ -167,6 +167,31 @@ VOID     QcomAudHwCapSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb)
 BOOLEAN  QcomAudHwCapGetMute(QCOM_AUD_HW *Hw, LONG Channel);
 VOID     QcomAudHwCapSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted);
 
+/* DisplayPort Audio Playback Stream Management (SM8550 DP0 -> AudioReach MODULE_ID_DISPLAY_PORT_SINK) */
+typedef VOID (*QCOMAUD_DP_JACK_CB)(PVOID Context, BOOLEAN Connected);
+VOID     QcomAudHwSetDpJackCallback(QCOM_AUD_HW *Hw, QCOMAUD_DP_JACK_CB Cb, PVOID Context);
+BOOLEAN  QcomAudHwDpIsConnected(QCOM_AUD_HW *Hw);
+
+NTSTATUS QcomAudHwDpAttachRing(
+    QCOM_AUD_HW *Hw,
+    PVOID        RingVa,
+    ULONGLONG    RingPa,
+    ULONG        RingSize,
+    ULONG        AllocSize,
+    ULONG        NotificationCount,
+    ULONG       *OutFifoBytes
+);
+VOID     QcomAudHwDpDetachRing(QCOM_AUD_HW *Hw);
+NTSTATUS QcomAudHwDpStartStream(QCOM_AUD_HW *Hw);
+VOID     QcomAudHwDpStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition);
+VOID     QcomAudHwDpGetPosition(QCOM_AUD_HW *Hw, ULONGLONG *OutPlayOffset, ULONGLONG *OutWriteOffset);
+NTSTATUS QcomAudHwDpRegisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event);
+NTSTATUS QcomAudHwDpUnregisterEvent(QCOM_AUD_HW *Hw, PKEVENT Event);
+LONG     QcomAudHwDpGetVolume(QCOM_AUD_HW *Hw, LONG Channel);
+VOID     QcomAudHwDpSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb);
+BOOLEAN  QcomAudHwDpGetMute(QCOM_AUD_HW *Hw, LONG Channel);
+VOID     QcomAudHwDpSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted);
+
 #ifdef __cplusplus
 }
 #endif

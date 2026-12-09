@@ -213,9 +213,57 @@ static void test_altmode_pan_ipc(void) {
     printf("PASS: test_altmode_pan_ipc (delayed PAN_EN + USBC_NOTIFY_IND/SC8180X decode + IPC pack + PAN_ACK)\n");
 }
 
+static void test_dp_audio_helpers(void) {
+    /* 1. AudioReach DP0 protocol IDs */
+    assert(QCOMAUD_AR_MODULE_ID_DISPLAY_PORT_SINK == 0x07001069u);
+    assert(QCOMAUD_AR_PARAM_ID_DISPLAY_PORT_INTF_CFG == 0x08001154u);
+
+    /* 2. Alt-Mode HPD jack connected predicate */
+    assert(qcomaud_dp_altmode_is_connected(0U) == 0);
+    assert(qcomaud_dp_altmode_is_connected(WINSHENG_DP_ALTMODE_PACK(0, 0, 0, 0, 0, 0)) == 0);
+    assert(qcomaud_dp_altmode_is_connected(WINSHENG_DP_ALTMODE_PACK(0, 1, 1, 0, 1, 0)) == 0); /* USB-only mux=1 */
+    assert(qcomaud_dp_altmode_is_connected(WINSHENG_DP_ALTMODE_PACK(0, 1, 2, 3, 0, 0)) == 0); /* DP4LN but HPD=0 */
+    assert(qcomaud_dp_altmode_is_connected(WINSHENG_DP_ALTMODE_PACK(0, 1, 2, 3, 1, 0)) == 1); /* DP4LN + HPD=1 */
+    assert(qcomaud_dp_altmode_is_connected(WINSHENG_DP_ALTMODE_PACK(0, 2, 3, 4, 1, 1)) == 1); /* USB3+DP + HPD=1 */
+
+    /* 3. Q16 dB -> Q15 gain conversion (unity, -6dB, -20dB, monotonic, mute) */
+    assert(qcomaud_dp_vol_q16_to_q15(0, 0) == 32768u);
+    assert(qcomaud_dp_vol_q16_to_q15(65536, 0) == 32768u);
+    assert(qcomaud_dp_vol_q16_to_q15(0, 1) == 0u);
+    assert(qcomaud_dp_vol_q16_to_q15(-102 * 65536, 0) == 0u);
+    assert(qcomaud_dp_vol_q16_to_q15(-6 * 65536, 0) == 16423u);
+    assert(qcomaud_dp_vol_q16_to_q15(-20 * 65536, 0) == 3277u);
+    uint16_t prev = 0u;
+    for (int db = -102; db <= 0; db++) {
+        uint16_t g = qcomaud_dp_vol_q16_to_q15(db * 65536, 0);
+        assert(g >= prev);
+        prev = g;
+    }
+
+    /* 4. Stereo PCM16 scaling (unity bit-perfect, mute zero, half-scale) */
+    uint8_t src[8] = { 0x00, 0x40, 0x00, 0xC0, 0xFF, 0x7F, 0x00, 0x80 }; /* +16384, -16384, +32767, -32768 */
+    uint8_t dst[8];
+    memset(dst, 0xAA, sizeof(dst));
+    qcomaud_dp_scale_stereo_pcm16(dst, src, sizeof(src), 32768u, 32768u);
+    assert(memcmp(dst, src, sizeof(src)) == 0);
+
+    qcomaud_dp_scale_stereo_pcm16(dst, src, sizeof(src), 0u, 0u);
+    for (size_t i = 0; i < sizeof(dst); i++) assert(dst[i] == 0u);
+
+    qcomaud_dp_scale_stereo_pcm16(dst, src, sizeof(src), 16384u, 16384u);
+    int16_t l0 = (int16_t)((uint16_t)dst[0] | ((uint16_t)dst[1] << 8));
+    int16_t r0 = (int16_t)((uint16_t)dst[2] | ((uint16_t)dst[3] << 8));
+    int16_t l1 = (int16_t)((uint16_t)dst[4] | ((uint16_t)dst[5] << 8));
+    int16_t r1 = (int16_t)((uint16_t)dst[6] | ((uint16_t)dst[7] << 8));
+    assert(l0 == 8192 && r0 == -8192 && l1 == 16383 && r1 == -16384);
+
+    printf("PASS: test_dp_audio_helpers (DP0 IDs + HPD predicate + Q15 volume + stereo PCM16 scaling)\n");
+}
+
 int main(void) {
     test_cs35l43_volume_mapping();
     test_altmode_pan_ipc();
-    printf("ALL QCOMAUDIO VOL + ALTMODE HOST TESTS PASSED!\n");
+    test_dp_audio_helpers();
+    printf("ALL QCOMAUDIO VOL + ALTMODE + DP AUDIO HOST TESTS PASSED!\n");
     return 0;
 }

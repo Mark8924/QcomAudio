@@ -73,6 +73,7 @@ static const GUID g_GuidNodeMicrophone  = { STATIC_KSNODETYPE_MICROPHONE };
 static const GUID g_GuidNodeDisplayPort = { STATIC_KSNODETYPE_DISPLAYPORT_INTERFACE };
 static const GUID g_GuidPropAudio    = { STATIC_KSPROPSETID_Audio };
 static const GUID g_GuidPropJack     = { STATIC_KSPROPSETID_Jack };
+static const GUID g_GuidEventPinCaps = { STATIC_KSEVENTSETID_PinCapsChange };
 static const GUID g_GuidPropTypeGen  = { STATIC_KSPROPTYPESETID_General };
 static const GUID g_GuidSubPcm       = { STATIC_KSDATAFORMAT_SUBTYPE_PCM };
 static const GUID g_GuidFmtAudio     = { STATIC_KSDATAFORMAT_TYPE_AUDIO };
@@ -975,107 +976,31 @@ STDMETHODIMP_(NTSTATUS) CSHENGTopologyMiniport::DataRangeIntersection(
 
 /* ============================================================================
  * DisplayPort Audio (SM8550 DP0) WaveRT + Topology Subdevices ("WaveDP"/"TopoDP")
- * Independent from built-in 6-speaker AudioReach engine so both endpoints
- * enumerate and operate cleanly side-by-side in Windows Sound Settings.
+ * Backed by dedicated AudioReach DP0 graph (MODULE_ID_DISPLAY_PORT_SINK 0x07001069)
+ * and live ADSP PMIC GLink Alt-Mode HPD jack detection, fully independent from
+ * built-in 6-speaker playback & microphone capture.
  * ========================================================================== */
-static LONG    g_DpVolFixedDb[2] = { 0, 0 };
-static BOOLEAN g_DpMuted[2]      = { FALSE, FALSE };
-
-static BOOLEAN DpIsSupportedSampleRate(ULONG Hz) {
-    switch (Hz) {
-    case  32000U:
-    case  44100U:
-    case  48000U:
-    case  88200U:
-    case  96000U:
-    case 176400U:
-    case 192000U:
-        return TRUE;
-    default:
-        return FALSE;
-    }
-}
-
 class CDpWaveRTStream : public CUnknownBase<CDpWaveRTStream, IMiniportWaveRTStreamNotification> {
 private:
+    QCOM_AUD_HW        *m_Hw;
     PPORTWAVERTSTREAM  m_PortStream;
-    KSPIN_LOCK         m_Lock;
-    KTIMER             m_Timer;
-    KDPC               m_Dpc;
-    PKEVENT            m_NotifyEvents[QCOMAUD_MAX_NOTIFY_EVENTS];
     PMDL               m_BufferMdl;
     PVOID              m_BufferVa;
     ULONGLONG          m_BufferPa;
     ULONG              m_BufferSize;
     ULONG              m_AllocSize;
-    ULONG              m_NotifyPeriodMs;
-    ULONG              m_SampleRate;
-    ULONG              m_Channels;
-    ULONG              m_BitsPerSample;
-    ULONG              m_BlockAlign;
-    ULONG              m_AvgBytesPerSec;
-    LARGE_INTEGER      m_StartQpc;
-    LARGE_INTEGER      m_QpcFreq;
-    ULONGLONG          m_AccumBytes;
+    ULONG              m_FifoBytes;
     KSSTATE            m_State;
 
-    static VOID DpTimerDpc(
-        _In_     PKDPC Dpc,
-        _In_opt_ PVOID DeferredContext,
-        _In_opt_ PVOID SystemArgument1,
-        _In_opt_ PVOID SystemArgument2
-    ) {
-        UNREFERENCED_PARAMETER(Dpc);
-        UNREFERENCED_PARAMETER(SystemArgument1);
-        UNREFERENCED_PARAMETER(SystemArgument2);
-        CDpWaveRTStream *self = static_cast<CDpWaveRTStream *>(DeferredContext);
-        if (!self) return;
-        KeAcquireSpinLockAtDpcLevel(&self->m_Lock);
-        for (ULONG i = 0U; i < QCOMAUD_MAX_NOTIFY_EVENTS; i++) {
-            PKEVENT ev = self->m_NotifyEvents[i];
-            if (ev) {
-                KeSetEvent(ev, 0, FALSE);
-            }
-        }
-        KeReleaseSpinLockFromDpcLevel(&self->m_Lock);
-    }
-
-    ULONGLONG ElapsedBytesLocked() const {
-        if (m_State != KSSTATE_RUN || m_QpcFreq.QuadPart <= 0 || m_AvgBytesPerSec == 0U) {
-            return 0ULL;
-        }
-        LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
-        LONGLONG delta = now.QuadPart - m_StartQpc.QuadPart;
-        if (delta <= 0) return 0ULL;
-        ULONGLONG secs = (ULONGLONG)delta / (ULONGLONG)m_QpcFreq.QuadPart;
-        ULONGLONG rem  = (ULONGLONG)delta % (ULONGLONG)m_QpcFreq.QuadPart;
-        return secs * (ULONGLONG)m_AvgBytesPerSec +
-               (rem * (ULONGLONG)m_AvgBytesPerSec) / (ULONGLONG)m_QpcFreq.QuadPart;
-    }
-
-    VOID StopTimer() {
-        KeCancelTimer(&m_Timer);
-        KeFlushQueuedDpcs();
-    }
-
 public:
-    explicit CDpWaveRTStream(PPORTWAVERTSTREAM portStream)
-        : m_PortStream(portStream), m_BufferMdl(NULL), m_BufferVa(NULL), m_BufferPa(0),
-          m_BufferSize(0), m_AllocSize(0), m_NotifyPeriodMs(10U),
-          m_SampleRate(QCOMAUD_SAMPLE_RATE), m_Channels(QCOMAUD_CHANNELS),
-          m_BitsPerSample(QCOMAUD_BITS_PER_SAMPLE), m_BlockAlign(QCOMAUD_BLOCK_ALIGN),
-          m_AvgBytesPerSec(QCOMAUD_AVG_BYTES_PER_SEC), m_AccumBytes(0), m_State(KSSTATE_STOP) {
-        KeInitializeSpinLock(&m_Lock);
-        KeInitializeTimer(&m_Timer);
-        KeInitializeDpc(&m_Dpc, DpTimerDpc, this);
-        RtlZeroMemory(m_NotifyEvents, sizeof(m_NotifyEvents));
-        m_StartQpc.QuadPart = 0;
-        m_QpcFreq.QuadPart  = 0;
+    CDpWaveRTStream(QCOM_AUD_HW *hw, PPORTWAVERTSTREAM portStream)
+        : m_Hw(hw), m_PortStream(portStream), m_BufferMdl(NULL), m_BufferVa(NULL), m_BufferPa(0),
+          m_BufferSize(0), m_AllocSize(0), m_FifoBytes(QCOMAUD_HW_FIFO_BYTES),
+          m_State(KSSTATE_STOP) {
         if (m_PortStream) m_PortStream->AddRef();
     }
 
     ~CDpWaveRTStream() {
-        StopTimer();
         CleanupBuffer();
         if (m_PortStream) {
             m_PortStream->Release();
@@ -1089,16 +1014,9 @@ public:
     }
 
     VOID CleanupBuffer() {
-        StopTimer();
-        KIRQL irql;
-        KeAcquireSpinLock(&m_Lock, &irql);
-        m_State      = KSSTATE_STOP;
-        m_AccumBytes = 0ULL;
-        m_BufferSize = 0U;
-        m_AllocSize  = 0U;
-        m_BufferPa   = 0ULL;
-        KeReleaseSpinLock(&m_Lock, irql);
-
+        if (m_Hw) {
+            QcomAudHwDpDetachRing(m_Hw);
+        }
         if (m_BufferVa && m_BufferMdl && m_PortStream) {
             m_PortStream->UnmapAllocatedPages(m_BufferVa, m_BufferMdl);
             m_BufferVa = NULL;
@@ -1107,6 +1025,10 @@ public:
             m_PortStream->FreePagesFromMdl(m_BufferMdl);
             m_BufferMdl = NULL;
         }
+        m_BufferPa   = 0ULL;
+        m_BufferSize = 0U;
+        m_AllocSize  = 0U;
+        m_State      = KSSTATE_STOP;
     }
 
     NTSTATUS AllocateRingCommon(
@@ -1117,7 +1039,7 @@ public:
         ULONG               *OffsetFromFirstPage,
         MEMORY_CACHING_TYPE *CacheType
     ) {
-        if (!AudioBufferMdl || !ActualSize || !OffsetFromFirstPage || !CacheType || !m_PortStream) {
+        if (!AudioBufferMdl || !ActualSize || !OffsetFromFirstPage || !CacheType || !m_PortStream || !m_Hw) {
             return STATUS_INVALID_PARAMETER;
         }
         *AudioBufferMdl      = NULL;
@@ -1130,16 +1052,11 @@ public:
         ULONG nCount = (NotificationCount >= 1U) ? NotificationCount : 2U;
         if (nCount > 8U) nCount = 8U;
 
-        ULONG bytes5ms = (m_AvgBytesPerSec / 200U);
-        if (bytes5ms < m_BlockAlign) bytes5ms = m_BlockAlign;
-        bytes5ms = ((bytes5ms + m_BlockAlign - 1U) / m_BlockAlign) * m_BlockAlign;
-
-        ULONG gran = nCount * bytes5ms;
+        ULONG gran = nCount * QCOMAUD_5MS_BYTES;
         ULONG sz   = RequestedSize;
-        if (sz < 2U * bytes5ms) sz = 2U * bytes5ms;
+        if (sz < 2U * QCOMAUD_5MS_BYTES) sz = 2U * QCOMAUD_5MS_BYTES;
         sz = ((sz + gran - 1U) / gran) * gran;
-        ULONG maxSz = 65536U;
-        if (sz > maxSz) sz = (maxSz / gran) * gran;
+        if (sz > 32U * QCOMAUD_10MS_BYTES) sz = (32U * QCOMAUD_10MS_BYTES / gran) * gran;
         if (sz < gran) sz = gran;
 
         ULONG allocSz = (sz + 0xFFFU) & ~0xFFFU;
@@ -1158,34 +1075,25 @@ public:
         RtlZeroMemory(va, allocSz);
         ULONGLONG basePa = (ULONGLONG)m_PortStream->GetPhysicalPageAddress(mdl, 0).QuadPart;
 
-        ULONG periodMs = 10U;
-        if (m_AvgBytesPerSec > 0U) {
-            ULONGLONG ms = ((ULONGLONG)sz * 1000ULL) / ((ULONGLONG)m_AvgBytesPerSec * (ULONGLONG)nCount);
-            if (ms < 5ULL) ms = 5ULL;
-            if (ms > 100ULL) ms = 100ULL;
-            periodMs = (ULONG)ms;
+        ULONG fifoBytes = QCOMAUD_HW_FIFO_BYTES;
+        NTSTATUS st = QcomAudHwDpAttachRing(m_Hw, va, basePa, sz, allocSz, nCount, &fifoBytes);
+        if (!NT_SUCCESS(st)) {
+            m_PortStream->UnmapAllocatedPages(va, mdl);
+            m_PortStream->FreePagesFromMdl(mdl);
+            return st;
         }
 
-        KIRQL irql;
-        KeAcquireSpinLock(&m_Lock, &irql);
-        m_BufferMdl      = mdl;
-        m_BufferVa       = va;
-        m_BufferPa       = basePa;
-        m_BufferSize     = sz;
-        m_AllocSize      = allocSz;
-        m_NotifyPeriodMs = periodMs;
-        m_AccumBytes     = 0ULL;
-        KeReleaseSpinLock(&m_Lock, irql);
+        m_BufferMdl  = mdl;
+        m_BufferVa   = va;
+        m_BufferPa   = basePa;
+        m_BufferSize = sz;
+        m_AllocSize  = allocSz;
+        m_FifoBytes  = fifoBytes;
 
         *AudioBufferMdl      = mdl;
         *ActualSize          = sz;
         *OffsetFromFirstPage = 0U;
         *CacheType           = MmNonCached;
-#if QCOMAUD_VERBOSE_LOG
-        QcomAudLogFmt("[DP-RT] AllocRing ok n=%u sz=%u period=%ums rate=%u bits=%u\r\n",
-                      nCount, sz, periodMs, m_SampleRate, m_BitsPerSample);
-        QcomAudLogFlush();
-#endif
         return STATUS_SUCCESS;
     }
 
@@ -1198,79 +1106,34 @@ STDMETHODIMP_(NTSTATUS) CDpWaveRTStream::SetFormat(_In_ PKSDATAFORMAT DataFormat
         return STATUS_INVALID_PARAMETER;
     }
     const WAVEFORMATEX *wfx = &((const KSDATAFORMAT_WAVEFORMATEX *)DataFormat)->WaveFormatEx;
-    if (wfx->nChannels != 2U ||
-        !DpIsSupportedSampleRate(wfx->nSamplesPerSec) ||
-        (wfx->wBitsPerSample != 16U && wfx->wBitsPerSample != 24U)) {
+    if (wfx->nChannels != QCOMAUD_CHANNELS ||
+        wfx->nSamplesPerSec != QCOMAUD_SAMPLE_RATE ||
+        wfx->wBitsPerSample != QCOMAUD_BITS_PER_SAMPLE) {
         return STATUS_NO_MATCH;
     }
-    m_Channels       = wfx->nChannels;
-    m_SampleRate     = wfx->nSamplesPerSec;
-    m_BitsPerSample  = wfx->wBitsPerSample;
-    m_BlockAlign     = (m_Channels * m_BitsPerSample) / 8U;
-    m_AvgBytesPerSec = m_SampleRate * m_BlockAlign;
     return STATUS_SUCCESS;
 }
 
 STDMETHODIMP_(NTSTATUS) CDpWaveRTStream::SetState(_In_ KSSTATE State) {
-    KIRQL irql;
+    if (!m_Hw) return STATUS_DEVICE_NOT_READY;
     if (State == KSSTATE_RUN) {
-        KeAcquireSpinLock(&m_Lock, &irql);
-        BOOLEAN startTimer = (m_State != KSSTATE_RUN);
-        if (startTimer) {
-            m_StartQpc = KeQueryPerformanceCounter(&m_QpcFreq);
-            m_State = KSSTATE_RUN;
-        }
-        ULONG periodMs = m_NotifyPeriodMs ? m_NotifyPeriodMs : 10U;
-        KeReleaseSpinLock(&m_Lock, irql);
-
-        if (startTimer) {
-            LARGE_INTEGER due;
-            due.QuadPart = -((LONGLONG)periodMs * 10000LL);
-            KeSetTimerEx(&m_Timer, due, (LONG)periodMs, &m_Dpc);
-        }
+        NTSTATUS st = QcomAudHwDpStartStream(m_Hw);
+        if (NT_SUCCESS(st)) m_State = KSSTATE_RUN;
+        return st;
     } else if (State == KSSTATE_PAUSE) {
-        KeAcquireSpinLock(&m_Lock, &irql);
-        if (m_State == KSSTATE_RUN) {
-            m_AccumBytes += ElapsedBytesLocked();
-            m_State = KSSTATE_PAUSE;
-        }
-        KeReleaseSpinLock(&m_Lock, irql);
-        StopTimer();
+        QcomAudHwDpStopStream(m_Hw, FALSE);
+        m_State = KSSTATE_PAUSE;
+        return STATUS_SUCCESS;
     } else {
-        KeAcquireSpinLock(&m_Lock, &irql);
-        if (m_State == KSSTATE_RUN) {
-            m_AccumBytes += ElapsedBytesLocked();
-        }
-        if (State == KSSTATE_STOP) {
-            m_AccumBytes = 0ULL;
-        }
+        QcomAudHwDpStopStream(m_Hw, (State == KSSTATE_STOP) ? TRUE : FALSE);
         m_State = State;
-        KeReleaseSpinLock(&m_Lock, irql);
-        StopTimer();
+        return STATUS_SUCCESS;
     }
-    return STATUS_SUCCESS;
 }
 
 STDMETHODIMP_(NTSTATUS) CDpWaveRTStream::GetPosition(_Out_ PKSAUDIO_POSITION Position) {
-    if (!Position) return STATUS_INVALID_PARAMETER;
-    KIRQL irql;
-    KeAcquireSpinLock(&m_Lock, &irql);
-    ULONGLONG playOff = 0ULL;
-    ULONGLONG writeOff = 0ULL;
-    if (m_BufferSize > 0U && m_BlockAlign > 0U) {
-        ULONGLONG total = m_AccumBytes + ElapsedBytesLocked();
-        playOff = total % (ULONGLONG)m_BufferSize;
-        playOff = (playOff / (ULONGLONG)m_BlockAlign) * (ULONGLONG)m_BlockAlign;
-        if (m_State == KSSTATE_RUN) {
-            writeOff = (playOff + (ULONGLONG)QCOMAUD_HW_FIFO_BYTES) % (ULONGLONG)m_BufferSize;
-            writeOff = (writeOff / (ULONGLONG)m_BlockAlign) * (ULONGLONG)m_BlockAlign;
-        } else {
-            writeOff = playOff;
-        }
-    }
-    KeReleaseSpinLock(&m_Lock, irql);
-    Position->PlayOffset  = playOff;
-    Position->WriteOffset = writeOff;
+    if (!Position || !m_Hw) return STATUS_INVALID_PARAMETER;
+    QcomAudHwDpGetPosition(m_Hw, &Position->PlayOffset, &Position->WriteOffset);
     return STATUS_SUCCESS;
 }
 
@@ -1295,7 +1158,7 @@ STDMETHODIMP_(VOID) CDpWaveRTStream::FreeAudioBuffer(
 
 STDMETHODIMP_(VOID) CDpWaveRTStream::GetHWLatency(_Out_ KSRTAUDIO_HWLATENCY *hwLatency) {
     if (!hwLatency) return;
-    hwLatency->FifoSize     = QCOMAUD_HW_FIFO_BYTES;
+    hwLatency->FifoSize     = m_FifoBytes;
     hwLatency->ChipsetDelay = 0U;
     hwLatency->CodecDelay   = 0U;
 }
@@ -1331,39 +1194,13 @@ STDMETHODIMP_(VOID) CDpWaveRTStream::FreeBufferWithNotification(
 }
 
 STDMETHODIMP_(NTSTATUS) CDpWaveRTStream::RegisterNotificationEvent(_In_ PKEVENT NotificationEvent) {
-    if (!NotificationEvent) return STATUS_INVALID_PARAMETER;
-    KIRQL irql;
-    KeAcquireSpinLock(&m_Lock, &irql);
-    for (ULONG i = 0U; i < QCOMAUD_MAX_NOTIFY_EVENTS; i++) {
-        if (m_NotifyEvents[i] == NotificationEvent) {
-            KeReleaseSpinLock(&m_Lock, irql);
-            return STATUS_SUCCESS;
-        }
-    }
-    for (ULONG i = 0U; i < QCOMAUD_MAX_NOTIFY_EVENTS; i++) {
-        if (m_NotifyEvents[i] == NULL) {
-            m_NotifyEvents[i] = NotificationEvent;
-            KeReleaseSpinLock(&m_Lock, irql);
-            return STATUS_SUCCESS;
-        }
-    }
-    KeReleaseSpinLock(&m_Lock, irql);
-    return STATUS_INSUFFICIENT_RESOURCES;
+    if (!m_Hw || !NotificationEvent) return STATUS_INVALID_PARAMETER;
+    return QcomAudHwDpRegisterEvent(m_Hw, NotificationEvent);
 }
 
 STDMETHODIMP_(NTSTATUS) CDpWaveRTStream::UnregisterNotificationEvent(_In_ PKEVENT NotificationEvent) {
-    if (!NotificationEvent) return STATUS_INVALID_PARAMETER;
-    KIRQL irql;
-    KeAcquireSpinLock(&m_Lock, &irql);
-    for (ULONG i = 0U; i < QCOMAUD_MAX_NOTIFY_EVENTS; i++) {
-        if (m_NotifyEvents[i] == NotificationEvent) {
-            m_NotifyEvents[i] = NULL;
-            KeReleaseSpinLock(&m_Lock, irql);
-            return STATUS_SUCCESS;
-        }
-    }
-    KeReleaseSpinLock(&m_Lock, irql);
-    return STATUS_NOT_FOUND;
+    if (!m_Hw || !NotificationEvent) return STATUS_INVALID_PARAMETER;
+    return QcomAudHwDpUnregisterEvent(m_Hw, NotificationEvent);
 }
 
 static KSDATARANGE_AUDIO g_DpWavePinDataRangePcm = {
@@ -1376,11 +1213,11 @@ static KSDATARANGE_AUDIO g_DpWavePinDataRangePcm = {
         { STATIC_KSDATAFORMAT_SUBTYPE_PCM },
         { STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX }
     },
-    2U,       /* MaximumChannels */
-    16U,      /* MinimumBitsPerSample */
-    24U,      /* MaximumBitsPerSample */
-    32000U,   /* MinimumSampleFrequency */
-    192000U   /* MaximumSampleFrequency */
+    QCOMAUD_CHANNELS,        /* MaximumChannels (2) */
+    QCOMAUD_BITS_PER_SAMPLE, /* MinimumBitsPerSample (16) */
+    QCOMAUD_BITS_PER_SAMPLE, /* MaximumBitsPerSample (16) */
+    QCOMAUD_SAMPLE_RATE,     /* MinimumSampleFrequency (48000) */
+    QCOMAUD_SAMPLE_RATE      /* MaximumSampleFrequency (48000) */
 };
 
 static PKSDATARANGE g_DpWaveHostPinRanges[] = {
@@ -1493,30 +1330,16 @@ STDMETHODIMP_(NTSTATUS) CDpWaveRTMiniport::DataRangeIntersection(
     }
 
     const KSDATARANGE_AUDIO *ar = (const KSDATARANGE_AUDIO *)DataRange;
-    if (ar->MaximumChannels < 2U) {
+    if (ar->MaximumChannels < QCOMAUD_CHANNELS ||
+        ar->MinimumBitsPerSample > QCOMAUD_BITS_PER_SAMPLE ||
+        ar->MaximumBitsPerSample < QCOMAUD_BITS_PER_SAMPLE ||
+        ar->MinimumSampleFrequency > QCOMAUD_SAMPLE_RATE ||
+        ar->MaximumSampleFrequency < QCOMAUD_SAMPLE_RATE) {
         return STATUS_NO_MATCH;
     }
 
-    ULONG bits = 0U;
-    if (ar->MinimumBitsPerSample <= 16U && ar->MaximumBitsPerSample >= 16U) {
-        bits = 16U;
-    } else if (ar->MinimumBitsPerSample <= 24U && ar->MaximumBitsPerSample >= 24U) {
-        bits = 24U;
-    } else {
-        return STATUS_NO_MATCH;
-    }
-
-    static const ULONG kDpRates[] = { 48000U, 44100U, 96000U, 192000U, 88200U, 176400U, 32000U };
-    ULONG rate = 0U;
-    for (ULONG i = 0U; i < RTL_NUMBER_OF(kDpRates); i++) {
-        if (kDpRates[i] >= ar->MinimumSampleFrequency && kDpRates[i] <= ar->MaximumSampleFrequency) {
-            rate = kDpRates[i];
-            break;
-        }
-    }
-    if (rate == 0U) {
-        return STATUS_NO_MATCH;
-    }
+    const ULONG bits = QCOMAUD_BITS_PER_SAMPLE;
+    const ULONG rate = QCOMAUD_SAMPLE_RATE;
 
     const ULONG needSize = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
     *ResultantFormatLength = needSize;
@@ -1560,12 +1383,12 @@ STDMETHODIMP_(NTSTATUS) CDpWaveRTMiniport::NewStream(
     _In_  BOOLEAN                Capture,
     _In_  PKSDATAFORMAT          DataFormat
 ) {
-    if (!Stream || !PortStream || Pin != 0U || Capture) {
+    if (!Stream || !PortStream || Pin != 0U || Capture || !g_Hw) {
         return STATUS_INVALID_PARAMETER;
     }
     *Stream = NULL;
 
-    CDpWaveRTStream *s = CDpWaveRTStream::Create(PortStream);
+    CDpWaveRTStream *s = CDpWaveRTStream::Create(g_Hw, PortStream);
     if (!s) return STATUS_INSUFFICIENT_RESOURCES;
 
     NTSTATUS st = s->SetFormat(DataFormat);
@@ -1633,20 +1456,12 @@ static NTSTATUS DpTopoPropVolume(_In_ PPCPROPERTY_REQUEST Req) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (Req->Verb & KSPROPERTY_TYPE_GET) {
-        *(PLONG)Req->Value = (ch == 1) ? g_DpVolFixedDb[1] : g_DpVolFixedDb[0];
+        *(PLONG)Req->Value = QcomAudHwDpGetVolume(g_Hw, ch);
         Req->ValueSize = sizeof(LONG);
         return STATUS_SUCCESS;
     }
     if (Req->Verb & KSPROPERTY_TYPE_SET) {
-        LONG v = *(PLONG)Req->Value;
-        if (v > QCOMAUD_VOL_MAX_DB_FIXED) v = QCOMAUD_VOL_MAX_DB_FIXED;
-        if (v < QCOMAUD_VOL_MIN_DB_FIXED) v = QCOMAUD_VOL_MIN_DB_FIXED;
-        if (ch < 0) {
-            g_DpVolFixedDb[0] = v;
-            g_DpVolFixedDb[1] = v;
-        } else if (ch == 0 || ch == 1) {
-            g_DpVolFixedDb[ch] = v;
-        }
+        QcomAudHwDpSetVolume(g_Hw, ch, *(PLONG)Req->Value);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_DEVICE_REQUEST;
@@ -1688,18 +1503,13 @@ static NTSTATUS DpTopoPropMute(_In_ PPCPROPERTY_REQUEST Req) {
         return STATUS_BUFFER_TOO_SMALL;
     }
     if (Req->Verb & KSPROPERTY_TYPE_GET) {
-        *(PBOOL)Req->Value = ((ch == 1) ? g_DpMuted[1] : g_DpMuted[0]) ? TRUE : FALSE;
+        *(PBOOL)Req->Value = QcomAudHwDpGetMute(g_Hw, ch) ? TRUE : FALSE;
         Req->ValueSize = sizeof(BOOL);
         return STATUS_SUCCESS;
     }
     if (Req->Verb & KSPROPERTY_TYPE_SET) {
         BOOLEAN m = (*(PBOOL)Req->Value != 0) ? TRUE : FALSE;
-        if (ch < 0) {
-            g_DpMuted[0] = m;
-            g_DpMuted[1] = m;
-        } else if (ch == 0 || ch == 1) {
-            g_DpMuted[ch] = m;
-        }
+        QcomAudHwDpSetMute(g_Hw, ch, m);
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_DEVICE_REQUEST;
@@ -1739,12 +1549,50 @@ static NTSTATUS DpTopoPropJackDescription(_In_ PPCPROPERTY_REQUEST Req) {
         jd->GeoLocation    = eGeoLocHDMI;
         jd->GenLocation    = eGenLocPrimaryBox;
         jd->PortConnection = ePortConnJack;
-        jd->IsConnected    = FALSE; /* Avoid hijacking default audio from 6-speaker built-in Speakers when no DP monitor is attached */
+        jd->IsConnected    = QcomAudHwDpIsConnected(g_Hw) ? TRUE : FALSE;
         Req->ValueSize     = needSize;
         return STATUS_SUCCESS;
     }
     return STATUS_INVALID_DEVICE_REQUEST;
 }
+
+static NTSTATUS DpTopoPropJackDescription2(_In_ PPCPROPERTY_REQUEST Req) {
+    ULONG pinId = (Req->InstanceSize >= sizeof(ULONG) && Req->Instance) ? *(PULONG)Req->Instance : (ULONG)-1;
+    if (pinId != 1U) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const ULONG needSize = sizeof(KSMULTIPLE_ITEM) + sizeof(KSJACK_DESCRIPTION2);
+    if (Req->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        if (Req->ValueSize >= sizeof(ULONG) && Req->Value) {
+            *(PULONG)Req->Value = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT;
+            Req->ValueSize = sizeof(ULONG);
+            return STATUS_SUCCESS;
+        }
+        Req->ValueSize = sizeof(ULONG);
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if (Req->Verb & KSPROPERTY_TYPE_GET) {
+        if (Req->ValueSize == 0U) {
+            Req->ValueSize = needSize;
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        if (Req->ValueSize < needSize || !Req->Value) {
+            Req->ValueSize = needSize;
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        PKSMULTIPLE_ITEM mi = (PKSMULTIPLE_ITEM)Req->Value;
+        mi->Size  = needSize;
+        mi->Count = 1U;
+        PKSJACK_DESCRIPTION2 jd2 = (PKSJACK_DESCRIPTION2)(mi + 1);
+        jd2->DeviceStateInfo  = 0U;
+        jd2->JackCapabilities = JACKDESC2_PRESENCE_DETECT_CAPABILITY;
+        Req->ValueSize        = needSize;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+static NTSTATUS DpTopoEventJackInfoChange(_In_ PPCEVENT_REQUEST Req);
 
 static const PCPROPERTY_ITEM g_DpTopoVolProps[] = {
     {
@@ -1792,12 +1640,29 @@ static const PCPROPERTY_ITEM g_DpTopoFilterProps[] = {
         KSPROPERTY_JACK_DESCRIPTION,
         PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT,
         DpTopoPropJackDescription
+    },
+    {
+        &g_GuidPropJack,
+        KSPROPERTY_JACK_DESCRIPTION2,
+        PCPROPERTY_ITEM_FLAG_GET | PCPROPERTY_ITEM_FLAG_BASICSUPPORT,
+        DpTopoPropJackDescription2
+    }
+};
+
+static const PCEVENT_ITEM g_DpTopoFilterEvents[] = {
+    {
+        &g_GuidEventPinCaps,
+        KSEVENT_PINCAPS_JACKINFOCHANGE,
+        PCEVENT_ITEM_FLAG_ENABLE | PCEVENT_ITEM_FLAG_BASICSUPPORT,
+        DpTopoEventJackInfoChange
     }
 };
 
 static const PCAUTOMATION_TABLE g_DpTopoFilterAuto = {
     sizeof(PCPROPERTY_ITEM), RTL_NUMBER_OF(g_DpTopoFilterProps), g_DpTopoFilterProps,
-    0, 0, NULL, 0, 0, NULL, 0
+    0, 0, NULL,
+    sizeof(PCEVENT_ITEM), RTL_NUMBER_OF(g_DpTopoFilterEvents), g_DpTopoFilterEvents,
+    0
 };
 
 static const PCPIN_DESCRIPTOR g_DpTopoPins[] = {
@@ -1854,11 +1719,39 @@ static PCFILTER_DESCRIPTOR g_DpTopoFilterDesc = {
 class CDpTopologyMiniport : public CUnknownBase<CDpTopologyMiniport, IMiniportTopology> {
 private:
     PPORTTOPOLOGY m_Port;
+    PPORTEVENTS   m_PortEvents;
+
+    static VOID OnDpJackChanged(PVOID Context, BOOLEAN Connected) {
+        CDpTopologyMiniport *self = static_cast<CDpTopologyMiniport *>(Context);
+        QcomAudLogFmt("[DP-AUD] TopoDP OnDpJackChanged conn=%d portEvents=%p\r\n",
+                      Connected ? 1 : 0, self ? self->m_PortEvents : NULL);
+        QcomAudLogFlush();
+        if (self && self->m_PortEvents) {
+            self->m_PortEvents->GenerateEventList(
+                (GUID *)&g_GuidEventPinCaps,
+                KSEVENT_PINCAPS_JACKINFOCHANGE,
+                TRUE,        /* PinEvent */
+                1U,          /* Pin 1 = DisplayPort Out */
+                FALSE,       /* NodeEvent */
+                (ULONG)-1
+            );
+        }
+    }
 
 public:
-    CDpTopologyMiniport() : m_Port(NULL) {}
+    CDpTopologyMiniport() : m_Port(NULL), m_PortEvents(NULL) {}
     ~CDpTopologyMiniport() {
+        if (g_Hw) {
+            QcomAudHwSetDpJackCallback(g_Hw, NULL, NULL);
+        }
+        if (m_PortEvents) { m_PortEvents->Release(); m_PortEvents = NULL; }
         if (m_Port) { m_Port->Release(); m_Port = NULL; }
+    }
+
+    VOID AddJackEvent(PKSEVENT_ENTRY Entry) {
+        if (m_PortEvents && Entry) {
+            m_PortEvents->AddEventToEventList(Entry);
+        }
     }
 
     bool MatchesIID(REFIID iid) const {
@@ -1868,6 +1761,15 @@ public:
 
     IMP_IMiniportTopology;
 };
+
+static NTSTATUS DpTopoEventJackInfoChange(_In_ PPCEVENT_REQUEST Req) {
+    if (!Req) return STATUS_INVALID_PARAMETER;
+    if (Req->Verb == PCEVENT_VERB_ADD && Req->EventEntry && Req->MajorTarget) {
+        CDpTopologyMiniport *mini = static_cast<CDpTopologyMiniport *>(Req->MajorTarget);
+        mini->AddJackEvent(Req->EventEntry);
+    }
+    return STATUS_SUCCESS;
+}
 
 STDMETHODIMP_(NTSTATUS) CDpTopologyMiniport::Init(
     _In_ PUNKNOWN      UnknownAdapter,
@@ -1879,6 +1781,10 @@ STDMETHODIMP_(NTSTATUS) CDpTopologyMiniport::Init(
     if (!Port) return STATUS_INVALID_PARAMETER;
     m_Port = Port;
     m_Port->AddRef();
+    (void)Port->QueryInterface(IID_IPortEvents, (PVOID *)&m_PortEvents);
+    if (g_Hw) {
+        QcomAudHwSetDpJackCallback(g_Hw, OnDpJackChanged, this);
+    }
     return STATUS_SUCCESS;
 }
 

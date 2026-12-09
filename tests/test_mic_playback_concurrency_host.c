@@ -147,10 +147,47 @@ static void test_idempotency_and_error_rollback(void) {
     assert(m.smmu_unmap_calls == 1 && m.smmu_mapped == 0);
 }
 
+/* Scenario 4: 3-way concurrency — Built-in Speaker + Mic Capture + DisplayPort Audio (DP0) */
+static void test_three_client_speaker_mic_dp_concurrency(void) {
+    MOCK_HW m;
+    init_mock(&m);
+
+    /* DP0 audio starts first */
+    assert(qaud_shared_res_acquire(&m.lpass_res, QAUD_RES_CLIENT_DP_PLAYBACK, mock_lpass_on, &m) == 1);
+    assert(qaud_shared_res_acquire(&m.smmu_res, QAUD_RES_CLIENT_DP_PLAYBACK, mock_smmu_map, &m) == 1);
+    assert(m.smmu_mapped == 1 && m.lpass_on == 1);
+    assert(qaud_shared_res_client_holds(&m.lpass_res, QAUD_RES_CLIENT_DP_PLAYBACK) == 1);
+
+    /* Mic starts while DP0 is playing, plus Speaker chimes */
+    assert(qaud_shared_res_acquire(&m.smmu_res, QAUD_RES_CLIENT_CAPTURE, mock_smmu_map, &m) == 1);
+    assert(qaud_shared_res_acquire(&m.lpass_res, QAUD_RES_CLIENT_CAPTURE, mock_lpass_on, &m) == 1);
+    assert(qaud_shared_res_acquire(&m.lpass_res, QAUD_RES_CLIENT_PLAYBACK, mock_lpass_on, &m) == 1);
+    assert(qaud_shared_res_acquire(&m.smmu_res, QAUD_RES_CLIENT_PLAYBACK, mock_smmu_map, &m) == 1);
+    assert(m.smmu_map_calls == 1 && m.lpass_on_calls == 1);
+
+    /* Speaker stops -> DP0 + Mic keep SMMU & LPASS_CORE alive */
+    qaud_shared_res_release(&m.smmu_res, QAUD_RES_CLIENT_PLAYBACK, mock_smmu_unmap, &m);
+    qaud_shared_res_release(&m.lpass_res, QAUD_RES_CLIENT_PLAYBACK, mock_lpass_off, &m);
+    assert(m.smmu_mapped == 1 && m.lpass_on == 1 && m.smmu_unmap_calls == 0);
+
+    /* DP0 stops -> Mic keeps SMMU & LPASS_CORE alive */
+    qaud_shared_res_release(&m.smmu_res, QAUD_RES_CLIENT_DP_PLAYBACK, mock_smmu_unmap, &m);
+    qaud_shared_res_release(&m.lpass_res, QAUD_RES_CLIENT_DP_PLAYBACK, mock_lpass_off, &m);
+    assert(m.smmu_mapped == 1 && m.lpass_on == 1 && m.smmu_unmap_calls == 0);
+    assert(qaud_shared_res_client_holds(&m.lpass_res, QAUD_RES_CLIENT_DP_PLAYBACK) == 0);
+
+    /* Mic finally stops -> clean 1 -> 0 release */
+    qaud_shared_res_release(&m.lpass_res, QAUD_RES_CLIENT_CAPTURE, mock_lpass_off, &m);
+    qaud_shared_res_release(&m.smmu_res, QAUD_RES_CLIENT_CAPTURE, mock_smmu_unmap, &m);
+    assert(m.smmu_mapped == 0 && m.lpass_on == 0);
+    assert(m.smmu_unmap_calls == 1 && m.lpass_off_calls == 1);
+}
+
 int main(void) {
     test_mic_recording_with_volume_chimes();
     test_playback_with_mic_start_stop();
     test_idempotency_and_error_rollback();
-    printf("PASS: test_mic_playback_concurrency_host (ASan+UBSan clean, refcounted SMMU + PRM LPASS_CORE)\n");
+    test_three_client_speaker_mic_dp_concurrency();
+    printf("PASS: test_mic_playback_concurrency_host (ASan+UBSan clean, 3-client refcounted SMMU + PRM LPASS_CORE)\n");
     return 0;
 }
