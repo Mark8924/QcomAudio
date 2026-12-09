@@ -257,7 +257,17 @@ static void test_dp_audio_helpers(void) {
     int16_t r1 = (int16_t)((uint16_t)dst[6] | ((uint16_t)dst[7] << 8));
     assert(l0 == 8192 && r0 == -8192 && l1 == 16383 && r1 == -16384);
 
-    printf("PASS: test_dp_audio_helpers (DP0 IDs + HPD predicate + Q15 volume + stereo PCM16 scaling)\n");
+    /* 5. DP0 silent keepalive policy */
+    assert(qcomaud_dp_keepalive_should_hold(1, 0, 0, QCOMAUD_DP_IDLE_HOLD_INFINITE, 0ULL) == 1);
+    assert(qcomaud_dp_keepalive_should_hold(1, 0, 0, QCOMAUD_DP_IDLE_HOLD_INFINITE, 99999999ULL) == 1);
+    assert(qcomaud_dp_keepalive_should_hold(0, 0, 0, QCOMAUD_DP_IDLE_HOLD_INFINITE, 0ULL) == 0); /* unplugged */
+    assert(qcomaud_dp_keepalive_should_hold(1, 1, 0, QCOMAUD_DP_IDLE_HOLD_INFINITE, 0ULL) == 0); /* display off */
+    assert(qcomaud_dp_keepalive_should_hold(1, 0, 1, QCOMAUD_DP_IDLE_HOLD_INFINITE, 0ULL) == 0); /* teardown */
+    assert(qcomaud_dp_keepalive_should_hold(1, 0, 0, 0U, 0ULL) == 0);                           /* disabled */
+    assert(qcomaud_dp_keepalive_should_hold(1, 0, 0, 30U, 29999ULL) == 1);                      /* within 30s */
+    assert(qcomaud_dp_keepalive_should_hold(1, 0, 0, 30U, 30000ULL) == 0);                      /* expired */
+
+    printf("PASS: test_dp_audio_helpers (DP0 IDs + HPD predicate + Q15 volume + stereo PCM16 scaling + keepalive)\n");
 }
 
 int main(void) {

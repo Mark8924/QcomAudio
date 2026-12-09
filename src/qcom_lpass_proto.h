@@ -438,4 +438,29 @@ QCOMAUD_INLINE void qcomaud_dp_scale_stereo_pcm16(
     }
 }
 
+/* DisplayPort Audio silent keepalive hold policy.
+ * Prevents DP/HDMI monitors (e.g. LG HDR 4K) from putting their audio DAC into deep sleep
+ * between pauses/chimes (4-5s re-lock blackout), while tearing down immediately on DP unplug,
+ * display-off (Modern Standby), shutdown, or optional idle timeout.
+ *   hold_sec == 0          : disabled (immediate ADSP graph teardown on stream stop)
+ *   hold_sec == 0xFFFFFFFF : hold while DP jack connected && display on
+ *   hold_sec > 0           : hold up to hold_sec seconds while DP jack connected && display on */
+#define QCOMAUD_DP_IDLE_HOLD_INFINITE 0xFFFFFFFFu
+
+QCOMAUD_INLINE int qcomaud_dp_keepalive_should_hold(
+    int      jack_connected,
+    int      display_off,
+    int      force_teardown,
+    uint32_t hold_sec,
+    uint64_t idle_elapsed_ms
+) {
+    if (!jack_connected || display_off || force_teardown || hold_sec == 0u) {
+        return 0;
+    }
+    if (hold_sec == QCOMAUD_DP_IDLE_HOLD_INFINITE) {
+        return 1;
+    }
+    return (idle_elapsed_ms < ((uint64_t)hold_sec * 1000ULL)) ? 1 : 0;
+}
+
 #endif /* QCOMAUD_LPASS_PROTO_H */

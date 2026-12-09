@@ -285,6 +285,8 @@ extern VOID  QcomCleanCacheRange(const VOID *Addr, SIZE_T Len);
 #define MIID_DP_PCM_DEC   0x00006032U
 #define MIID_DP_PCM_CNV   0x00006033U
 #define MIID_DP_SINK      0x00006034U
+#define QCOMAUD_DP_STAGE_SLOTS       4U
+#define QCOMAUD_DP_STAGE_SLOT_STRIDE 2048U /* 4x 2KB non-overlapping slots in 8KB DpStageVa */
 
 /* CS35L43 Register Offsets (32-bit BE addr / 32-bit BE val) */
 #define CS35L43_DEVID               0x00000000U
@@ -916,12 +918,18 @@ struct _QCOM_AUD_HW {
     KEVENT              DpPumpTickEvent;
     KEVENT              DpPumpStopEvent;
     KEVENT              DpPumpIdleEvent;
+    KEVENT              DpStreamQuiescedEvent;
     BOOLEAN             DpPumpHighResTimer;
     ULONG               DpPumpUnderruns;
     ULONG               DpPumpMaxPollGapUs;
+    ULONG               DpIdleHoldSec;
     volatile LONG       DpPumpTerminate;
+    volatile LONG       DpPumpRunning;
     volatile LONG       DpStreamActive;
     volatile LONG       DpStreamStopReq;
+    volatile LONG       DpForceTeardown;
+    volatile LONG       DpTeardownPending;
+    volatile LONG64     DpIdleSinceQpc;
     volatile LONG64     DpCompletedBytes;
     volatile LONG64     DpLastDoneQpc;
     volatile LONG64     DpLastReportedPlay;
@@ -4424,6 +4432,10 @@ static void QcomAudOnAltmodeInd(void *ctx, uint32_t packed) {
         QcomAudLogFmt("[DP-AUD] Jack HPD state changed: %ld -> %ld (packed=0x%08x)\r\n",
                       prevConn, newConn, packed);
         QcomAudLogFlush();
+        if (newConn == 0L) {
+            InterlockedExchange(&Hw->DpTeardownPending, 1L);
+            KeSetEvent(&Hw->DpPumpTickEvent, IO_NO_INCREMENT, FALSE);
+        }
         LockMutex(&Hw->DpJackLock);
         if (Hw->DpJackCb) {
             Hw->DpJackCb(Hw->DpJackCtx, (newConn != 0L) ? TRUE : FALSE);
@@ -5395,14 +5407,22 @@ static VOID QcomAudKbdPluginCb(PVOID CallbackContext, PVOID Argument1, PVOID Arg
     KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
 }
 
+static VOID QcomAudHwDpTeardownIfIdle(QCOM_AUD_HW *Hw);
+
 static NTSTATUS QcomAudDispPowerCb(LPCGUID SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     UNREFERENCED_PARAMETER(SettingGuid);
     QCOM_AUD_HW *Hw = (QCOM_AUD_HW *)Context;
     if (!Hw || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
     ULONG st = *(const ULONG *)Value;
     LONG off = (st == 0U) ? 1 : 0;
-    if (InterlockedExchange(&Hw->DisplayOff, off) != off && off == 0) {
-        KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+    if (InterlockedExchange(&Hw->DisplayOff, off) != off) {
+        if (off != 0 && (Hw->DpGraphOpen || InterlockedCompareExchange(&Hw->DpPumpRunning, 0, 0) != 0)) {
+            InterlockedExchange(&Hw->DpTeardownPending, 1L);
+            KeSetEvent(&Hw->DpPumpTickEvent, IO_NO_INCREMENT, FALSE);
+            KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+        } else if (off == 0) {
+            KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -5628,6 +5648,9 @@ static VOID QcomAudBattmgrThreadProc(PVOID Context) {
             }
 
             int dispOff = (InterlockedCompareExchange(&Hw->DisplayOff, 0, 0) != 0) ? 1 : 0;
+            if (InterlockedCompareExchange(&Hw->DpTeardownPending, 0, 0) != 0) {
+                QcomAudHwDpTeardownIfIdle(Hw);
+            }
             int snapUpdated = 0;
             waitMs = bm_reactor_tick(&cli, &snap, nowMs, dispOff, &snapUpdated);
 
@@ -5891,7 +5914,7 @@ static VOID QcomAudIpccDpc(PKDPC Dpc, PVOID DeferredContext, PVOID SystemArgumen
     if (InterlockedCompareExchange(&Hw->StreamActive, 0, 0) != 0) {
         KeSetEvent(&Hw->PumpTickEvent, IO_NO_INCREMENT, FALSE);
     }
-    if (InterlockedCompareExchange(&Hw->DpStreamActive, 0, 0) != 0) {
+    if (InterlockedCompareExchange(&Hw->DpPumpRunning, 0, 0) != 0) {
         KeSetEvent(&Hw->DpPumpTickEvent, IO_NO_INCREMENT, FALSE);
     }
 }
@@ -6015,11 +6038,13 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     KeInitializeEvent(&hw->DpPumpTickEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&hw->DpPumpStopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&hw->DpPumpIdleEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&hw->DpStreamQuiescedEvent, NotificationEvent, TRUE);
     hw->DpVolFixedDb[0]  = 0; /* 0.0 dB unity digital output */
     hw->DpVolFixedDb[1]  = 0;
     hw->DpMuted[0]       = 0;
     hw->DpMuted[1]       = 0;
     hw->DpJackConnected  = 0;
+    hw->DpIdleHoldSec    = QcomAudReadRegDword(L"DpAudioIdleHoldSec", QCOMAUD_DP_IDLE_HOLD_INFINITE);
     hw->DpPumpTimer = ExAllocateTimer(QcomAudPumpTimerCb, &hw->DpPumpTickEvent, EX_TIMER_HIGH_RESOLUTION);
     if (hw->DpPumpTimer) {
         hw->DpPumpHighResTimer = TRUE;
@@ -6273,6 +6298,7 @@ VOID QcomAudHwDestroy(QCOM_AUD_HW *Hw) {
     QcomAudLogFmt("[HW] QcomAudHwDestroy begin\r\n");
 
     QcomAudHwSetDpJackCallback(Hw, NULL, NULL);
+    InterlockedExchange(&Hw->DpForceTeardown, 1L);
     QcomAudHwStopStream(Hw, TRUE);
     QcomAudHwDpStopStream(Hw, TRUE);
     QcomAudHwCapStopStream(Hw, TRUE);
@@ -7843,17 +7869,13 @@ static VOID SignalDpNotificationEvents(QCOM_AUD_HW *Hw) {
     KeReleaseSpinLock(&Hw->DpEventLock, irql);
 }
 
-static BOOLEAN SubmitDpStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
-    uint32_t sz = Hw->DpChunkBytes;
-    if (!Hw->DpStageVa || sz == 0U || sz > Hw->DpStageSize) {
+static BOOLEAN SubmitDpStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence, uint32_t sz) {
+    if (!Hw->DpStageVa || sz == 0U || sz > QCOMAUD_DP_STAGE_SLOT_STRIDE ||
+        (QCOMAUD_DP_STAGE_SLOTS * QCOMAUD_DP_STAGE_SLOT_STRIDE) > Hw->DpStageSize) {
         return FALSE;
     }
-    uint32_t numSlots = Hw->DpStageSize / sz;
-    if (numSlots == 0U) {
-        return FALSE;
-    }
-    uint32_t slot     = Hw->DpStageSlotIdx % numSlots;
-    uint32_t stageOff = slot * sz;
+    uint32_t slot     = Hw->DpStageSlotIdx % QCOMAUD_DP_STAGE_SLOTS;
+    uint32_t stageOff = slot * QCOMAUD_DP_STAGE_SLOT_STRIDE;
     uint8_t *dst      = Hw->DpStageVa + stageOff;
     uint32_t ringOff  = Hw->DpNextSubmitOff;
 
@@ -7906,7 +7928,7 @@ static BOOLEAN SubmitDpStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
     if (!GlinkSendData(&Hw->Glink, gp, 68U)) {
         return FALSE;
     }
-    Hw->DpStageSlotIdx = (slot + 1U) % numSlots;
+    Hw->DpStageSlotIdx = (slot + 1U) % QCOMAUD_DP_STAGE_SLOTS;
     if (!Silence) {
         Hw->DpNextSubmitOff = (ringOff + sz) % Hw->DpRingSize;
     }
@@ -7924,10 +7946,12 @@ static VOID QcomAudDpPumpThreadProc(PVOID Context) {
     waitObjs[1] = &Hw->DpPumpStopEvent;
 
     while (!InterlockedCompareExchange(&Hw->DpPumpTerminate, 0, 0)) {
+        InterlockedExchange(&Hw->DpPumpRunning, 0L);
+        KeSetEvent(&Hw->DpStreamQuiescedEvent, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&Hw->DpPumpIdleEvent, IO_NO_INCREMENT, FALSE);
         KeWaitForSingleObject(&Hw->DpPumpWakeEvent, Executive, KernelMode, FALSE, NULL);
         if (InterlockedCompareExchange(&Hw->DpPumpTerminate, 0, 0)) break;
-        if (!InterlockedCompareExchange(&Hw->DpStreamActive, 0, 0)) continue;
+        if (!InterlockedCompareExchange(&Hw->DpPumpRunning, 0, 0)) continue;
 
         KeClearEvent(&Hw->DpPumpIdleEvent);
 
@@ -7945,14 +7969,19 @@ static VOID QcomAudDpPumpThreadProc(PVOID Context) {
             KeReleaseSpinLock(&Hw->DpPosLock, irql);
         }
 
-        while (inFlight < Hw->DpMaxInFlight && !InterlockedCompareExchange(&Hw->DpStreamStopReq, 0, 0)) {
-            if (SubmitDpStageChunk(Hw, TRUE)) {
+        uint32_t primeSz = (Hw->DpChunkBytes > 0U && Hw->DpChunkBytes <= QCOMAUD_DP_STAGE_SLOT_STRIDE)
+                         ? Hw->DpChunkBytes : QCOMAUD_2MS_BYTES;
+        uint32_t primeMax = (Hw->DpMaxInFlight > 0U && Hw->DpMaxInFlight <= QCOMAUD_DP_STAGE_SLOTS)
+                          ? Hw->DpMaxInFlight : 4U;
+        while (inFlight < primeMax && !InterlockedCompareExchange(&Hw->DpStreamStopReq, 0, 0)) {
+            if (SubmitDpStageChunk(Hw, TRUE, primeSz)) {
                 inFlight++;
             } else {
                 break;
             }
         }
 
+        BOOLEAN keepaliveExpired = FALSE;
         while (!InterlockedCompareExchange(&Hw->DpStreamStopReq, 0, 0) &&
                !InterlockedCompareExchange(&Hw->DpPumpTerminate, 0, 0)) {
             LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
@@ -7977,33 +8006,74 @@ static VOID QcomAudDpPumpThreadProc(PVOID Context) {
                 }
             }
 
-            uint32_t submittedNow = 0U;
-            while (inFlight < Hw->DpMaxInFlight && !InterlockedCompareExchange(&Hw->DpStreamStopReq, 0, 0)) {
-                if (SubmitDpStageChunk(Hw, FALSE)) {
-                    inFlight++;
-                    submittedNow++;
-                } else {
+            BOOLEAN activeNow = (InterlockedCompareExchange(&Hw->DpStreamActive, 0, 0) != 0);
+            uint32_t waitChunkBytes = Hw->DpChunkBytes;
+            uint32_t waitMaxInFlight = Hw->DpMaxInFlight;
+
+            if (activeNow) {
+                uint32_t submittedNow = 0U;
+                while (inFlight < Hw->DpMaxInFlight &&
+                       InterlockedCompareExchange(&Hw->DpStreamActive, 0, 0) != 0 &&
+                       !InterlockedCompareExchange(&Hw->DpStreamStopReq, 0, 0)) {
+                    if (SubmitDpStageChunk(Hw, FALSE, Hw->DpChunkBytes)) {
+                        inFlight++;
+                        submittedNow++;
+                    } else {
+                        break;
+                    }
+                }
+
+                if (submittedNow > 0U) {
+                    LONGLONG prevBytes = 0;
+                    LONGLONG newBytes  = 0;
+                    {
+                        KIRQL irql;
+                        LONGLONG doneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+                        KeAcquireSpinLock(&Hw->DpPosLock, &irql);
+                        prevBytes = Hw->DpCompletedBytes;
+                        newBytes  = prevBytes + (LONGLONG)submittedNow * (LONGLONG)Hw->DpChunkBytes;
+                        Hw->DpCompletedBytes = newBytes;
+                        Hw->DpLastDoneQpc    = doneQpc;
+                        KeReleaseSpinLock(&Hw->DpPosLock, irql);
+                    }
+
+                    if (Hw->DpPeriodBytes > 0U &&
+                        ((ULONGLONG)prevBytes / Hw->DpPeriodBytes) != ((ULONGLONG)newBytes / Hw->DpPeriodBytes)) {
+                        SignalDpNotificationEvents(Hw);
+                    }
+                }
+            } else {
+                /* Stream is stopped: confirm DpRingVa is quiesced, then either feed 5ms silent
+                 * keepalive chunks to prevent LG/DP monitor DAC sleep or request graph teardown. */
+                KeSetEvent(&Hw->DpStreamQuiescedEvent, IO_NO_INCREMENT, FALSE);
+
+                LONGLONG idleSince = InterlockedCompareExchange64(&Hw->DpIdleSinceQpc, 0LL, 0LL);
+                uint64_t idleMs = 0ULL;
+                if (idleSince > 0LL && nowQpc > idleSince && Hw->QpcFreq.QuadPart > 0) {
+                    idleMs = ((uint64_t)(nowQpc - idleSince) * 1000ULL) / (uint64_t)Hw->QpcFreq.QuadPart;
+                }
+                int hold = qcomaud_dp_keepalive_should_hold(
+                    InterlockedCompareExchange(&Hw->DpJackConnected, 0L, 0L) != 0L ? 1 : 0,
+                    InterlockedCompareExchange(&Hw->DisplayOff, 0L, 0L) != 0L ? 1 : 0,
+                    InterlockedCompareExchange(&Hw->DpForceTeardown, 0L, 0L) != 0L ? 1 : 0,
+                    Hw->DpIdleHoldSec,
+                    idleMs
+                );
+                if (!hold) {
+                    keepaliveExpired = TRUE;
                     break;
                 }
-            }
 
-            if (submittedNow > 0U) {
-                LONGLONG prevBytes = 0;
-                LONGLONG newBytes  = 0;
-                {
-                    KIRQL irql;
-                    LONGLONG doneQpc = KeQueryPerformanceCounter(NULL).QuadPart;
-                    KeAcquireSpinLock(&Hw->DpPosLock, &irql);
-                    prevBytes = Hw->DpCompletedBytes;
-                    newBytes  = prevBytes + (LONGLONG)submittedNow * (LONGLONG)Hw->DpChunkBytes;
-                    Hw->DpCompletedBytes = newBytes;
-                    Hw->DpLastDoneQpc    = doneQpc;
-                    KeReleaseSpinLock(&Hw->DpPosLock, irql);
-                }
-
-                if (Hw->DpPeriodBytes > 0U &&
-                    ((ULONGLONG)prevBytes / Hw->DpPeriodBytes) != ((ULONGLONG)newBytes / Hw->DpPeriodBytes)) {
-                    SignalDpNotificationEvents(Hw);
+                waitChunkBytes  = QCOMAUD_5MS_BYTES;
+                waitMaxInFlight = 2U;
+                while (inFlight < waitMaxInFlight &&
+                       InterlockedCompareExchange(&Hw->DpStreamActive, 0, 0) == 0 &&
+                       !InterlockedCompareExchange(&Hw->DpStreamStopReq, 0, 0)) {
+                    if (SubmitDpStageChunk(Hw, TRUE, waitChunkBytes)) {
+                        inFlight++;
+                    } else {
+                        break;
+                    }
                 }
             }
 
@@ -8016,7 +8086,7 @@ static VOID QcomAudDpPumpThreadProc(PVOID Context) {
                 int ipccActive = (Hw->IpccIrqObj != NULL &&
                                   InterlockedCompareExchange(&Hw->IpccIrqCount, 0, 0) > 0) ? 1 : 0;
                 LONGLONG wait100ns = bm_compute_pump_wait_100ns(
-                    Hw->DpChunkBytes, QCOMAUD_1MS_BYTES, inFlight, Hw->DpMaxInFlight, ipccActive);
+                    waitChunkBytes, QCOMAUD_1MS_BYTES, inFlight, waitMaxInFlight, ipccActive);
                 KeClearEvent(&Hw->DpPumpTickEvent);
                 (void)ExSetTimer(Hw->DpPumpTimer, -wait100ns, 0LL, &timerParams);
                 (void)KeWaitForMultipleObjects(2U, waitObjs, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
@@ -8029,15 +8099,60 @@ static VOID QcomAudDpPumpThreadProc(PVOID Context) {
             (void)ExCancelTimer(Hw->DpPumpTimer, NULL);
         }
         if (Hw->Glink.dp_wr_done_err_cnt > 0U || Hw->DpPumpUnderruns > 0U || QCOMAUD_VERBOSE_LOG) {
-            QcomAudLogFmt("[DP-PUMP] stop chunk=%u inflightMax=%u underruns=%u maxGapUs=%u done_ok=%u done_err=%u\r\n",
+            QcomAudLogFmt("[DP-PUMP] stop chunk=%u inflightMax=%u underruns=%u maxGapUs=%u done_ok=%u done_err=%u keepaliveExp=%d\r\n",
                           Hw->DpChunkBytes, Hw->DpMaxInFlight, Hw->DpPumpUnderruns, Hw->DpPumpMaxPollGapUs,
-                          Hw->Glink.dp_wr_done_cnt, Hw->Glink.dp_wr_done_err_cnt);
+                          Hw->Glink.dp_wr_done_cnt, Hw->Glink.dp_wr_done_err_cnt, keepaliveExpired ? 1 : 0);
             QcomAudLogFlush();
         }
+        InterlockedExchange(&Hw->DpPumpRunning, 0L);
+        KeSetEvent(&Hw->DpStreamQuiescedEvent, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&Hw->DpPumpIdleEvent, IO_NO_INCREMENT, FALSE);
+        if (keepaliveExpired) {
+            InterlockedExchange(&Hw->DpTeardownPending, 1L);
+            KeSetEvent(&Hw->BattmgrWakeEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
 
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+static VOID DpTeardownGraphLocked(QCOM_AUD_HW *Hw) {
+    InterlockedExchange(&Hw->DpStreamActive, 0L);
+    if (InterlockedCompareExchange(&Hw->DpPumpRunning, 0L, 0L) != 0L) {
+        InterlockedExchange(&Hw->DpStreamStopReq, 1L);
+        KeSetEvent(&Hw->DpPumpStopEvent, IO_SOUND_INCREMENT, FALSE);
+        if (Hw->DpPumpThreadObj) {
+            LARGE_INTEGER timeout; timeout.QuadPart = -500LL * 10000LL;
+            KeWaitForSingleObject(&Hw->DpPumpIdleEvent, Executive, KernelMode, FALSE, &timeout);
+        }
+        InterlockedExchange(&Hw->DpPumpRunning, 0L);
+    }
+    if (Hw->DpGraphOpen) {
+        ArStopAndCloseDpGraph(&Hw->Glink, Hw->DpMemHandle);
+        Hw->DpMemHandle = 0U;
+        Hw->DpGraphOpen = FALSE;
+        for (int i = 0; i < 10; i++) { GlinkPollOnce(&Hw->Glink); SleepMs(2U); }
+    }
+    qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_DP_PLAYBACK, QaudSmmuDisableCb, Hw);
+    qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_DP_PLAYBACK, QaudLpassCoreDisableCb, Hw);
+    InterlockedExchange(&Hw->DpTeardownPending, 0L);
+}
+
+static VOID QcomAudHwDpTeardownIfIdle(QCOM_AUD_HW *Hw) {
+    if (!Hw) return;
+    LockMutex(&Hw->CtrlLock);
+    if (InterlockedCompareExchange(&Hw->DpStreamActive, 0L, 0L) == 0L) {
+        if (Hw->DpGraphOpen || InterlockedCompareExchange(&Hw->DpPumpRunning, 0L, 0L) != 0L) {
+            QcomAudLogFmt("[DP-AUD] Keepalive idle teardown (jack=%ld dispOff=%ld)\r\n",
+                          InterlockedCompareExchange(&Hw->DpJackConnected, 0L, 0L),
+                          InterlockedCompareExchange(&Hw->DisplayOff, 0L, 0L));
+            QcomAudLogFlush();
+            DpTeardownGraphLocked(Hw);
+        } else {
+            InterlockedExchange(&Hw->DpTeardownPending, 0L);
+        }
+    }
+    UnlockMutex(&Hw->CtrlLock);
 }
 
 VOID QcomAudHwSetDpJackCallback(QCOM_AUD_HW *Hw, QCOMAUD_DP_JACK_CB Cb, PVOID Context) {
@@ -8137,6 +8252,42 @@ NTSTATUS QcomAudHwDpStartStream(QCOM_AUD_HW *Hw) {
         return STATUS_DEVICE_NOT_READY;
     }
 
+    /* Fast-resume path: if silent keepalive already has the ADSP DP0 graph & pump live,
+     * simply switch from silent chunks back to WaveRT RingVa in <0.1ms (zero monitor re-lock)! */
+    if (Hw->DpGraphOpen &&
+        InterlockedCompareExchange(&Hw->DpPumpRunning, 0L, 0L) != 0L &&
+        InterlockedCompareExchange(&Hw->DpTeardownPending, 0L, 0L) == 0L) {
+        LONGLONG startBytes = 0;
+        LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+        {
+            KIRQL irql;
+            KeAcquireSpinLock(&Hw->DpPosLock, &irql);
+            startBytes = (Hw->DpCompletedBytes > 0) ? Hw->DpCompletedBytes : 0;
+            Hw->DpLastReportedPlay = startBytes;
+            Hw->DpLastDoneQpc      = nowQpc;
+            KeReleaseSpinLock(&Hw->DpPosLock, irql);
+        }
+        if (Hw->DpRingSize > 0U) {
+            uint32_t alignedOff = (uint32_t)((ULONGLONG)startBytes % (ULONGLONG)Hw->DpRingSize);
+            if (Hw->DpChunkBytes > 0U) {
+                alignedOff = (alignedOff / Hw->DpChunkBytes) * Hw->DpChunkBytes;
+            }
+            Hw->DpNextSubmitOff = alignedOff;
+        } else {
+            Hw->DpNextSubmitOff = 0U;
+        }
+        KeClearEvent(&Hw->DpStreamQuiescedEvent);
+        InterlockedExchange(&Hw->DpStreamActive, 1L);
+        KeSetEvent(&Hw->DpPumpTickEvent, IO_SOUND_INCREMENT, FALSE);
+        UnlockMutex(&Hw->CtrlLock);
+        return STATUS_SUCCESS;
+    }
+
+    /* Clean up any stale graph if pump already exited on keepalive expiration */
+    if (Hw->DpGraphOpen || InterlockedCompareExchange(&Hw->DpPumpRunning, 0L, 0L) != 0L) {
+        DpTeardownGraphLocked(Hw);
+    }
+
     if (!qaud_shared_res_acquire(&Hw->LpassCoreRes, QAUD_RES_CLIENT_DP_PLAYBACK, QaudLpassCoreEnableCb, Hw)) {
         QcomAudLogFmt("[DP-AUD] PRM LPASS_CORE acquire failed\r\n");
         QcomAudLogFlush();
@@ -8192,7 +8343,9 @@ NTSTATUS QcomAudHwDpStartStream(QCOM_AUD_HW *Hw) {
 #endif
 
     KeClearEvent(&Hw->DpPumpStopEvent);
-    InterlockedExchange(&Hw->DpStreamStopReq, 0);
+    KeClearEvent(&Hw->DpStreamQuiescedEvent);
+    InterlockedExchange(&Hw->DpStreamStopReq, 0L);
+    InterlockedExchange(&Hw->DpTeardownPending, 0L);
     {
         KIRQL irql;
         LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
@@ -8200,7 +8353,8 @@ NTSTATUS QcomAudHwDpStartStream(QCOM_AUD_HW *Hw) {
         Hw->DpLastDoneQpc = nowQpc;
         KeReleaseSpinLock(&Hw->DpPosLock, irql);
     }
-    InterlockedExchange(&Hw->DpStreamActive, 1);
+    InterlockedExchange(&Hw->DpStreamActive, 1L);
+    InterlockedExchange(&Hw->DpPumpRunning, 1L);
     KeSetEvent(&Hw->DpPumpWakeEvent, IO_SOUND_INCREMENT, FALSE);
 
     UnlockMutex(&Hw->CtrlLock);
@@ -8211,42 +8365,44 @@ VOID QcomAudHwDpStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
     if (!Hw) return;
     LockMutex(&Hw->CtrlLock);
 
-    if (InterlockedCompareExchange(&Hw->DpStreamActive, 0, 0)) {
-        InterlockedExchange(&Hw->DpStreamStopReq, 1);
-        KeSetEvent(&Hw->DpPumpStopEvent, IO_SOUND_INCREMENT, FALSE);
-        if (Hw->DpPumpThreadObj) {
+    LONGLONG nowQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    InterlockedExchange64(&Hw->DpIdleSinceQpc, nowQpc);
+
+    if (InterlockedCompareExchange(&Hw->DpStreamActive, 0L, 0L) != 0L) {
+        InterlockedExchange(&Hw->DpStreamActive, 0L);
+        KeSetEvent(&Hw->DpPumpTickEvent, IO_SOUND_INCREMENT, FALSE);
+        if (Hw->DpPumpThreadObj && InterlockedCompareExchange(&Hw->DpPumpRunning, 0L, 0L) != 0L) {
             LARGE_INTEGER timeout; timeout.QuadPart = -500LL * 10000LL;
-            KeWaitForSingleObject(&Hw->DpPumpIdleEvent, Executive, KernelMode, FALSE, &timeout);
+            KeWaitForSingleObject(&Hw->DpStreamQuiescedEvent, Executive, KernelMode, FALSE, &timeout);
         }
-        InterlockedExchange(&Hw->DpStreamActive, 0);
     }
 
-    if (Hw->DpGraphOpen) {
-        ArStopAndCloseDpGraph(&Hw->Glink, Hw->DpMemHandle);
-        Hw->DpMemHandle = 0U;
-        Hw->DpGraphOpen = FALSE;
-        for (int i = 0; i < 10; i++) { GlinkPollOnce(&Hw->Glink); SleepMs(2U); }
+    int hold = qcomaud_dp_keepalive_should_hold(
+        InterlockedCompareExchange(&Hw->DpJackConnected, 0L, 0L) != 0L ? 1 : 0,
+        InterlockedCompareExchange(&Hw->DisplayOff, 0L, 0L) != 0L ? 1 : 0,
+        InterlockedCompareExchange(&Hw->DpForceTeardown, 0L, 0L) != 0L ? 1 : 0,
+        Hw->DpIdleHoldSec,
+        0ULL
+    );
+    if (!hold) {
+        DpTeardownGraphLocked(Hw);
     }
-
-    qaud_shared_res_release(&Hw->SmmuRes, QAUD_RES_CLIENT_DP_PLAYBACK, QaudSmmuDisableCb, Hw);
-    qaud_shared_res_release(&Hw->LpassCoreRes, QAUD_RES_CLIENT_DP_PLAYBACK, QaudLpassCoreDisableCb, Hw);
 
     if (ResetPosition) {
         KIRQL irql;
         KeAcquireSpinLock(&Hw->DpPosLock, &irql);
         Hw->DpCompletedBytes   = 0;
         Hw->DpLastReportedPlay = 0;
-        Hw->DpLastDoneQpc      = KeQueryPerformanceCounter(NULL).QuadPart;
+        Hw->DpLastDoneQpc      = nowQpc;
         KeReleaseSpinLock(&Hw->DpPosLock, irql);
         Hw->DpNextSubmitOff = 0U;
-        Hw->DpStageSlotIdx  = 0U;
     } else {
         KIRQL irql;
         LONGLONG curBytes = 0;
         KeAcquireSpinLock(&Hw->DpPosLock, &irql);
         curBytes = (Hw->DpCompletedBytes > 0) ? Hw->DpCompletedBytes : 0;
         Hw->DpLastReportedPlay = curBytes;
-        Hw->DpLastDoneQpc      = KeQueryPerformanceCounter(NULL).QuadPart;
+        Hw->DpLastDoneQpc      = nowQpc;
         KeReleaseSpinLock(&Hw->DpPosLock, irql);
         if (Hw->DpRingSize > 0U) {
             uint32_t alignedOff = (uint32_t)((ULONGLONG)curBytes % (ULONGLONG)Hw->DpRingSize);
@@ -8257,6 +8413,8 @@ VOID QcomAudHwDpStopStream(QCOM_AUD_HW *Hw, BOOLEAN ResetPosition) {
         } else {
             Hw->DpNextSubmitOff = 0U;
         }
+    }
+    if (!Hw->DpGraphOpen) {
         Hw->DpStageSlotIdx = 0U;
     }
 
