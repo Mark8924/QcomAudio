@@ -21,8 +21,9 @@
  * Caller MUST hold Hw->CtrlLock across all acquire/release transitions.
  */
 
-#define QAUD_RES_CLIENT_PLAYBACK (1U << 0)
-#define QAUD_RES_CLIENT_CAPTURE  (1U << 1)
+#define QAUD_RES_CLIENT_PLAYBACK    (1U << 0)
+#define QAUD_RES_CLIENT_CAPTURE     (1U << 1)
+#define QAUD_RES_CLIENT_DP_PLAYBACK (1U << 2)
 
 typedef int (*QAUD_RES_OP_FN)(void *ctx);
 

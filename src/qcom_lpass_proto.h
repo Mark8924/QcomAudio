@@ -343,4 +343,124 @@ QCOMAUD_INLINE uint32_t qcomaud_cs35l43_amp_ctrl(int32_t fixed_db_q16, int muted
     return QCOMAUD_CS35L43_AMP_CTRL_BASE | (vol11 << 3);
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * 8. DisplayPort Audio (SM8550 DP0) AudioReach IDs, Alt-Mode HPD Predicate & Q15 PCM Scaling
+ *    [LNX] sound/soc/qcom/qdsp6/audioreach.{c,h} + q6apm-lpass-dais.c
+ * ------------------------------------------------------------------------------------------- */
+#define QCOMAUD_AR_MODULE_ID_DISPLAY_PORT_SINK    0x07001069u
+#define QCOMAUD_AR_PARAM_ID_DISPLAY_PORT_INTF_CFG 0x08001154u
+#define QCOMAUD_DP_VOL_MIN_DB_Q16                 (-102 * 65536)
+#define QCOMAUD_DP_VOL_MAX_DB_Q16                 (0)
+#define QCOMAUD_DP_GAIN_UNITY_Q15                 32768u
+
+/* Decode WINSHENG_DP_ALTMODE_PACK: connected when magic==0x5A, hpd==1, and mux>=2 (DP4LN/USB3+DP). */
+QCOMAUD_INLINE int qcomaud_dp_altmode_is_connected(uint32_t packed)
+{
+    uint32_t magic = (packed >> 24) & 0xFFu;
+    uint32_t hpd   = (packed >> 16) & 1u;
+    uint32_t mux   = (packed >> 6)  & 0xFu;
+    return (magic == 0x5Au && hpd != 0u && mux >= 2u) ? 1 : 0;
+}
+
+/* Convert Windows Q16 dB (-102.0..0.0 dB) + mute flag to Q15 linear gain [0..32768] (zero FP). */
+QCOMAUD_INLINE uint16_t qcomaud_dp_vol_q16_to_q15(int32_t fixed_db_q16, int muted)
+{
+    /* Exact round(32768 * 10^(-dB / 20)) for integer attenuation 0..102 dB */
+    static const uint16_t kDbAttenQ15[103] = {
+        32768u, 29205u, 26029u, 23198u, 20675u, 18427u, 16423u, 14637u,
+        13045u, 11627u, 10362u,  9235u,  8231u,  7336u,  6538u,  5827u,
+         5193u,  4629u,  4125u,  3677u,  3277u,  2920u,  2603u,  2320u,
+         2068u,  1843u,  1642u,  1464u,  1305u,  1163u,  1036u,   924u,
+          823u,   734u,   654u,   583u,   519u,   463u,   413u,   368u,
+          328u,   292u,   260u,   232u,   207u,   184u,   164u,   146u,
+          130u,   116u,   104u,    92u,    82u,    73u,    65u,    58u,
+           52u,    46u,    41u,    37u,    33u,    29u,    26u,    23u,
+           21u,    18u,    16u,    15u,    13u,    12u,    10u,     9u,
+            8u,     7u,     7u,     6u,     5u,     5u,     4u,     4u,
+            3u,     3u,     3u,     2u,     2u,     2u,     2u,     1u,
+            1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
+            0u,     0u,     0u,     0u,     0u,     0u,     0u
+    };
+    uint32_t atten_q16, whole, frac, hi, lo, interp;
+    if (muted != 0 || fixed_db_q16 <= QCOMAUD_DP_VOL_MIN_DB_Q16) {
+        return 0u;
+    }
+    if (fixed_db_q16 >= QCOMAUD_DP_VOL_MAX_DB_Q16) {
+        return (uint16_t)QCOMAUD_DP_GAIN_UNITY_Q15;
+    }
+    atten_q16 = (uint32_t)(-fixed_db_q16);
+    whole     = atten_q16 >> 16;
+    frac      = atten_q16 & 0xFFFFu;
+    if (whole >= 102u) {
+        return 0u;
+    }
+    hi = (uint32_t)kDbAttenQ15[whole];
+    lo = (uint32_t)kDbAttenQ15[whole + 1u];
+    interp = hi - (((hi - lo) * frac + 32768u) >> 16);
+    return (uint16_t)interp;
+}
+
+/* Scale interleaved 16-bit stereo PCM frames by Q15 per-channel gains [0..32768]. */
+QCOMAUD_INLINE void qcomaud_dp_scale_stereo_pcm16(
+    uint8_t       *dst,
+    const uint8_t *src,
+    uint32_t       bytes,
+    uint16_t       gain_l_q15,
+    uint16_t       gain_r_q15
+) {
+    uint32_t frames, i;
+    if (!dst || !src || bytes == 0u) return;
+    if (gain_l_q15 == 0u && gain_r_q15 == 0u) {
+        for (i = 0u; i < bytes; i++) dst[i] = 0u;
+        return;
+    }
+    if (gain_l_q15 >= (uint16_t)QCOMAUD_DP_GAIN_UNITY_Q15 &&
+        gain_r_q15 >= (uint16_t)QCOMAUD_DP_GAIN_UNITY_Q15) {
+        for (i = 0u; i < bytes; i++) dst[i] = src[i];
+        return;
+    }
+    frames = bytes / 4u;
+    for (i = 0u; i < frames; i++) {
+        uint32_t off = i * 4u;
+        int16_t sl = (int16_t)((uint16_t)src[off + 0u] | ((uint16_t)src[off + 1u] << 8));
+        int16_t sr = (int16_t)((uint16_t)src[off + 2u] | ((uint16_t)src[off + 3u] << 8));
+        int32_t ol = ((int32_t)sl * (int32_t)gain_l_q15) >> 15;
+        int32_t or_ = ((int32_t)sr * (int32_t)gain_r_q15) >> 15;
+        if (ol > 32767) ol = 32767; else if (ol < -32768) ol = -32768;
+        if (or_ > 32767) or_ = 32767; else if (or_ < -32768) or_ = -32768;
+        dst[off + 0u] = (uint8_t)((uint16_t)ol & 0xFFu);
+        dst[off + 1u] = (uint8_t)(((uint16_t)ol >> 8) & 0xFFu);
+        dst[off + 2u] = (uint8_t)((uint16_t)or_ & 0xFFu);
+        dst[off + 3u] = (uint8_t)(((uint16_t)or_ >> 8) & 0xFFu);
+    }
+    for (i = frames * 4u; i < bytes; i++) {
+        dst[i] = 0u;
+    }
+}
+
+/* DisplayPort Audio silent keepalive hold policy.
+ * Prevents DP/HDMI monitors (e.g. LG HDR 4K) from putting their audio DAC into deep sleep
+ * between pauses/chimes (4-5s re-lock blackout), while tearing down immediately on DP unplug,
+ * display-off (Modern Standby), shutdown, or optional idle timeout.
+ *   hold_sec == 0          : disabled (immediate ADSP graph teardown on stream stop)
+ *   hold_sec == 0xFFFFFFFF : hold while DP jack connected && display on
+ *   hold_sec > 0           : hold up to hold_sec seconds while DP jack connected && display on */
+#define QCOMAUD_DP_IDLE_HOLD_INFINITE 0xFFFFFFFFu
+
+QCOMAUD_INLINE int qcomaud_dp_keepalive_should_hold(
+    int      jack_connected,
+    int      display_off,
+    int      force_teardown,
+    uint32_t hold_sec,
+    uint64_t idle_elapsed_ms
+) {
+    if (!jack_connected || display_off || force_teardown || hold_sec == 0u) {
+        return 0;
+    }
+    if (hold_sec == QCOMAUD_DP_IDLE_HOLD_INFINITE) {
+        return 1;
+    }
+    return (idle_elapsed_ms < ((uint64_t)hold_sec * 1000ULL)) ? 1 : 0;
+}
+
 #endif /* QCOMAUD_LPASS_PROTO_H */
