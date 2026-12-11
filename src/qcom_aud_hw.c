@@ -18,6 +18,7 @@
 
 #include "qcom_lpass_proto.h"
 #include "cirrus_fw.h"
+#include "qcom_spk_eq.h"
 #include "qcom_battmgr_mipps.h"
 #include "qcom_qrtr_servloc.h"
 #include "qcom_tftp_qrtr.h"
@@ -840,6 +841,9 @@ struct _QCOM_AUD_HW {
     uint32_t            MemHandle;
     ULONG               CaptureProbeMode;
     ULONG               InspectSpkProtFw;
+    ULONG               SpeakerEqMode;
+    ULONG               TweeterGainTrimDb;
+    QCOMAUD_SPK_EQ_STATE SpkEq;
     ULONG               UcsiStartDelayMs;
     ULONG               FgInitDelayMs;
     ULONG               ChargeLimitPct;
@@ -3720,6 +3724,8 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
     ULONG upCount = 0;
 
     InspectCs35l43SpkProtFwLocked(Hw);
+    Hw->SpeakerEqMode     = QcomAudReadRegDword(L"SpeakerEqMode", Hw->SpeakerEqMode);
+    Hw->TweeterGainTrimDb = QcomAudReadRegDword(L"TweeterGainTrimDb", Hw->TweeterGainTrimDb);
 
     for (int ch = 0; ch < 2; ch++) {
         volatile uint8_t *se = buses[ch];
@@ -3761,7 +3767,8 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_ASP_DATA_CTRL5, 0x3FU, 16U);
             err |= CsWriteReg32(se, a, CS35L43_ASP_ENABLES1, 1U << 16);
             err |= CsWriteReg32(se, a, CS35L43_DACPCM1_INPUT, 0x08U);
-            err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), CS35L43_AMP_GAIN_MAINLINE);
+            uint32_t ampGainReg = qcomaud_cs35l43_amp_gain_reg(ch, a, Hw->SpeakerEqMode, Hw->TweeterGainTrimDb);
+            err |= CsUpdateBits32(se, a, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), ampGainReg);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_1, 0xFFFFFFFFU);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_2, 0xFFFFFFFFU);
             (void)CsWriteReg32(se, a, CS35L43_IRQ1_EINT_4, 0xFFFFFFFFU);
@@ -3775,7 +3782,8 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
             err |= CsUpdateBits32(se, a, CS35L43_BLOCK_ENABLES, 0x01U, 0x01U);
             SleepMs(4U);
             err |= CsWriteReg32(se, a, CS35L43_AMP_CTRL, ComputeCsAmpCtrl(Hw->VolFixedDb[ch], Hw->Muted[ch]));
-            QcomAudLogFmt("[CS35L43 bus%d @0x%02x] up err=0x%x\r\n", ch, a, err);
+            QcomAudLogFmt("[CS35L43 bus%d @0x%02x] up gain=0x%x eq=%u err=0x%x\r\n",
+                          ch, a, ampGainReg, Hw->SpeakerEqMode, err);
             if (err == 0U) upCount++;
         }
     }
@@ -3852,8 +3860,13 @@ static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
         if (ringOff + sz > Hw->RingSize) {
             ringOff = 0U;
         }
-        /* Copy WaveRT PCM into dedicated ADSP staging slot so RingVa is immediately free for AudioDG */
-        RtlCopyMemory(dst, Hw->RingVa + ringOff, sz);
+        /* Copy WaveRT PCM into dedicated ADSP staging slot with PixelOS speaker linearization EQ */
+        qcomaud_spk_eq_process_s16_stereo(
+            &Hw->SpkEq,
+            (int16_t *)dst,
+            (const int16_t *)(Hw->RingVa + ringOff),
+            (size_t)(sz / 4U),
+            Hw->SpeakerEqMode);
     }
     /* Clean CPU D-cache lines for this staging slot to PoC so non-coherent ADSP DMA sees fresh PCM */
     QcomCleanCacheRange(dst, sz);
@@ -6045,6 +6058,9 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     hw->DpMuted[1]       = 0;
     hw->DpJackConnected  = 0;
     hw->DpIdleHoldSec    = QcomAudReadRegDword(L"DpAudioIdleHoldSec", QCOMAUD_DP_IDLE_HOLD_INFINITE);
+    hw->SpeakerEqMode     = QcomAudReadRegDword(L"SpeakerEqMode", QCOMAUD_SPK_EQ_MODE_PIXELOS);
+    hw->TweeterGainTrimDb = QcomAudReadRegDword(L"TweeterGainTrimDb", QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB);
+    qcomaud_spk_eq_reset(&hw->SpkEq);
     hw->DpPumpTimer = ExAllocateTimer(QcomAudPumpTimerCb, &hw->DpPumpTickEvent, EX_TIMER_HIGH_RESOLUTION);
     if (hw->DpPumpTimer) {
         hw->DpPumpHighResTimer = TRUE;
@@ -6726,6 +6742,7 @@ NTSTATUS QcomAudHwStartStream(QCOM_AUD_HW *Hw) {
 #endif
 
     /* 7. Launch real-time pump loop (zero blocking I/O after StreamActive=1!) */
+    qcomaud_spk_eq_reset(&Hw->SpkEq);
     KeClearEvent(&Hw->PumpStopEvent);
     InterlockedExchange(&Hw->StreamStopReq, 0);
     {
