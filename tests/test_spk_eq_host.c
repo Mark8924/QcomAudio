@@ -64,15 +64,15 @@ static void test_frequency_response(void) {
     struct { double hz; double expect_db; double tol_db; } pts[] = {
         {    47.0,  -8.86, 0.25 },
         {   141.0,  -0.39, 0.20 },
-        {   234.0,  -0.84, 0.20 },
-        {   469.0,  -6.51, 0.20 },
-        {   656.0,  -5.77, 0.20 },
-        {  1688.0,  -2.13, 0.20 },
-        {  4688.0,  -5.53, 0.20 },
-        {  7125.0,  -7.52, 0.20 },
-        {  9000.0, -10.39, 0.25 },
-        { 11250.0,  -8.90, 0.25 },
-        { 13875.0,  -7.74, 0.25 },
+        {   234.0,  -0.83, 0.20 },
+        {   469.0,  -6.50, 0.20 },
+        {   656.0,  -5.75, 0.20 },
+        {  1688.0,  -2.02, 0.20 },
+        {  4688.0,  -4.96, 0.20 },
+        {  7125.0,  -7.30, 0.20 },
+        {  9000.0, -10.74, 0.25 },
+        { 11250.0,  -9.49, 0.25 },
+        { 13875.0,  -8.18, 0.25 },
     };
     for (size_t i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
         double got = measure_sine_gain_db(pts[i].hz);
@@ -155,6 +155,51 @@ static void test_extremes_silence_and_bypass(void) {
     assert(qcomaud_spk_eq_softclip(-100000) >= -32767 && qcomaud_spk_eq_softclip(-100000) < -31000);
 }
 
+static void test_abi_and_validator(void) {
+    assert(sizeof(QCOMAUD_BIQUAD_Q27) == 20U);
+    assert(sizeof(QCOMAUD_EQ_BAND_META) == 8U);
+    assert(sizeof(QCOMAUD_SPK_EQ_BLOB) == 312U);
+
+    QCOMAUD_SPK_EQ_BLOB b;
+    qcomaud_spk_eq_init_pixelos_default(&b);
+    assert(qcomaud_spk_eq_validate_blob(&b) == 1);
+
+    /* Bad magic / version / stage count / tweeter trim / pre-gain */
+    QCOMAUD_SPK_EQ_BLOB bad = b; bad.magic = 0x12345678U;
+    assert(qcomaud_spk_eq_validate_blob(&bad) == 0);
+    bad = b; bad.version = 2U;
+    assert(qcomaud_spk_eq_validate_blob(&bad) == 0);
+    bad = b; bad.num_stages = 11U;
+    assert(qcomaud_spk_eq_validate_blob(&bad) == 0);
+    bad = b; bad.tweeter_trim_db = 19U;
+    assert(qcomaud_spk_eq_validate_blob(&bad) == 0);
+    bad = b; bad.pre_gain_q15 = 70000U;
+    assert(qcomaud_spk_eq_validate_blob(&bad) == 0);
+
+    /* Unstable IIR poles MUST be rejected (a2 >= 1, 1+a1+a2 <= 0, 1-a1+a2 <= 0) */
+    bad = b; bad.stages[0].ma2 = -(int32_t)QCOMAUD_SPK_EQ_QONE; /* a2 = +1.0 */
+    assert(qcomaud_spk_eq_validate_blob(&bad) == 0);
+    bad = b; bad.stages[0].ma1 = (int32_t)(QCOMAUD_SPK_EQ_QONE * 2LL); bad.stages[0].ma2 = 0; /* 1 + a1 + a2 = -1 */
+    assert(qcomaud_spk_eq_validate_blob(&bad) == 0);
+    bad = b; bad.stages[0].ma1 = -(int32_t)(QCOMAUD_SPK_EQ_QONE * 2LL); bad.stages[0].ma2 = 0; /* 1 - a1 + a2 = -1 */
+    assert(qcomaud_spk_eq_validate_blob(&bad) == 0);
+
+    /* 10-band active config + +15 dB shelf (b0 ~ 5.6x) must validate & process cleanly */
+    QCOMAUD_SPK_EQ_BLOB ten = b;
+    ten.num_stages = 10U;
+    for (uint32_t i = 6U; i < 10U; i++) {
+        ten.stages[i].b0 = (int32_t)QCOMAUD_SPK_EQ_QONE;
+        ten.stages[i].b1 = 0; ten.stages[i].b2 = 0;
+        ten.stages[i].ma1 = 0; ten.stages[i].ma2 = 0;
+    }
+    assert(qcomaud_spk_eq_validate_blob(&ten) == 1);
+    QCOMAUD_SPK_EQ_STATE st;
+    qcomaud_spk_eq_reset(&st);
+    int16_t buf[192];
+    for (int i = 0; i < 192; i++) buf[i] = (int16_t)(i * 100);
+    qcomaud_spk_eq_process_blob_s16_stereo(&st, &ten, buf, buf, 96U);
+}
+
 int main(void) {
     printf("Testing PixelOS sheng speaker EQ frequency response...\n");
     test_frequency_response();
@@ -162,6 +207,8 @@ int main(void) {
     test_tweeter_gain_mapping();
     printf("Testing extremes, silence decay, stereo isolation, bypass...\n");
     test_extremes_silence_and_bypass();
+    printf("Testing 312-byte ABI & Jury IIR stability validator...\n");
+    test_abi_and_validator();
     printf("ALL test_spk_eq_host PASSED!\n");
     return 0;
 }

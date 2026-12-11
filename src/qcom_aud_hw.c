@@ -461,6 +461,65 @@ static ULONG QcomAudReadRegDword(PCWSTR ValName, ULONG DefaultVal) {
     return val;
 }
 
+static BOOLEAN QcomAudLoadEqBlobFromReg(QCOMAUD_SPK_EQ_BLOB *OutBlob) {
+    UNICODE_STRING uk, uv;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hk = NULL;
+    UCHAR kvBuf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(QCOMAUD_SPK_EQ_BLOB) + 16U];
+    ULONG rlen = 0U;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !OutBlob) {
+        return FALSE;
+    }
+    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomAudio\\Parameters");
+    InitializeObjectAttributes(&oa, &uk, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&hk, KEY_READ, &oa))) {
+        return FALSE;
+    }
+    BOOLEAN ok = FALSE;
+    RtlInitUnicodeString(&uv, L"SpeakerEqConfig");
+    if (NT_SUCCESS(ZwQueryValueKey(hk, &uv, KeyValuePartialInformation, kvBuf, sizeof(kvBuf), &rlen))) {
+        KEY_VALUE_PARTIAL_INFORMATION *kv = (KEY_VALUE_PARTIAL_INFORMATION *)kvBuf;
+        if (kv->Type == REG_BINARY && kv->DataLength == sizeof(QCOMAUD_SPK_EQ_BLOB)) {
+            QCOMAUD_SPK_EQ_BLOB tmp;
+            RtlCopyMemory(&tmp, kv->Data, sizeof(tmp));
+            if (qcomaud_spk_eq_validate_blob(&tmp)) {
+                *OutBlob = tmp;
+                ok = TRUE;
+            }
+        }
+    }
+    ZwClose(hk);
+    return ok;
+}
+
+static VOID QcomAudSaveEqBlobToReg(const QCOMAUD_SPK_EQ_BLOB *Blob) {
+    UNICODE_STRING uk, uv;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hk = NULL;
+    ULONG disp = 0U;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !Blob) {
+        return;
+    }
+    RtlInitUnicodeString(&uk, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\QcomAudio\\Parameters");
+    InitializeObjectAttributes(&oa, &uk, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ZwCreateKey(&hk, KEY_WRITE, &oa, 0U, NULL, REG_OPTION_NON_VOLATILE, &disp))) {
+        return;
+    }
+    QCOMAUD_SPK_EQ_BLOB clean = *Blob;
+    clean.flags &= ~QCOMAUD_SPK_EQ_FLAG_PERSIST;
+    RtlInitUnicodeString(&uv, L"SpeakerEqConfig");
+    (void)ZwSetValueKey(hk, &uv, 0U, REG_BINARY, &clean, sizeof(clean));
+    ULONG modeVal = clean.mode;
+    RtlInitUnicodeString(&uv, L"SpeakerEqMode");
+    (void)ZwSetValueKey(hk, &uv, 0U, REG_DWORD, &modeVal, sizeof(modeVal));
+    ULONG trimVal = clean.tweeter_trim_db;
+    RtlInitUnicodeString(&uv, L"TweeterGainTrimDb");
+    (void)ZwSetValueKey(hk, &uv, 0U, REG_DWORD, &trimVal, sizeof(trimVal));
+    ZwClose(hk);
+}
+
 static volatile uint8_t *MapIo(uint64_t pa, SIZE_T sz) {
     PHYSICAL_ADDRESS p; p.QuadPart = (LONGLONG)pa;
     return (volatile uint8_t *)MmMapIoSpaceEx(p, sz, PAGE_READWRITE | PAGE_NOCACHE);
@@ -843,6 +902,8 @@ struct _QCOM_AUD_HW {
     ULONG               InspectSpkProtFw;
     ULONG               SpeakerEqMode;
     ULONG               TweeterGainTrimDb;
+    KSPIN_LOCK          EqLock;
+    QCOMAUD_SPK_EQ_BLOB EqCfg;
     QCOMAUD_SPK_EQ_STATE SpkEq;
     ULONG               UcsiStartDelayMs;
     ULONG               FgInitDelayMs;
@@ -3611,6 +3672,18 @@ static uint32_t ComputeCsAmpCtrl(LONG fixedDb, BOOLEAN muted) {
     return qcomaud_cs35l43_amp_ctrl((int32_t)fixedDb, muted ? 1 : 0);
 }
 
+static VOID CsApplyTweeterGainLocked(QCOM_AUD_HW *Hw, ULONG Mode, ULONG TrimDb) {
+    if (!Hw || !Hw->AmpsPowered) return;
+    if (Hw->SeTop) {
+        uint32_t regTlh = qcomaud_cs35l43_amp_gain_reg(0, 0x41U, Mode, TrimDb);
+        (void)CsUpdateBits32(Hw->SeTop, 0x41U, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), regTlh);
+    }
+    if (Hw->Se6) {
+        uint32_t regBlh = qcomaud_cs35l43_amp_gain_reg(1, 0x40U, Mode, TrimDb);
+        (void)CsUpdateBits32(Hw->Se6, 0x40U, CS35L43_AMP_GAIN, (1U << 10) | (0x1FU << 5), regBlh);
+    }
+}
+
 static VOID CsApplyChannelVolumeLocked(QCOM_AUD_HW *Hw, int ch) {
     if (!Hw->AmpsPowered) return;
     volatile uint8_t *bus = (ch == 0) ? Hw->SeTop : Hw->Se6;
@@ -3724,8 +3797,17 @@ static BOOLEAN InitCs35l43PairLocked(QCOM_AUD_HW *Hw) {
     ULONG upCount = 0;
 
     InspectCs35l43SpkProtFwLocked(Hw);
-    Hw->SpeakerEqMode     = QcomAudReadRegDword(L"SpeakerEqMode", Hw->SpeakerEqMode);
-    Hw->TweeterGainTrimDb = QcomAudReadRegDword(L"TweeterGainTrimDb", Hw->TweeterGainTrimDb);
+    ULONG eqMode = QCOMAUD_SPK_EQ_MODE_ACTIVE;
+    ULONG twTrim = QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB;
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&Hw->EqLock, &irql);
+        eqMode = Hw->EqCfg.mode;
+        twTrim = Hw->EqCfg.tweeter_trim_db;
+        KeReleaseSpinLock(&Hw->EqLock, irql);
+    }
+    Hw->SpeakerEqMode     = eqMode;
+    Hw->TweeterGainTrimDb = twTrim;
 
     for (int ch = 0; ch < 2; ch++) {
         volatile uint8_t *se = buses[ch];
@@ -3860,13 +3942,20 @@ static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
         if (ringOff + sz > Hw->RingSize) {
             ringOff = 0U;
         }
-        /* Copy WaveRT PCM into dedicated ADSP staging slot with PixelOS speaker linearization EQ */
-        qcomaud_spk_eq_process_s16_stereo(
+        /* Copy WaveRT PCM into dedicated ADSP staging slot with live 10-band PixelOS/user speaker EQ */
+        QCOMAUD_SPK_EQ_BLOB eqSnap;
+        {
+            KIRQL irql;
+            KeAcquireSpinLock(&Hw->EqLock, &irql);
+            eqSnap = Hw->EqCfg;
+            KeReleaseSpinLock(&Hw->EqLock, irql);
+        }
+        qcomaud_spk_eq_process_blob_s16_stereo(
             &Hw->SpkEq,
+            &eqSnap,
             (int16_t *)dst,
             (const int16_t *)(Hw->RingVa + ringOff),
-            (size_t)(sz / 4U),
-            Hw->SpeakerEqMode);
+            (size_t)(sz / 4U));
     }
     /* Clean CPU D-cache lines for this staging slot to PoC so non-coherent ADSP DMA sees fresh PCM */
     QcomCleanCacheRange(dst, sz);
@@ -6026,6 +6115,7 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     KeInitializeMutex(&hw->GlinkLock, 0U);
     KeInitializeSpinLock(&hw->EventLock);
     KeInitializeSpinLock(&hw->PosLock);
+    KeInitializeSpinLock(&hw->EqLock);
     KeInitializeSpinLock(&hw->BattSnapLock);
     KeInitializeEvent(&hw->PumpWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&hw->PumpTickEvent, SynchronizationEvent, FALSE);
@@ -6058,8 +6148,17 @@ NTSTATUS QcomAudHwCreate(QCOM_AUD_HW **OutHw) {
     hw->DpMuted[1]       = 0;
     hw->DpJackConnected  = 0;
     hw->DpIdleHoldSec    = QcomAudReadRegDword(L"DpAudioIdleHoldSec", QCOMAUD_DP_IDLE_HOLD_INFINITE);
-    hw->SpeakerEqMode     = QcomAudReadRegDword(L"SpeakerEqMode", QCOMAUD_SPK_EQ_MODE_PIXELOS);
-    hw->TweeterGainTrimDb = QcomAudReadRegDword(L"TweeterGainTrimDb", QCOMAUD_CS35L43_TWEETER_TRIM_DEFAULT_DB);
+    if (!QcomAudLoadEqBlobFromReg(&hw->EqCfg)) {
+        qcomaud_spk_eq_init_pixelos_default(&hw->EqCfg);
+        ULONG regMode = QcomAudReadRegDword(L"SpeakerEqMode", hw->EqCfg.mode);
+        ULONG regTrim = QcomAudReadRegDword(L"TweeterGainTrimDb", hw->EqCfg.tweeter_trim_db);
+        hw->EqCfg.mode = (regMode != 0U) ? QCOMAUD_SPK_EQ_MODE_ACTIVE : QCOMAUD_SPK_EQ_MODE_BYPASS;
+        hw->EqCfg.tweeter_trim_db = (regTrim > QCOMAUD_CS35L43_TWEETER_TRIM_MAX_DB)
+                                  ? QCOMAUD_CS35L43_TWEETER_TRIM_MAX_DB
+                                  : regTrim;
+    }
+    hw->SpeakerEqMode     = hw->EqCfg.mode;
+    hw->TweeterGainTrimDb = hw->EqCfg.tweeter_trim_db;
     qcomaud_spk_eq_reset(&hw->SpkEq);
     hw->DpPumpTimer = ExAllocateTimer(QcomAudPumpTimerCb, &hw->DpPumpTickEvent, EX_TIMER_HIGH_RESOLUTION);
     if (hw->DpPumpTimer) {
@@ -8554,4 +8653,69 @@ VOID QcomAudHwDpSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted) {
     } else if (Channel == 0 || Channel == 1) {
         InterlockedExchange(&Hw->DpMuted[Channel], m);
     }
+}
+
+/* ============================================================================
+ * Live 10-Band Speaker Parametric EQ & CS35L43 Tweeter Hardware Balance API
+ * ========================================================================== */
+NTSTATUS QcomAudHwGetSpeakerEq(QCOM_AUD_HW *Hw, QCOMAUD_SPK_EQ_BLOB *OutBlob) {
+    if (!Hw || !OutBlob) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    KIRQL irql;
+    KeAcquireSpinLock(&Hw->EqLock, &irql);
+    *OutBlob = Hw->EqCfg;
+    KeReleaseSpinLock(&Hw->EqLock, irql);
+    OutBlob->flags &= ~QCOMAUD_SPK_EQ_FLAG_PERSIST;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS QcomAudHwSetSpeakerEq(QCOM_AUD_HW *Hw, const QCOMAUD_SPK_EQ_BLOB *InBlob) {
+    if (!Hw || !InBlob) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!qcomaud_spk_eq_validate_blob(InBlob)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    BOOLEAN persist = ((InBlob->flags & QCOMAUD_SPK_EQ_FLAG_PERSIST) != 0U) ? TRUE : FALSE;
+    QCOMAUD_SPK_EQ_BLOB clean = *InBlob;
+    clean.flags &= ~QCOMAUD_SPK_EQ_FLAG_PERSIST;
+
+    ULONG prevMode = 0U, prevTrim = 0U;
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&Hw->EqLock, &irql);
+        prevMode = Hw->EqCfg.mode;
+        prevTrim = Hw->EqCfg.tweeter_trim_db;
+        Hw->EqCfg = clean;
+        Hw->SpeakerEqMode = clean.mode;
+        Hw->TweeterGainTrimDb = clean.tweeter_trim_db;
+        KeReleaseSpinLock(&Hw->EqLock, irql);
+    }
+
+    if (prevMode != clean.mode || prevTrim != clean.tweeter_trim_db) {
+        LockMutex(&Hw->I2cLock);
+        CsApplyTweeterGainLocked(Hw, clean.mode, clean.tweeter_trim_db);
+        UnlockMutex(&Hw->I2cLock);
+    }
+
+    if (persist) {
+        QcomAudSaveEqBlobToReg(&clean);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS QcomAudHwResetSpeakerEq(QCOM_AUD_HW *Hw, QCOMAUD_SPK_EQ_BLOB *OutBlob) {
+    if (!Hw) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    QCOMAUD_SPK_EQ_BLOB def;
+    qcomaud_spk_eq_init_pixelos_default(&def);
+    def.flags |= QCOMAUD_SPK_EQ_FLAG_PERSIST;
+    NTSTATUS st = QcomAudHwSetSpeakerEq(Hw, &def);
+    if (NT_SUCCESS(st) && OutBlob) {
+        (void)QcomAudHwGetSpeakerEq(Hw, OutBlob);
+    }
+    return st;
 }

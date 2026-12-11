@@ -80,10 +80,15 @@ static const GUID g_GuidFmtAudio     = { STATIC_KSDATAFORMAT_TYPE_AUDIO };
 static const GUID g_GuidSpecWfx      = { STATIC_KSDATAFORMAT_SPECIFIER_WAVEFORMATEX };
 static const GUID g_GuidWildcard     = { 0x00000000, 0x0000, 0x0000, { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } };
 
-/* Global hardware engine & chained PortCls PnP/Unload handlers */
-static QCOM_AUD_HW      *g_Hw           = NULL;
-static PDRIVER_DISPATCH g_PcPnpDispatch = NULL;
-static PDRIVER_UNLOAD   g_PcUnload      = NULL;
+/* Global hardware engine & chained PortCls PnP/Unload/Control handlers */
+static QCOM_AUD_HW      *g_Hw                    = NULL;
+static PDEVICE_OBJECT    g_EqCtlDev              = NULL;
+static PDRIVER_DISPATCH  g_PcPnpDispatch         = NULL;
+static PDRIVER_DISPATCH  g_PcCreateDispatch      = NULL;
+static PDRIVER_DISPATCH  g_PcCloseDispatch       = NULL;
+static PDRIVER_DISPATCH  g_PcCleanupDispatch     = NULL;
+static PDRIVER_DISPATCH  g_PcDevCtlDispatch      = NULL;
+static PDRIVER_UNLOAD    g_PcUnload              = NULL;
 static LONG             g_RingLogCnt    = 0;
 static LONG             g_MiscLogCnt    = 0;
 
@@ -2485,10 +2490,112 @@ static NTSTATUS QcomAudioAddDevice(
     return PcAddAdapterDevice(DriverObject, PhysicalDeviceObject, QcomAudioStartDevice, 8U, 0U);
 }
 
+static NTSTATUS QcomAudioCreateCloseDispatch(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP           Irp
+) {
+    PIO_STACK_LOCATION isl = IoGetCurrentIrpStackLocation(Irp);
+    if (g_EqCtlDev && DeviceObject == g_EqCtlDev) {
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
+    UCHAR mj = isl ? isl->MajorFunction : IRP_MJ_CREATE;
+    PDRIVER_DISPATCH next = NULL;
+    if (mj == IRP_MJ_CREATE)       next = g_PcCreateDispatch;
+    else if (mj == IRP_MJ_CLOSE)   next = g_PcCloseDispatch;
+    else if (mj == IRP_MJ_CLEANUP) next = g_PcCleanupDispatch;
+    return next ? next(DeviceObject, Irp) : PcDispatchIrp(DeviceObject, Irp);
+}
+
+static NTSTATUS QcomAudioDeviceControlDispatch(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP           Irp
+) {
+    if (!g_EqCtlDev || DeviceObject != g_EqCtlDev) {
+        return g_PcDevCtlDispatch ? g_PcDevCtlDispatch(DeviceObject, Irp) : PcDispatchIrp(DeviceObject, Irp);
+    }
+
+    PIO_STACK_LOCATION isl = IoGetCurrentIrpStackLocation(Irp);
+    ULONG code = isl ? isl->Parameters.DeviceIoControl.IoControlCode : 0U;
+    ULONG inLen = isl ? isl->Parameters.DeviceIoControl.InputBufferLength : 0U;
+    ULONG outLen = isl ? isl->Parameters.DeviceIoControl.OutputBufferLength : 0U;
+    PVOID buf = Irp->AssociatedIrp.SystemBuffer;
+    NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR info = 0;
+
+    if (!g_Hw) {
+        st = STATUS_DEVICE_NOT_READY;
+    } else if (code == IOCTL_WINSHENG_AUD_GET_EQ) {
+        if (!buf || outLen < sizeof(QCOMAUD_SPK_EQ_BLOB)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            st = QcomAudHwGetSpeakerEq(g_Hw, (QCOMAUD_SPK_EQ_BLOB *)buf);
+            if (NT_SUCCESS(st)) info = sizeof(QCOMAUD_SPK_EQ_BLOB);
+        }
+    } else if (code == IOCTL_WINSHENG_AUD_SET_EQ) {
+        if (!buf || inLen < sizeof(QCOMAUD_SPK_EQ_BLOB)) {
+            st = STATUS_INVALID_PARAMETER;
+        } else {
+            st = QcomAudHwSetSpeakerEq(g_Hw, (const QCOMAUD_SPK_EQ_BLOB *)buf);
+            if (NT_SUCCESS(st) && outLen >= sizeof(QCOMAUD_SPK_EQ_BLOB)) {
+                (void)QcomAudHwGetSpeakerEq(g_Hw, (QCOMAUD_SPK_EQ_BLOB *)buf);
+                info = sizeof(QCOMAUD_SPK_EQ_BLOB);
+            }
+        }
+    } else if (code == IOCTL_WINSHENG_AUD_RESET_EQ) {
+        QCOMAUD_SPK_EQ_BLOB *outPtr = (buf && outLen >= sizeof(QCOMAUD_SPK_EQ_BLOB))
+                                    ? (QCOMAUD_SPK_EQ_BLOB *)buf : NULL;
+        st = QcomAudHwResetSpeakerEq(g_Hw, outPtr);
+        if (NT_SUCCESS(st) && outPtr) info = sizeof(QCOMAUD_SPK_EQ_BLOB);
+    }
+
+    Irp->IoStatus.Status = st;
+    Irp->IoStatus.Information = info;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return st;
+}
+
+static VOID QcomAudioCreateEqCtlDev(_In_ PDRIVER_OBJECT DriverObject) {
+    if (g_EqCtlDev) return;
+    UNICODE_STRING devName, dosName;
+    RtlInitUnicodeString(&devName, L"\\Device\\WinShengAudioEq");
+    RtlInitUnicodeString(&dosName, L"\\DosDevices\\WinShengAudioEq");
+    PDEVICE_OBJECT dev = NULL;
+    NTSTATUS st = IoCreateDevice(DriverObject, 0U, &devName, FILE_DEVICE_UNKNOWN, 0U, FALSE, &dev);
+    if (!NT_SUCCESS(st) || !dev) {
+        return;
+    }
+    dev->Flags |= DO_BUFFERED_IO;
+    dev->Flags &= ~DO_DEVICE_INITIALIZING;
+    st = IoCreateSymbolicLink(&dosName, &devName);
+    if (!NT_SUCCESS(st)) {
+        IoDeleteDevice(dev);
+        return;
+    }
+    g_EqCtlDev = dev;
+}
+
+static VOID QcomAudioDestroyEqCtlDev(VOID) {
+    if (!g_EqCtlDev) return;
+    UNICODE_STRING dosName;
+    RtlInitUnicodeString(&dosName, L"\\DosDevices\\WinShengAudioEq");
+    (void)IoDeleteSymbolicLink(&dosName);
+    IoDeleteDevice(g_EqCtlDev);
+    g_EqCtlDev = NULL;
+}
+
 static NTSTATUS QcomAudioPnpDispatch(
     _In_ PDEVICE_OBJECT DeviceObject,
     _In_ PIRP           Irp
 ) {
+    if (g_EqCtlDev && DeviceObject == g_EqCtlDev) {
+        Irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_NOT_SUPPORTED;
+    }
     PIO_STACK_LOCATION isl = IoGetCurrentIrpStackLocation(Irp);
     UCHAR minor = isl ? isl->MinorFunction : 0U;
     NTSTATUS st = g_PcPnpDispatch ? g_PcPnpDispatch(DeviceObject, Irp) : PcDispatchIrp(DeviceObject, Irp);
@@ -2500,6 +2607,7 @@ static NTSTATUS QcomAudioPnpDispatch(
 }
 
 static VOID QcomAudioUnload(_In_ PDRIVER_OBJECT DriverObject) {
+    QcomAudioDestroyEqCtlDev();
     if (g_Hw) {
         QcomAudHwDestroy(g_Hw);
         g_Hw = NULL;
@@ -2515,10 +2623,19 @@ extern "C" NTSTATUS DriverEntry(
 ) {
     NTSTATUS st = PcInitializeAdapterDriver(DriverObject, RegistryPath, QcomAudioAddDevice);
     if (NT_SUCCESS(st)) {
-        g_PcPnpDispatch = DriverObject->MajorFunction[IRP_MJ_PNP];
-        DriverObject->MajorFunction[IRP_MJ_PNP] = QcomAudioPnpDispatch;
+        g_PcPnpDispatch     = DriverObject->MajorFunction[IRP_MJ_PNP];
+        g_PcCreateDispatch  = DriverObject->MajorFunction[IRP_MJ_CREATE];
+        g_PcCloseDispatch   = DriverObject->MajorFunction[IRP_MJ_CLOSE];
+        g_PcCleanupDispatch = DriverObject->MajorFunction[IRP_MJ_CLEANUP];
+        g_PcDevCtlDispatch  = DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL];
+        DriverObject->MajorFunction[IRP_MJ_PNP]            = QcomAudioPnpDispatch;
+        DriverObject->MajorFunction[IRP_MJ_CREATE]         = QcomAudioCreateCloseDispatch;
+        DriverObject->MajorFunction[IRP_MJ_CLOSE]          = QcomAudioCreateCloseDispatch;
+        DriverObject->MajorFunction[IRP_MJ_CLEANUP]        = QcomAudioCreateCloseDispatch;
+        DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = QcomAudioDeviceControlDispatch;
         g_PcUnload = DriverObject->DriverUnload;
         DriverObject->DriverUnload = QcomAudioUnload;
+        QcomAudioCreateEqCtlDev(DriverObject);
     }
     return st;
 }
