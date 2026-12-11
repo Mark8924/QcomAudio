@@ -41,6 +41,7 @@ typedef UINT64  uint64_t;
 
 #include "qcom_lpass_proto.h"
 #include "cirrus_fw.h"
+#include "qcom_spk_eq.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -191,6 +192,11 @@ LONG     QcomAudHwDpGetVolume(QCOM_AUD_HW *Hw, LONG Channel);
 VOID     QcomAudHwDpSetVolume(QCOM_AUD_HW *Hw, LONG Channel, LONG LevelFixedDb);
 BOOLEAN  QcomAudHwDpGetMute(QCOM_AUD_HW *Hw, LONG Channel);
 VOID     QcomAudHwDpSetMute(QCOM_AUD_HW *Hw, LONG Channel, BOOLEAN Muted);
+
+/* Live 10-band Speaker Parametric EQ & CS35L43 Tweeter Balance (PASSIVE_LEVEL) */
+NTSTATUS QcomAudHwGetSpeakerEq(QCOM_AUD_HW *Hw, QCOMAUD_SPK_EQ_BLOB *OutBlob);
+NTSTATUS QcomAudHwSetSpeakerEq(QCOM_AUD_HW *Hw, const QCOMAUD_SPK_EQ_BLOB *InBlob);
+NTSTATUS QcomAudHwResetSpeakerEq(QCOM_AUD_HW *Hw, QCOMAUD_SPK_EQ_BLOB *OutBlob);
 
 #ifdef __cplusplus
 }
