@@ -3950,12 +3950,14 @@ static BOOLEAN SubmitStageChunk(QCOM_AUD_HW *Hw, BOOLEAN Silence) {
             eqSnap = Hw->EqCfg;
             KeReleaseSpinLock(&Hw->EqLock, irql);
         }
-        qcomaud_spk_eq_process_blob_s16_stereo(
+        int32_t liveVolFixedDb = (int32_t)(((int64_t)Hw->VolFixedDb[0] + (int64_t)Hw->VolFixedDb[1]) / 2LL);
+        qcomaud_spk_eq_process_blob_s16_stereo_vol(
             &Hw->SpkEq,
             &eqSnap,
             (int16_t *)dst,
             (const int16_t *)(Hw->RingVa + ringOff),
-            (size_t)(sz / 4U));
+            (size_t)(sz / 4U),
+            liveVolFixedDb);
     }
     /* Clean CPU D-cache lines for this staging slot to PoC so non-coherent ADSP DMA sees fresh PCM */
     QcomCleanCacheRange(dst, sz);
