@@ -2549,6 +2549,16 @@ static NTSTATUS QcomAudioDeviceControlDispatch(
                                     ? (QCOMAUD_SPK_EQ_BLOB *)buf : NULL;
         st = QcomAudHwResetSpeakerEq(g_Hw, outPtr);
         if (NT_SUCCESS(st) && outPtr) info = sizeof(QCOMAUD_SPK_EQ_BLOB);
+    } else if (code == IOCTL_WINSHENG_AUD_GET_VOL) {
+        if (!buf || outLen < sizeof(LONG)) {
+            st = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            LONG vL = QcomAudHwGetVolume(g_Hw, 0);
+            LONG vR = QcomAudHwGetVolume(g_Hw, 1);
+            *(PLONG)buf = (LONG)(((LONGLONG)vL + (LONGLONG)vR) / 2LL);
+            info = sizeof(LONG);
+            st = STATUS_SUCCESS;
+        }
     }
 
     Irp->IoStatus.Status = st;
